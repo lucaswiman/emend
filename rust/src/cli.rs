@@ -16,9 +16,9 @@ use crate::editor_server::{run_editor_server_rs, NativeEditorEngine};
 use crate::fact_db::NativeFactDb;
 use crate::mcp::{mcp_tools_schema, run_mcp_server_rs};
 use crate::refactor::{
-    component_text_rs, find_pattern_in_files_rs, rename_symbol_in_project_rs,
-    replace_pattern_in_files_rs, require_component_range_rs, require_symbol_rs,
-    symbol_removal_range_rs, symbol_source_rs, unified_diff_rs,
+    component_text_rs, edit_selector_rs, find_pattern_in_files_rs, rename_symbol_in_project_rs,
+    replace_pattern_in_files_rs, require_symbol_rs, symbol_source_rs, unified_diff_rs,
+    write_file_atomic_rs, SelectorEdit,
 };
 use crate::rules_config::{
     load_rules_doc_rs, path_matches_glob_rs, IdentifierMappingRs, MappingsFileRs, ModuleMappingRs,
@@ -650,8 +650,7 @@ fn run_replace(args: ReplaceArgs) -> Result<i32, String> {
 
 fn run_selector_edit(
     selector: &str,
-    new_value: Option<&str>,
-    append: bool,
+    edit: SelectorEdit<'_>,
     apply: bool,
     as_json: bool,
 ) -> Result<i32, String> {
@@ -663,44 +662,10 @@ fn run_selector_edit(
         .and_then(|e| e.to_str())
         .unwrap_or("py");
 
-    let (sb, eb) = if sel.component.is_some() {
-        require_component_range_rs(&content, &sel, ext)?
-    } else {
-        if sel.symbol_path.is_empty() {
-            return Err(format!("selector '{selector}' must name a symbol (file.py::Symbol)"));
-        }
-        let sym = require_symbol_rs(&content, &sel.symbol_path, ext, &sel.file_path)?;
-        if new_value.is_none() {
-            symbol_removal_range_rs(&content, &sym)?
-        } else {
-            match (sym.start_byte, sym.end_byte) {
-                (Some(s), Some(e)) => (s, e),
-                _ => return Err(format!("missing byte range for selector '{selector}'")),
-            }
-        }
-    };
-
-    let replacement = match (new_value, append) {
-        (Some(val), true) => {
-            let existing = content.get(sb..eb).unwrap_or("");
-            if existing.trim().is_empty() {
-                val.to_string()
-            } else {
-                format!("{existing}, {val}")
-            }
-        }
-        (Some(val), false) => val.to_string(),
-        (None, _) => String::new(),
-    };
-
-    let mut updated = String::with_capacity(content.len() + replacement.len());
-    updated.push_str(&content[..sb]);
-    updated.push_str(&replacement);
-    updated.push_str(&content[eb..]);
-
+    let updated = edit_selector_rs(&content, &sel, ext, edit)?;
     let diff = unified_diff_rs(&sel.file_path, &content, &updated);
     if apply && updated != content {
-        std::fs::write(&sel.file_path, &updated).map_err(|e| e.to_string())?;
+        write_file_atomic_rs(Path::new(&sel.file_path), &updated)?;
     }
     if as_json {
         println!(
@@ -1646,15 +1611,21 @@ pub fn run_cli() -> i32 {
         Commands::Find(args) => run_find(args),
         Commands::Edit { sub } => match sub {
             EditSub::Replace(args) => run_replace(args),
-            EditSub::Set(args) => {
-                run_selector_edit(&args.selector, Some(&args.value), false, args.apply, args.json)
-            }
+            EditSub::Set(args) => run_selector_edit(
+                &args.selector,
+                SelectorEdit::Set(&args.value),
+                args.apply,
+                args.json,
+            ),
             EditSub::Rm(args) | EditSub::Delete(args) => {
-                run_selector_edit(&args.selector, None, false, args.apply, args.json)
+                run_selector_edit(&args.selector, SelectorEdit::Remove, args.apply, args.json)
             }
-            EditSub::Add(args) => {
-                run_selector_edit(&args.selector, Some(&args.value), true, args.apply, args.json)
-            }
+            EditSub::Add(args) => run_selector_edit(
+                &args.selector,
+                SelectorEdit::Add(&args.value),
+                args.apply,
+                args.json,
+            ),
             EditSub::Rename(args) => run_rename(args),
         },
         Commands::Analyze { sub } => run_analyze(sub),
@@ -1663,7 +1634,9 @@ pub fn run_cli() -> i32 {
         Commands::Tool { sub } => run_tool(sub),
         Commands::Replace(args) => run_replace(args),
         Commands::Rename(args) => run_rename(args),
-        Commands::Rm(args) => run_selector_edit(&args.selector, None, false, args.apply, args.json),
+        Commands::Rm(args) => {
+            run_selector_edit(&args.selector, SelectorEdit::Remove, args.apply, args.json)
+        }
     };
     match res {
         Ok(code) => code,

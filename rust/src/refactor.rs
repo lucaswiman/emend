@@ -1528,6 +1528,354 @@ pub fn component_text_rs(source: &str, sel: &ParsedSelector, ext: &str) -> Resul
     })
 }
 
+// ---------------------------------------------------------------------------
+// Selector edits: set / add / remove a component or remove a symbol
+// ---------------------------------------------------------------------------
+
+/// An edit addressed by an extended selector.
+#[derive(Debug, Clone, Copy)]
+pub enum SelectorEdit<'a> {
+    /// Replace the component's text.
+    Set(&'a str),
+    /// Append one item to a list component (`params`, `decorators`, `bases`).
+    Add(&'a str),
+    /// Remove the component, the addressed item, or (with no component) the symbol.
+    Remove,
+}
+
+fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// The whitespace that starts the line containing `pos`.
+fn line_indent(source: &str, pos: usize) -> &str {
+    let bytes = source.as_bytes();
+    let line_start = bytes[..pos]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let indent_end = bytes[line_start..]
+        .iter()
+        .position(|&b| !is_blank(b))
+        .map_or(bytes.len(), |i| line_start + i);
+    &source[line_start..indent_end]
+}
+
+/// Byte ranges of the items of a list component, in source order.
+///
+/// Reuses the accessor lookup of `get_symbol_component_range_rs` (item `0`,
+/// `1`, ...) so the notion of an item is the same one `[component][N]` uses.
+fn component_item_ranges(
+    source: &str,
+    sel: &ParsedSelector,
+    component: &str,
+    ext: &str,
+) -> Vec<(usize, usize)> {
+    let mut items: Vec<(usize, usize)> = Vec::new();
+    for index in 0.. {
+        let accessor = crate::syntax::SelectorAccessor::Int(index);
+        match get_symbol_component_range_rs(
+            source,
+            &sel.symbol_path,
+            component,
+            Some(&accessor),
+            ext,
+        ) {
+            // An empty range is the "where it would go" answer for a class
+            // without parentheses, not an item.
+            Ok(Some((start, end))) if start < end && items.last() != Some(&(start, end)) => {
+                items.push((start, end));
+            }
+            _ => break,
+        }
+    }
+    items
+}
+
+fn set_component_edit(
+    source: &str,
+    sel: &ParsedSelector,
+    component: &str,
+    value: &str,
+    ext: &str,
+    transform: &mut FileTransform,
+) -> Result<(), String> {
+    let (start, end) = require_component_range_rs(source, sel, ext)?;
+    let bytes = source.as_bytes();
+    let stripped = value.trim();
+    let whole = sel.accessor.is_none();
+    let replacement = match component {
+        "returns" if stripped.is_empty() => String::new(),
+        "returns" if !stripped.starts_with("->") => format!(" -> {stripped}"),
+        "decorators" if whole && stripped.is_empty() => {
+            return Err("Use `rm` to remove decorators".to_string());
+        }
+        "decorators" if !stripped.contains('\n') => {
+            let decorator = if stripped.starts_with('@') {
+                stripped.to_string()
+            } else {
+                format!("@{stripped}")
+            };
+            if whole && start == end {
+                // No decorators yet: the range is the start of the definition.
+                format!("{decorator}\n{}", line_indent(source, start))
+            } else {
+                decorator
+            }
+        }
+        "body" if stripped.is_empty() => {
+            return Err("Cannot set an empty body".to_string());
+        }
+        "body" if !value.starts_with('\n') => {
+            // The range starts at the first body line; keep that line's indentation.
+            let indent = line_indent(source, start);
+            if indent.is_empty() {
+                return Err(format!(
+                    "Cannot set the body of {}: it is not an indented block",
+                    sel.symbol_path.join(".")
+                ));
+            }
+            let sep = format!("\n{indent}");
+            format!("{sep}{}", stripped.replace('\n', &sep))
+        }
+        "bases" if whole && start == end && (start == 0 || bytes[start - 1] != b'(') => {
+            // `class K:` has no parentheses to write between.
+            if stripped.is_empty() {
+                String::new()
+            } else {
+                format!("({stripped})")
+            }
+        }
+        _ => value.to_string(),
+    };
+    transform.replace_range(start, end, replacement);
+    Ok(())
+}
+
+fn add_component_edit(
+    source: &str,
+    sel: &ParsedSelector,
+    component: &str,
+    value: &str,
+    ext: &str,
+    transform: &mut FileTransform,
+) -> Result<(), String> {
+    if !matches!(component, "params" | "decorators" | "bases") {
+        return Err(if component == "imports" {
+            "Adding imports is not supported by the native binary".to_string()
+        } else {
+            format!("Component '{component}' is not a list component")
+        });
+    }
+    if sel.accessor.is_some() {
+        return Err("add takes a list component without an [accessor]".to_string());
+    }
+    if sel.pseudo_class.is_some() {
+        return Err(
+            "Parameter kinds (:KEYWORD_ONLY, ...) are not supported by the native binary"
+                .to_string(),
+        );
+    }
+    let mut item = value.trim();
+    if component == "decorators" {
+        item = item.trim_start_matches('@').trim();
+    }
+    if item.is_empty() {
+        return Err("Nothing to add: the value is empty".to_string());
+    }
+    let (start, end) = require_component_range_rs(source, sel, ext)?;
+    let bytes = source.as_bytes();
+    let items = component_item_ranges(source, sel, component, ext);
+
+    let Some(&(_, last_end)) = items.last() else {
+        if source[start..end].trim().len() > 0 {
+            return Err(format!(
+                "Cannot add to '{component}' of {}: unrecognised existing content",
+                sel.symbol_path.join(".")
+            ));
+        }
+        let text = match component {
+            "decorators" => format!("@{item}\n{}", line_indent(source, start)),
+            "bases" if start == 0 || bytes[start - 1] != b'(' => format!("({item})"),
+            _ => item.to_string(),
+        };
+        transform.replace_range(start, end, text);
+        return Ok(());
+    };
+
+    match component {
+        "decorators" => {
+            let indent = line_indent(source, last_end);
+            transform.insert_after(last_end, format!("\n{indent}@{item}"));
+        }
+        "params" => {
+            // `/` and bare `*` separators are not items here; with one after
+            // the last parameter the position of a new parameter changes its
+            // kind, so leave those signatures to the Python CLI.
+            let tail = &source[last_end..end];
+            if tail.bytes().any(|b| !is_space(b) && b != b',') {
+                return Err(format!(
+                    "Cannot add a parameter to {}: its signature ends with a separator \
+                     or comment; not supported by the native binary",
+                    sel.symbol_path.join(".")
+                ));
+            }
+            // `**kwargs` must stay last.
+            match items.iter().find(|&&(s, e)| source[s..e].starts_with("**")) {
+                Some(&(kwargs_start, _)) => {
+                    transform.insert_before(kwargs_start, format!("{item}, "));
+                }
+                None => transform.insert_after(last_end, format!(", {item}")),
+            }
+        }
+        _ => transform.insert_after(last_end, format!(", {item}")),
+    }
+    Ok(())
+}
+
+fn remove_component_edit(
+    source: &str,
+    sel: &ParsedSelector,
+    component: &str,
+    ext: &str,
+    transform: &mut FileTransform,
+) -> Result<(), String> {
+    if component == "body" {
+        return Err("Cannot remove body component".to_string());
+    }
+    let (start, end) = require_component_range_rs(source, sel, ext)?;
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+
+    if sel.accessor.is_none() {
+        if component == "bases" {
+            // Take the parentheses with the last base.
+            let mut i = start;
+            while i > 0 && is_blank(bytes[i - 1]) {
+                i -= 1;
+            }
+            let mut j = end;
+            while j < len && is_blank(bytes[j]) {
+                j += 1;
+            }
+            if i > 0 && bytes[i - 1] == b'(' && j < len && bytes[j] == b')' {
+                transform.remove_range(i - 1, j + 1);
+                return Ok(());
+            }
+        }
+        transform.remove_range(start, end);
+        return Ok(());
+    }
+
+    // One item of a list: take its separating comma with it.
+    let mut i = end;
+    while i < len && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i < len && bytes[i] == b',' {
+        let mut j = i + 1;
+        while j < len && is_blank(bytes[j]) {
+            j += 1;
+        }
+        transform.remove_range(start, j);
+        return Ok(());
+    }
+    let mut i = start;
+    while i > 0 && is_space(bytes[i - 1]) {
+        i -= 1;
+    }
+    if i > 0 && bytes[i - 1] == b',' {
+        let mut j = i - 1;
+        while j > 0 && is_blank(bytes[j - 1]) {
+            j -= 1;
+        }
+        transform.remove_range(j, end);
+        return Ok(());
+    }
+    if component == "decorators" {
+        // A decorator owns its whole line.
+        let mut i = start;
+        while i > 0 && !matches!(bytes[i - 1], b'\n' | b'\r') {
+            i -= 1;
+        }
+        let mut j = end;
+        while j < len && is_blank(bytes[j]) {
+            j += 1;
+        }
+        if j < len && bytes[j] == b'\r' {
+            j += 1;
+        }
+        if j < len && bytes[j] == b'\n' {
+            j += 1;
+        }
+        transform.remove_range(i, j);
+        return Ok(());
+    }
+    transform.remove_range(start, end);
+    Ok(())
+}
+
+/// Apply `edit` to the code addressed by `sel` and return the new file text.
+///
+/// The result is refused when it turns a file that parsed into one that does
+/// not, and for selector/operation combinations this implementation does not
+/// cover; it never returns a best-effort text.
+pub fn edit_selector_rs(
+    source: &str,
+    sel: &ParsedSelector,
+    ext: &str,
+    edit: SelectorEdit<'_>,
+) -> Result<String, String> {
+    if sel.line_start.is_some() {
+        return Err("Line selectors (file.py:10-20) cannot be edited by the native binary".to_string());
+    }
+    if sel.symbol_path.is_empty() {
+        return Err(format!(
+            "selector for {} must name a symbol (file.py::Symbol)",
+            sel.file_path
+        ));
+    }
+    let mut transform = FileTransform::new(source.to_string());
+    match (sel.component.as_deref(), edit) {
+        (None, SelectorEdit::Remove) => {
+            let sym = require_symbol_rs(source, &sel.symbol_path, ext, &sel.file_path)?;
+            let (start, end) = symbol_removal_range_rs(source, &sym)?;
+            transform.remove_range(start, end);
+        }
+        (None, _) => {
+            require_symbol_rs(source, &sel.symbol_path, ext, &sel.file_path)?;
+            return Err(
+                "Editing a whole symbol is not supported by the native binary; \
+                 name a component such as [body] or [params]"
+                    .to_string(),
+            );
+        }
+        (Some(component), SelectorEdit::Set(value)) => {
+            set_component_edit(source, sel, component, value, ext, &mut transform)?;
+        }
+        (Some(component), SelectorEdit::Add(value)) => {
+            add_component_edit(source, sel, component, value, ext, &mut transform)?;
+        }
+        (Some(component), SelectorEdit::Remove) => {
+            remove_component_edit(source, sel, component, ext, &mut transform)?;
+        }
+    }
+    let updated = transform
+        .apply()
+        .ok_or_else(|| "Failed to apply edit (overlapping ranges)".to_string())?;
+    if edit_breaks_syntax_rs(source, &updated, ext) {
+        return Err(format!(
+            "The edit would leave {} unparseable; nothing written",
+            sel.file_path
+        ));
+    }
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import shutil
@@ -624,3 +625,141 @@ def test_refs_and_impact_refuse_unknown_or_ambiguous_symbols(tmp_path: Path, arg
     assert res.returncode != 0, res.stdout
     assert res.stdout == ""
     assert "error" in res.stderr.lower()
+
+
+# ---------------------------------------------------------------------------
+# Component edits: same result as the Python CLI, never unparseable code
+# ---------------------------------------------------------------------------
+
+COMPONENTS = '''import functools
+
+
+@functools.lru_cache(maxsize=None)
+def cached(a, b=2):
+    """Doc."""
+    return a + b
+
+
+class K(Base):
+    @property
+    def p(self):
+        return 1
+
+    def q(self, x):
+        y = x
+        return y
+
+
+class Plain:
+    pass
+
+
+def typed(a: int, **kwargs) -> int:
+    return a
+
+
+def tail():
+    return 0
+'''
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ["add", "m.py::tail[params]", "z=1"],
+        ["add", "m.py::K.q[params]", "z=1"],
+        ["add", "m.py::typed[params]", "z=1"],  # goes before **kwargs
+        ["add", "m.py::cached[decorators]", "@staticmethod"],
+        ["add", "m.py::tail[decorators]", "@staticmethod"],
+        ["add", "m.py::tail[decorators]", "staticmethod"],
+        ["add", "m.py::K[bases]", "Mixin"],
+        ["add", "m.py::Plain[bases]", "Mixin"],
+        ["rm", "m.py::cached[params][a]"],
+        ["rm", "m.py::cached[params][b]"],
+        ["rm", "m.py::cached[params]"],
+        ["rm", "m.py::cached[decorators]"],
+        ["rm", "m.py::cached[decorators][0]"],
+        ["rm", "m.py::K.p[decorators][0]"],
+        ["rm", "m.py::K[bases]"],
+        ["rm", "m.py::K[bases][0]"],
+        ["rm", "m.py::typed[returns]"],
+        ["rm", "m.py::tail[returns]"],  # nothing to remove: a no-op in both
+        ["rm", "m.py::cached"],
+        ["rm", "m.py::K.q"],
+        ["set", "m.py::tail[returns]", "int"],
+        ["set", "m.py::typed[returns]", "str"],
+        ["set", "m.py::cached[body]", "return 5"],
+        ["set", "m.py::cached[body]", "x = 1\nreturn x"],
+        ["set", "m.py::cached[params]", "x, y"],
+        ["set", "m.py::cached[params][b]", "c=3"],
+        ["set", "m.py::cached[decorators]", "functools.cache"],
+        ["set", "m.py::K[bases]", "A, B"],
+    ],
+    ids=lambda edit: " ".join(edit).replace("\n", "\\n"),
+)
+def test_component_edit_matches_python_cli(tmp_path: Path, edit: list[str]) -> None:
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, {"m.py": COMPONENTS}, ["edit", *edit, "--apply"],
+    )
+    assert rust.returncode == 0, rust.stderr
+    assert py.returncode == 0, py.stderr
+    after = (rust_root / "m.py").read_text(encoding="utf-8")
+    assert after == (py_root / "m.py").read_text(encoding="utf-8")
+    ast.parse(after)
+
+    # Dry-run is the default: same diff, file untouched.
+    dry_root = _project(tmp_path / "dry", {"m.py": COMPONENTS})
+    dry = _run(["edit", *edit], dry_root)
+    assert dry.returncode == 0, dry.stderr
+    assert dry.stdout == rust.stdout
+    assert (dry_root / "m.py").read_text(encoding="utf-8") == COMPONENTS
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        # Nested symbols and undecorated definitions: the lines keep the
+        # definition's indentation (the Python CLI writes them at column 0).
+        (["add", "m.py::K.q[decorators]", "staticmethod"], "    @staticmethod\n    def q(self, x):\n"),
+        (["add", "m.py::K.p[decorators]", "functools.cache"], "    @property\n    @functools.cache\n    def p(self):\n"),
+        (["set", "m.py::K.q[body]", "return x * 2"], "    def q(self, x):\n\n        return x * 2\n"),
+        (["set", "m.py::tail[decorators]", "functools.cache"], "@functools.cache\ndef tail():\n"),
+        (["set", "m.py::Plain[bases]", "A"], "class Plain(A):\n"),
+    ],
+    ids=lambda value: " ".join(value) if isinstance(value, list) else None,
+)
+def test_component_edit_keeps_code_valid(tmp_path: Path, edit: list[str], expected: str) -> None:
+    root = _project(tmp_path, {"m.py": COMPONENTS})
+    res = _run(["edit", *edit, "--apply"], root)
+    assert res.returncode == 0, res.stderr
+    after = (root / "m.py").read_text(encoding="utf-8")
+    assert expected in after
+    ast.parse(after)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ["add", "m.py::tail[body]", "print(1)"],  # body is not a list
+        ["add", "m.py::tail[returns]", "int"],
+        ["rm", "m.py::tail[body]"],
+        ["set", "m.py::tail[params]", "(("],  # result would not parse
+        ["set", "m.py::tail[returns]", "-> ("],
+        ["set", "m.py::tail", "x = 1"],  # whole-symbol replacement: unsupported
+        ["add", "m.py::tail", "x = 1"],
+        ["add", "m.py::tail[params][0]", "z"],
+        ["add", "m.py::tail[params]", ""],
+        ["rm", "m.py::cached[params][nosuch]"],
+        ["rm", "m.py::cached[decorators][7]"],
+        ["set", "m.py::K[params]", "x"],  # a class has no parameters
+        ["set", "m.py::tail[bases]", "x"],
+    ],
+    ids=lambda edit: " ".join(edit),
+)
+def test_component_edit_refuses_instead_of_damaging(tmp_path: Path, edit: list[str]) -> None:
+    root = _project(tmp_path, {"m.py": COMPONENTS})
+    res = _run(["edit", *edit, "--apply"], root)
+    assert res.returncode != 0, res.stdout
+    assert res.stdout == ""
+    assert "error" in res.stderr.lower()
+    assert (root / "m.py").read_text(encoding="utf-8") == COMPONENTS
