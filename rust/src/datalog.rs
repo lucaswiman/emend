@@ -1697,6 +1697,193 @@ fn check_definitions(program: &Program) -> Result<(), String> {
     Ok(())
 }
 
+/// The functions an expression may call: name to (fewest, most) arguments.
+fn function_arity(name: &str) -> Option<(usize, usize)> {
+    Some(match name {
+        "starts_with" | "ends_with" | "str_includes" | "is_in" => (2, 2),
+        "lowercase" | "uppercase" | "length" | "to_string" => (1, 1),
+        "concat" | "max" | "min" => (1, usize::MAX),
+        _ => return None,
+    })
+}
+
+/// The aggregations a rule head may apply.
+const AGGREGATES: &[&str] = &["count", "min", "max", "collect"];
+
+fn check_param(name: &str, params: &FxHashMap<String, DValue>) -> Result<(), String> {
+    if params.contains_key(name) {
+        Ok(())
+    } else {
+        Err(format!("Required parameter ${name} not found"))
+    }
+}
+
+/// Every function an expression calls exists and takes that many arguments,
+/// and every parameter it reads was passed.
+fn check_expr(expr: &Expr, params: &FxHashMap<String, DValue>) -> Result<(), String> {
+    match expr {
+        Expr::Lit(_) | Expr::Var(_) => Ok(()),
+        Expr::Param(name) => check_param(name, params),
+        Expr::List(items) | Expr::And(items) | Expr::Or(items) => {
+            items.iter().try_for_each(|item| check_expr(item, params))
+        }
+        Expr::Not(inner) | Expr::Neg(inner) => check_expr(inner, params),
+        Expr::Bin { left, right, .. } => {
+            check_expr(left, params)?;
+            check_expr(right, params)
+        }
+        Expr::Call { func, args } => {
+            let Some((fewest, most)) = function_arity(func) else {
+                let hint = if AGGREGATES.contains(&func.as_str()) {
+                    format!(" (`{func}` is an aggregation: it belongs in a rule head)")
+                } else {
+                    String::new()
+                };
+                return Err(format!("No implementation found for function `{func}`{hint}"));
+            };
+            if args.len() < fewest || args.len() > most {
+                return Err(format!(
+                    "Wrong number of arguments for function '{func}': got {}",
+                    args.len()
+                ));
+            }
+            args.iter().try_for_each(|arg| check_expr(arg, params))
+        }
+    }
+}
+
+fn check_all_bound(
+    expr: &Expr,
+    bound: &FxHashSet<String>,
+    place: &str,
+    rule: &str,
+) -> Result<(), String> {
+    let mut used = FxHashSet::default();
+    expr_vars(expr, &mut used);
+    let mut unbound: Vec<&String> = used.iter().filter(|var| !bound.contains(*var)).collect();
+    unbound.sort();
+    match unbound.first() {
+        None => Ok(()),
+        Some(var) => Err(format!(
+            "unbound variable `{var}` in {place} of rule {rule}: no positive atom or \
+             unification binds it"
+        )),
+    }
+}
+
+/// Reject, before anything is evaluated and whatever the data holds, a query
+/// that names a relation, rule, column, function, aggregation or parameter
+/// that does not exist, applies a rule with the wrong number of arguments, or
+/// uses a variable that nothing binds.  An unchecked query of that kind
+/// returns no rows, which a policy check reads as "no violations".
+fn check_program(
+    db: &FactDbInner,
+    program: &Program,
+    params: &FxHashMap<String, DValue>,
+) -> Result<(), String> {
+    let mut arity: FxHashMap<&str, usize> = FxHashMap::default();
+    for inline in &program.inline_rules {
+        arity.insert(inline.name.as_str(), inline.cols.len());
+        match &inline.source {
+            InlineSource::Param(name) => check_param(name, params)?,
+            InlineSource::Rows(rows) => {
+                for cell in rows.iter().flatten() {
+                    check_expr(cell, params)?;
+                }
+            }
+        }
+    }
+    for rule in &program.rules {
+        arity.entry(rule.name.as_str()).or_insert(rule.head.len());
+    }
+
+    for rule in &program.rules {
+        let bound = bound_variables(&rule.body);
+        for item in &rule.body {
+            match item {
+                BodyItem::Atom { stored, name, args, .. } => {
+                    for term in atom_terms(args) {
+                        if let Term::Param(param) = term {
+                            check_param(param, params)?;
+                        }
+                    }
+                    if *stored {
+                        resolve_stored_terms(db, name, args)?;
+                        continue;
+                    }
+                    let AtomArgs::Positional(terms) = args else {
+                        return Err(format!(
+                            "the rule application {name}{{...}} cannot take named arguments; \
+                             write {name}[...] (named arguments are for stored relations, \
+                             *relation{{column: value}})"
+                        ));
+                    };
+                    let Some(expected) = arity.get(name.as_str()) else {
+                        let hint = if db.relation_columns(name).is_some() {
+                            format!("; to read the stored relation write *{name}[...]")
+                        } else {
+                            String::new()
+                        };
+                        return Err(format!("Requested rule {name} not found{hint}"));
+                    };
+                    if terms.len() != *expected {
+                        return Err(format!(
+                            "Arity mismatch for rule application {name}: the rule has \
+                             {expected} columns, got {}",
+                            terms.len()
+                        ));
+                    }
+                }
+                BodyItem::Bind { var, expr } => {
+                    check_expr(expr, params)?;
+                    check_all_bound(expr, &bound, &format!("`{var} = ...`"), &rule.name)?;
+                }
+                BodyItem::Filter(expr) => {
+                    check_expr(expr, params)?;
+                    check_all_bound(expr, &bound, "a condition", &rule.name)?;
+                }
+            }
+        }
+        for col in &rule.head {
+            let var = match col {
+                HeadCol::Var(var) => var,
+                HeadCol::Agg { func, var } => {
+                    if !AGGREGATES.contains(&func.as_str()) {
+                        return Err(format!("Aggregation '{func}' not found"));
+                    }
+                    var
+                }
+            };
+            if !bound.contains(var) {
+                return Err(format!(
+                    "Symbol '{var}' in the head of rule {} is unbound",
+                    rule.name
+                ));
+            }
+        }
+    }
+
+    let entry_columns: Vec<String> = program
+        .inline_rules
+        .iter()
+        .find(|inline| inline.name == "?")
+        .map(|inline| inline.cols.clone())
+        .or_else(|| {
+            program
+                .rules
+                .iter()
+                .find(|rule| rule.name == "?")
+                .map(|rule| rule.head.iter().map(HeadCol::header_name).collect())
+        })
+        .unwrap_or_default();
+    for (col, _) in &program.order_by {
+        if !entry_columns.contains(col) {
+            return Err(format!("unknown :order column {col:?}"));
+        }
+    }
+    Ok(())
+}
+
 fn evaluate(
     db: &mut FactDbInner,
     script: &str,
@@ -1717,6 +1904,7 @@ fn evaluate(
     }
 
     check_definitions(&program)?;
+    check_program(db, &program, params)?;
 
     // Materialized derived & inline relations
     let mut relations: FxHashMap<String, FxHashSet<Vec<DValue>>> = FxHashMap::default();

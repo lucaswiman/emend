@@ -221,3 +221,86 @@ class TestHostileQueries:
     def test_many_disjunctive_branches_are_rejected_not_expanded(self, db):
         clause = "(x == 1 or x == 2)"
         rejected(db, A123 + "?[x] := a[x], " + ", ".join([clause] * 40), match="branches")
+
+
+class TestUnknownRules:
+    def test_undefined_rule_is_rejected(self, db):
+        message = rejected(db, "?[n] := symbl[n]", match="symbl")
+        assert "not found" in message or "not defined" in message
+
+    def test_undefined_rule_named_like_a_stored_relation_hints_at_the_star(self, db):
+        assert "*symbol" in rejected(db, "?[n] := symbol[n, _, _, _, _, _, _]", match="symbol")
+
+    def test_undefined_rule_under_negation_is_rejected(self, db):
+        rejected(db, A123 + "?[x] := a[x], not nosuch[x]", match="nosuch")
+
+    def test_undefined_rule_is_rejected_without_data(self, db):
+        rejected(db, "e[x] <- []\n?[x] := e[x], nosuch[x]", match="nosuch")
+
+    def test_arity_mismatch_is_rejected(self, db):
+        rejected(db, "p[a, b] <- [[1, 2]]\n?[x] := p[x]", match="(?i)arity")
+        rejected(db, A123 + "p[a, b] := a[a], b = 1\n?[x] := a[x], not p[x]", match="(?i)arity")
+        rejected(db, A123 + "?[x] := a[x], a[x, y]", match="(?i)arity")
+
+    def test_conflicting_heads_are_rejected(self, db):
+        rejected(db, A123 + "?[x] := a[x]\n?[x, y] := a[x], y = 1", match="conflicting")
+        rejected(db, A123 + "p[x] := a[x]\np[count(x)] := a[x]\n?[x] := p[x]", match="conflicting")
+        rejected(db, A123 + "p[min(x)] := a[x]\np[max(x)] := a[x]\n?[x] := p[x]", match="conflicting")
+
+    def test_same_head_under_other_variable_names_is_a_union(self, db):
+        assert rows(db, A123 + "?[x] := a[x], x < 2\n?[y] := a[z], y = z + 5, z > 2") == [[1], [8]]
+
+    def test_inline_relation_defined_twice_is_rejected(self, db):
+        rejected(db, A123 + "a[x] := x = 7\n?[x] := a[x]", match="multiple definitions")
+        rejected(db, A123 + "a[x] <- [[9]]\n?[x] := a[x]", match="multiple definitions")
+
+    def test_missing_entry_rule_is_rejected(self, db):
+        rejected(db, A123 + "b[x] := a[x]", match=r"\?")
+
+    def test_unknown_stored_relation_and_column_are_rejected_without_data(self, db):
+        rejected(db, "e[x] <- []\n?[x] := e[x], *nosuch[x]", match="nosuch")
+        rejected(db, "e[x] <- []\n?[x] := e[x], *symbol{nosuchcol: x}", match="nosuchcol")
+        rejected(db, "e[x] <- []\n?[x] := e[x], *symbol[x, y]", match="7 columns")
+
+    def test_named_arguments_on_a_rule_are_rejected(self, db):
+        rejected(db, A123 + "?[x] := a{x}", match="named")
+
+
+class TestUnknownFunctions:
+    """Rejected when the query is planned, whatever the data holds."""
+
+    EMPTY = "e[x] <- []\n"
+
+    def test_unknown_function(self, db):
+        rejected(db, self.EMPTY + "?[x] := e[x], nosuchfn(x)", match="nosuchfn")
+        rejected(db, self.EMPTY + "?[x, y] := e[x], y = nosuchfn(x)", match="nosuchfn")
+        rejected(db, self.EMPTY + "?[x] := e[x], not nosuchfn(x)", match="nosuchfn")
+
+    def test_wrong_number_of_arguments(self, db):
+        rejected(db, self.EMPTY + "?[x] := e[x], starts_with(x)", match="starts_with")
+        rejected(db, self.EMPTY + "?[x, y] := e[x], y = max()", match="max")
+
+    def test_unknown_aggregate(self, db):
+        rejected(db, self.EMPTY + "?[nosuchagg(x)] := e[x]", match="nosuchagg")
+        rejected(db, self.EMPTY + "p[x, nosuchagg(y)] := e[x], y = 1\n?[x] := p[x, _]", match="nosuchagg")
+
+    def test_aggregate_used_as_a_function(self, db):
+        rejected(db, self.EMPTY + "?[x, c] := e[x], c = count(x)", match="count")
+
+    def test_missing_parameter(self, db):
+        rejected(db, self.EMPTY + "?[x] := e[x], x == $nope", match="nope")
+        rejected(db, self.EMPTY + "?[x] := e[x], *entry_point_name[$nope]", match="nope")
+
+    def test_unbound_variables(self, db):
+        rejected(db, self.EMPTY + "?[y] := e[x]", match="unbound")
+        rejected(db, self.EMPTY + "?[count(y)] := e[x]", match="unbound")
+        rejected(db, self.EMPTY + "?[x] := e[x], y > 1", match="unbound")
+        rejected(db, self.EMPTY + "?[x] := e[x], z = y + q", match="unbound")
+        rejected(db, self.EMPTY + "?[_] := e[_]", match="unbound")
+
+    def test_unification_order_does_not_matter(self, db):
+        assert rows(db, A123 + "?[x] := a[x], x = y, y = 1") == [[1]]
+        assert rows(db, A123 + "?[x, y] := y > 3, y = x * 2 + 1, a[x]") == [[2, 5], [3, 7]]
+
+    def test_unknown_order_column(self, db):
+        rejected(db, A123 + "?[x] := a[x] :order y", match="y")
