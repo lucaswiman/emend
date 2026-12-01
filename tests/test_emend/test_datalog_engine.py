@@ -42,6 +42,62 @@ def rejected(db, query, match=None, params=None):
 A123 = "a[x] <- [[1], [2], [3]]\n"
 
 
+class TestLayout:
+    """Newlines are whitespace, as in CozoScript; rules.yaml queries wrap."""
+
+    def test_newline_inside_an_expression(self, db):
+        assert rows(db, A123 + "?[x] := a[x],\n   (x == 1 ||\n    x == 2)") == [[1], [2]]
+
+    def test_newline_inside_a_list_and_a_call(self, db):
+        assert rows(db, A123 + "?[x] := a[x], is_in(x,\n  [1,\n   2])") == [[1], [2]]
+
+    def test_newline_before_a_comma(self, db):
+        assert rows(db, A123 + "?[x] := a[x]\n   , x > 1") == [[2], [3]]
+
+    def test_newline_inside_the_head_and_before_the_body(self, db):
+        assert rows(db, A123 + "?[x,\n  y]\n :=\n a[x], y = 1") == [[1, 1], [2, 1], [3, 1]]
+
+    def test_rules_still_end_at_the_next_rule(self, db):
+        assert rows(db, A123 + "b[x] := a[x], x > 1\nc[x] := b[x], x < 3\n?[x] := c[x]") == [[2]]
+
+    def test_options_on_their_own_lines(self, db):
+        assert rows(db, A123 + "?[x] := a[x]\n:order -x\n:limit 2\n:offset 1") == [[2], [1]]
+
+    def test_trailing_commas(self, db):
+        assert rows(db, A123 + "?[x,] := a[x,], is_in(x, [1, 2,],), x > 1,") == [[2]]
+        assert rows(db, "v[x] <- [[1,], [2,],]\n?[x] := v[x]") == [[1], [2]]
+
+    def test_a_doubled_comma_is_rejected(self, db):
+        rejected(db, A123 + "?[x] := a[x], x != 1,,")
+        rejected(db, A123 + "?[x,,] := a[x]")
+
+    def test_block_and_line_comments(self, db):
+        query = A123 + "?[x] := a[x], /* not\nthis */ x > 1 # nor this\n# or this"
+        assert rows(db, query) == [[2], [3]]
+
+    def test_unterminated_block_comment_is_rejected(self, db):
+        rejected(db, A123 + "?[x] := a[x] /* open", match="comment")
+
+    def test_double_slash_is_not_a_comment(self, db):
+        rejected(db, "?[a] := a = 1 // x")
+
+    def test_enclosing_braces(self, db):
+        assert rows(db, "{?[a] := a = 1}") == [[1]]
+
+
+class TestNumericLiterals:
+    def test_forms(self, db):
+        row, = rows(db, "?[a, b, c, d, e] := a = 1e3, b = 5., c = 0x1F, d = 1_000, e = 1.5e-1")
+        assert row == [1000.0, 5.0, 31, 1000, 0.15]
+        assert [type(cell) for cell in row] == [float, float, int, int, float]
+
+    def test_integer_out_of_range_is_rejected(self, db):
+        rejected(db, "?[a] := a = 99999999999999999999", match="integer")
+
+    def test_leading_dot_is_rejected(self, db):
+        rejected(db, "?[a] := a = .5")
+
+
 class TestNegatedGroups:
     """``not (...)`` is De Morgan's law over its atoms, as in CozoScript."""
 

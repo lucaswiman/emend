@@ -250,8 +250,83 @@ enum Tok {
     Minus,       // -
     Slash,       // /
     FatArrow,    // =>
-    Newline,
     Eof,
+}
+
+/// The numeric literal that starts at `start`, and where it ends.
+///
+/// CozoScript's forms: `42`, `1_000`, `0x1F`, `0o17`, `0b101`, `1.5`, `5.`,
+/// `1e3`, `1.5e-3`.  A literal with a point or an exponent is a float.
+fn number_token(input: &str, start: usize) -> Result<(Tok, usize), String> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let out_of_range =
+        |text: &str| format!("Cannot parse integer literal {text}: it does not fit in 64 bits");
+
+    if bytes[start] == b'0' && start + 1 < len {
+        let radix = match bytes[start + 1] {
+            b'x' | b'X' => 16,
+            b'o' | b'O' => 8,
+            b'b' | b'B' => 2,
+            _ => 0,
+        };
+        if radix != 0 {
+            let mut end = start + 2;
+            while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            let digits: String = input[start + 2..end].chars().filter(|c| *c != '_').collect();
+            let text = &input[start..end];
+            if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+                return Err(format!("invalid numeric literal {text}"));
+            }
+            let value = i64::from_str_radix(&digits, radix).map_err(|_| out_of_range(text))?;
+            return Ok((Tok::Int(value), end));
+        }
+    }
+
+    let mut end = start;
+    while end < len && (bytes[end].is_ascii_digit() || bytes[end] == b'_') {
+        end += 1;
+    }
+    let mut is_float = false;
+    if end < len && bytes[end] == b'.' {
+        is_float = true;
+        end += 1;
+        while end < len && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    if end < len && (bytes[end] == b'e' || bytes[end] == b'E') {
+        let mut exponent = end + 1;
+        if exponent < len && (bytes[exponent] == b'+' || bytes[exponent] == b'-') {
+            exponent += 1;
+        }
+        if exponent < len && bytes[exponent].is_ascii_digit() {
+            is_float = true;
+            end = exponent;
+            while end < len && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+        }
+    }
+    let text = &input[start..end];
+    if end < len && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
+        return Err(format!(
+            "invalid numeric literal {}",
+            &input[start..input[end..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(len, |n| end + n)]
+        ));
+    }
+    let digits: String = text.chars().filter(|c| *c != '_').collect();
+    if is_float {
+        let value: f64 = digits
+            .parse()
+            .map_err(|e| format!("invalid float literal {text}: {e}"))?;
+        Ok((Tok::Float(value), end))
+    } else {
+        let value: i64 = digits.parse().map_err(|_| out_of_range(text))?;
+        Ok((Tok::Int(value), end))
+    }
 }
 
 fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
@@ -263,16 +338,33 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
     while i < len {
         let b = bytes[i];
         match b {
-            b' ' | b'\t' | b'\r' => {
-                i += 1;
-            }
-            b'\n' => {
-                out.push(Tok::Newline);
+            // A newline is whitespace, as in CozoScript: a rule ends where the
+            // next token cannot continue it, not at the end of a line.
+            b' ' | b'\t' | b'\r' | b'\n' => {
                 i += 1;
             }
             b'#' => {
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                // `/* ... */`, which nests.
+                let mut open = 1usize;
+                i += 2;
+                while open > 0 {
+                    if i + 1 >= len {
+                        return Err("unterminated /* block comment in Datalog query".into());
+                    }
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        open += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        open -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
             b'"' | b'\'' => {
@@ -430,25 +522,9 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 i += 2;
             }
             b'0'..=b'9' => {
-                let start = i;
-                while i < len && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-                    i += 1;
-                    while i < len && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    let f: f64 = input[start..i]
-                        .parse()
-                        .map_err(|e| format!("invalid float literal: {e}"))?;
-                    out.push(Tok::Float(f));
-                } else {
-                    let n: i64 = input[start..i]
-                        .parse()
-                        .map_err(|e| format!("invalid int literal: {e}"))?;
-                    out.push(Tok::Int(n));
-                }
+                let (tok, next) = number_token(input, i)?;
+                out.push(tok);
+                i = next;
             }
             b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                 let start = i;
@@ -839,12 +915,6 @@ impl Parser {
         self.toks.get(self.pos).unwrap_or(&Tok::Eof)
     }
 
-    fn skip_newlines(&mut self) {
-        while matches!(self.peek(), Tok::Newline) {
-            self.pos += 1;
-        }
-    }
-
     fn next(&mut self) -> Tok {
         let t = self.peek().clone();
         if self.pos < self.toks.len() {
@@ -862,8 +932,37 @@ impl Parser {
         }
     }
 
+    /// CozoScript lets a query be written as one `{ ... }` block; a script of
+    /// several blocks is a chain of queries, which is not supported.
+    fn strip_enclosing_braces(&mut self) -> Result<(), String> {
+        if !matches!(self.toks.first(), Some(Tok::LBrace)) {
+            return Ok(());
+        }
+        let mut open = 0usize;
+        for (index, tok) in self.toks.iter().enumerate() {
+            match tok {
+                Tok::LBrace => open += 1,
+                Tok::RBrace => {
+                    open = open.saturating_sub(1);
+                    if open == 0 {
+                        if !matches!(self.toks.get(index + 1), Some(Tok::Eof)) {
+                            return Err("a script of several `{ ... }` query blocks is not \
+                                        supported; run one query at a time"
+                                .into());
+                        }
+                        self.toks.remove(index);
+                        self.toks.remove(0);
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err("unbalanced `{` at the start of the Datalog query".into())
+    }
+
     fn parse_program(&mut self, read_only: bool) -> Result<Program, String> {
-        self.skip_newlines();
+        self.strip_enclosing_braces()?;
         if matches!(self.peek(), Tok::DoubleColon) {
             self.next();
             if let Tok::Ident(cmd) = self.next() {
@@ -889,7 +988,6 @@ impl Parser {
         let mut offset = None;
 
         loop {
-            self.skip_newlines();
             match self.peek() {
                 Tok::Eof => break,
                 Tok::Colon => {
@@ -1029,6 +1127,9 @@ impl Parser {
             }
             if matches!(self.peek(), Tok::Comma) {
                 self.next();
+                if matches!(self.peek(), Tok::RBracket) {
+                    break; // trailing comma
+                }
             } else {
                 break;
             }
@@ -1041,27 +1142,21 @@ impl Parser {
             Tok::Param(p) => Ok(InlineSource::Param(p)),
             Tok::LBracket => {
                 let mut rows = Vec::new();
-                self.skip_newlines();
                 while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
                     self.expect(&Tok::LBracket)?;
                     let mut row = Vec::new();
-                    self.skip_newlines();
                     while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
                         row.push(self.parse_literal()?);
-                        self.skip_newlines();
                         if matches!(self.peek(), Tok::Comma) {
                             self.next();
-                            self.skip_newlines();
                         } else {
                             break;
                         }
                     }
                     self.expect(&Tok::RBracket)?;
                     rows.push(row);
-                    self.skip_newlines();
                     if matches!(self.peek(), Tok::Comma) {
                         self.next();
-                        self.skip_newlines();
                     } else {
                         break;
                     }
@@ -1092,13 +1187,10 @@ impl Parser {
             },
             Tok::LBracket => {
                 let mut items = Vec::new();
-                self.skip_newlines();
                 while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
                     items.push(self.nested(|parser| parser.parse_literal())?);
-                    self.skip_newlines();
                     if matches!(self.peek(), Tok::Comma) {
                         self.next();
-                        self.skip_newlines();
                     } else {
                         break;
                     }
@@ -1114,12 +1206,17 @@ impl Parser {
     fn parse_body(&mut self) -> Result<Body, String> {
         let mut items = Vec::new();
         loop {
-            self.skip_newlines();
             items.push(self.parse_disjunction()?);
-            if matches!(self.peek(), Tok::Comma) {
-                self.next();
-                self.skip_newlines();
-            } else {
+            if !matches!(self.peek(), Tok::Comma) {
+                break;
+            }
+            self.next();
+            // A trailing comma: the body ends at a `)`, a query option, the
+            // entry rule or the end of the query.
+            if matches!(
+                self.peek(),
+                Tok::RParen | Tok::RBrace | Tok::Colon | Tok::Question | Tok::Eof
+            ) {
                 break;
             }
         }
@@ -1131,7 +1228,6 @@ impl Parser {
         let mut alternatives = vec![self.parse_body_atom()?];
         while matches!(self.peek(), Tok::Ident(s) if s == "or") {
             self.next();
-            self.skip_newlines();
             alternatives.push(self.parse_body_atom()?);
         }
         Ok(if alternatives.len() == 1 {
@@ -1191,7 +1287,6 @@ impl Parser {
             self.next(); // consume '('
             let group = self.nested(|parser| {
                 let body = parser.parse_body()?;
-                parser.skip_newlines();
                 parser.expect(&Tok::RParen)?;
                 Ok(body)
             });
@@ -1220,13 +1315,10 @@ impl Parser {
         let args = match self.next() {
             Tok::LBracket => {
                 let mut terms = Vec::new();
-                self.skip_newlines();
                 while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
                     terms.push(self.parse_term()?);
-                    self.skip_newlines();
                     if matches!(self.peek(), Tok::Comma) {
                         self.next();
-                        self.skip_newlines();
                     } else {
                         break;
                     }
@@ -1236,24 +1328,19 @@ impl Parser {
             }
             Tok::LBrace => {
                 let mut pairs = Vec::new();
-                self.skip_newlines();
                 while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
                     let Tok::Ident(col) = self.next() else {
                         return Err("expected column name in named atom".into());
                     };
-                    self.skip_newlines();
                     let term = if matches!(self.peek(), Tok::Colon) {
                         self.next();
-                        self.skip_newlines();
                         self.parse_term()?
                     } else {
                         Term::Var(col.clone())
                     };
                     pairs.push((col, term));
-                    self.skip_newlines();
                     if matches!(self.peek(), Tok::Comma) {
                         self.next();
-                        self.skip_newlines();
                     } else {
                         break;
                     }
