@@ -7,7 +7,8 @@
 //! - Inline relations (`name[a, b] <- [[...]]` and `<- $param`)
 //! - Stored relations (positional `*rel[a, _]` and named `*rel{col: a}`)
 //! - Derived & recursive rules (stratified bottom-up fixpoint)
-//! - Stratified negation (`not rel[...]` and `not (e1, e2)`)
+//! - Stratified negation (`not rel[...]`), `or` between atoms and parenthesised
+//!   groups; `not (e1, e2)` is `not e1 or not e2`, as in CozoScript
 //! - Head aggregations (`count(x)`, `min(x)`, `max(x)`, `collect(x)`)
 //! - Expressions (`==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`/`and`, `||`/`or`,
 //!   `!`/`not`, `in [...]`, `+`, `-`, `*`, `/`, `starts_with`, `ends_with`,
@@ -533,12 +534,188 @@ enum BodyItem {
         name: String,
         args: AtomArgs,
     },
-    NegGroup(Vec<BodyItem>),
     Bind {
         var: String,
         expr: Expr,
     },
     Filter(Expr),
+}
+
+/// A rule body as written: atoms joined by `,` (and), `or` and `not`, with
+/// parentheses for grouping.
+///
+/// [`body_branches`] turns it into the conjunctions that are evaluated, the
+/// way CozoScript does: a negation is pushed down to the atoms (De Morgan),
+/// and every `or` splits the rule into one rule per alternative.  So
+/// `not (a[x], b[x])` means `not a[x] or not b[x]`, each atom negated on its
+/// own, with its own existential variables.
+#[derive(Debug, Clone)]
+enum Body {
+    Item(BodyItem),
+    And(Vec<Body>),
+    Or(Vec<Body>),
+    Not(Box<Body>),
+}
+
+/// The most conjunctions one rule body may expand to.
+const MAX_BODY_BRANCHES: usize = 256;
+
+/// Push negations down to the atoms (negation normal form).
+fn push_negation(body: Body, negate: bool) -> Result<Body, String> {
+    Ok(match body {
+        Body::Not(inner) => push_negation(*inner, !negate)?,
+        Body::And(items) | Body::Or(items) if items.len() == 1 => {
+            let only = items.into_iter().next().expect("one item");
+            push_negation(only, negate)?
+        }
+        Body::And(items) => {
+            let items = items
+                .into_iter()
+                .map(|item| push_negation(item, negate))
+                .collect::<Result<Vec<_>, _>>()?;
+            if negate { Body::Or(items) } else { Body::And(items) }
+        }
+        Body::Or(items) => {
+            let items = items
+                .into_iter()
+                .map(|item| push_negation(item, negate))
+                .collect::<Result<Vec<_>, _>>()?;
+            if negate { Body::And(items) } else { Body::Or(items) }
+        }
+        Body::Item(item) if !negate => Body::Item(item),
+        Body::Item(BodyItem::Atom { negated, stored, name, args }) => {
+            Body::Item(BodyItem::Atom { negated: !negated, stored, name, args })
+        }
+        Body::Item(BodyItem::Filter(expr)) => {
+            Body::Item(BodyItem::Filter(Expr::Not(Box::new(expr))))
+        }
+        Body::Item(BodyItem::Bind { var, .. }) => {
+            return Err(format!(
+                "unsafe negation: the unification `{var} = ...` cannot be negated; \
+                 compare with `!=` instead"
+            ));
+        }
+    })
+}
+
+/// The conjunctions of a body in negation normal form (disjunctive normal form).
+fn conjunctions(body: Body) -> Result<Vec<Vec<BodyItem>>, String> {
+    let too_many = || {
+        format!(
+            "rule body expands to more than {MAX_BODY_BRANCHES} `or` branches; \
+             split it into separate rules"
+        )
+    };
+    Ok(match body {
+        Body::Item(item) => vec![vec![item]],
+        Body::Not(_) => unreachable!("negations are pushed down before expansion"),
+        Body::Or(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                out.extend(conjunctions(item)?);
+                if out.len() > MAX_BODY_BRANCHES {
+                    return Err(too_many());
+                }
+            }
+            out
+        }
+        Body::And(items) => {
+            let mut out: Vec<Vec<BodyItem>> = vec![Vec::new()];
+            for item in items {
+                let alternatives = conjunctions(item)?;
+                if out.len().saturating_mul(alternatives.len()) > MAX_BODY_BRANCHES {
+                    return Err(too_many());
+                }
+                let mut next = Vec::with_capacity(out.len() * alternatives.len());
+                for prefix in &out {
+                    for alternative in &alternatives {
+                        let mut conjunction = prefix.clone();
+                        conjunction.extend(alternative.iter().cloned());
+                        next.push(conjunction);
+                    }
+                }
+                out = next;
+            }
+            out
+        }
+    })
+}
+
+/// The conjunctions a rule body stands for; each becomes a rule of its own.
+fn body_branches(body: Body) -> Result<Vec<Vec<BodyItem>>, String> {
+    let branches = conjunctions(push_negation(body, false)?)?;
+    for branch in &branches {
+        check_negation_is_safe(branch)?;
+    }
+    Ok(branches)
+}
+
+fn atom_terms(args: &AtomArgs) -> Vec<&Term> {
+    match args {
+        AtomArgs::Positional(terms) => terms.iter().collect(),
+        AtomArgs::Named(pairs) => pairs.iter().map(|(_, term)| term).collect(),
+    }
+}
+
+fn atom_vars(args: &AtomArgs) -> impl Iterator<Item = &String> {
+    atom_terms(args).into_iter().filter_map(|term| match term {
+        Term::Var(name) => Some(name),
+        _ => None,
+    })
+}
+
+/// The variables a conjunction binds: those of its positive atoms, and those
+/// unified with an expression over variables that are bound.
+fn bound_variables(body: &[BodyItem]) -> FxHashSet<String> {
+    let mut bound: FxHashSet<String> = FxHashSet::default();
+    for item in body {
+        if let BodyItem::Atom { negated: false, args, .. } = item {
+            bound.extend(atom_vars(args).cloned());
+        }
+    }
+    loop {
+        let mut changed = false;
+        for item in body {
+            if let BodyItem::Bind { var, expr } = item {
+                if bound.contains(var) {
+                    continue;
+                }
+                let mut needed = FxHashSet::default();
+                expr_vars(expr, &mut needed);
+                if needed.iter().all(|name| bound.contains(name)) {
+                    bound.insert(var.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return bound;
+        }
+    }
+}
+
+/// A negated atom has to share a bound variable with the rest of its rule
+/// (its other variables are existential); otherwise it does not depend on the
+/// row at all, which CozoScript rejects as unsafe.
+fn check_negation_is_safe(body: &[BodyItem]) -> Result<(), String> {
+    let bound = bound_variables(body);
+    for item in body {
+        let BodyItem::Atom { negated: true, stored, name, args } = item else {
+            continue;
+        };
+        let terms = atom_terms(args);
+        let open = terms
+            .iter()
+            .any(|term| matches!(term, Term::Var(_) | Term::Wildcard));
+        if open && !atom_vars(args).any(|var| bound.contains(var)) {
+            let star = if *stored { "*" } else { "" };
+            return Err(format!(
+                "unsafe negation: `not {star}{name}[...]` shares no variable with a \
+                 positive atom of its rule"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -684,7 +861,13 @@ impl Parser {
                         }
                         Tok::Assign => {
                             let body = self.parse_body()?;
-                            rules.push(Rule { name, head, body });
+                            for branch in body_branches(body)? {
+                                rules.push(Rule {
+                                    name: name.clone(),
+                                    head: head.clone(),
+                                    body: branch,
+                                });
+                            }
                         }
                         other => {
                             return Err(format!(
@@ -861,11 +1044,12 @@ impl Parser {
         }
     }
 
-    fn parse_body(&mut self) -> Result<Vec<BodyItem>, String> {
+    /// `disjunction, disjunction, ...`
+    fn parse_body(&mut self) -> Result<Body, String> {
         let mut items = Vec::new();
         loop {
             self.skip_newlines();
-            items.push(self.parse_body_item()?);
+            items.push(self.parse_disjunction()?);
             if matches!(self.peek(), Tok::Comma) {
                 self.next();
                 self.skip_newlines();
@@ -873,7 +1057,22 @@ impl Parser {
                 break;
             }
         }
-        Ok(items)
+        Ok(Body::And(items))
+    }
+
+    /// `atom or atom or ...`: `or` binds tighter than the comma.
+    fn parse_disjunction(&mut self) -> Result<Body, String> {
+        let mut alternatives = vec![self.parse_body_atom()?];
+        while matches!(self.peek(), Tok::Ident(s) if s == "or") {
+            self.next();
+            self.skip_newlines();
+            alternatives.push(self.parse_body_atom()?);
+        }
+        Ok(if alternatives.len() == 1 {
+            alternatives.pop().expect("one alternative")
+        } else {
+            Body::Or(alternatives)
+        })
     }
 
     fn is_atom_start(&self, offset: usize) -> bool {
@@ -886,38 +1085,19 @@ impl Parser {
         }
     }
 
-    fn parse_body_item(&mut self) -> Result<BodyItem, String> {
-        // Check `not ...`
+    /// One atom of a body: `not atom`, a relation or rule application, a
+    /// unification, a condition, or a parenthesised body.
+    fn parse_body_atom(&mut self) -> Result<Body, String> {
+        // `not` negates the whole atom that follows, so `not a == 1 && b`
+        // is `not (a == 1 && b)`; `!` is the operator that negates one operand.
         if matches!(self.peek(), Tok::Ident(s) if s == "not") {
-            let save = self.pos;
             self.next();
-            if self.is_atom_start(self.pos) {
-                let mut atom = self.parse_atom()?;
-                if let BodyItem::Atom { ref mut negated, .. } = atom {
-                    *negated = true;
-                }
-                return Ok(atom);
-            }
-            if matches!(self.peek(), Tok::LParen) {
-                // Check if grouped conjunction `not (item1, item2)` vs expression `not (a || b)`
-                self.next();
-                let mut group = Vec::new();
-                loop {
-                    group.push(self.parse_body_item()?);
-                    if matches!(self.peek(), Tok::Comma) {
-                        self.next();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect(&Tok::RParen)?;
-                return Ok(BodyItem::NegGroup(group));
-            }
-            self.pos = save;
+            let inner = self.parse_body_atom()?;
+            return Ok(Body::Not(Box::new(inner)));
         }
 
         if self.is_atom_start(self.pos) {
-            return self.parse_atom();
+            return Ok(Body::Item(self.parse_atom()?));
         }
 
         // Check `var = expr` (single `=`, not `==`)
@@ -929,11 +1109,35 @@ impl Parser {
             };
             self.next(); // consume '='
             let expr = self.parse_expr()?;
-            return Ok(BodyItem::Bind { var, expr });
+            return Ok(Body::Item(BodyItem::Bind { var, expr }));
+        }
+
+        if matches!(self.peek(), Tok::LParen) {
+            // `(` opens either a parenthesised expression, `(a || b) && c`,
+            // or a parenthesised body, `(p[x], q[x])`.  Try the expression
+            // first, as CozoScript does.
+            let start = self.pos;
+            let (expr_error, expr_stop) = match self.parse_expr() {
+                Ok(expr) => return Ok(Body::Item(BodyItem::Filter(expr))),
+                Err(error) => (error, self.pos),
+            };
+            self.pos = start;
+            self.next(); // consume '('
+            let group = self.parse_body().and_then(|body| {
+                self.skip_newlines();
+                self.expect(&Tok::RParen)?;
+                Ok(body)
+            });
+            return match group {
+                Ok(body) => Ok(body),
+                // Report whichever reading got further into the text.
+                Err(_) if expr_stop > self.pos => Err(expr_error),
+                Err(error) => Err(error),
+            };
         }
 
         let expr = self.parse_expr()?;
-        Ok(BodyItem::Filter(expr))
+        Ok(Body::Item(BodyItem::Filter(expr)))
     }
 
     fn parse_atom(&mut self) -> Result<BodyItem, String> {
@@ -1026,8 +1230,7 @@ impl Parser {
 
     fn parse_or(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_and()?;
-        while matches!(self.peek(), Tok::OrOr) || matches!(self.peek(), Tok::Ident(s) if s == "or")
-        {
+        while matches!(self.peek(), Tok::OrOr) {
             self.next();
             let right = self.parse_and()?;
             left = Expr::Bin {
@@ -1602,7 +1805,6 @@ fn collect_deps(items: &[BodyItem], in_neg: bool, out: &mut Vec<(String, bool)>)
                     out.push((name.clone(), in_neg || *negated));
                 }
             }
-            BodyItem::NegGroup(inner) => collect_deps(inner, true, out),
             BodyItem::Bind { .. } | BodyItem::Filter(_) => {}
         }
     }
@@ -1632,31 +1834,16 @@ fn expr_vars(expr: &Expr, out: &mut FxHashSet<String>) {
     }
 }
 
-fn item_required_vars(item: &BodyItem) -> FxHashSet<String> {
+/// The variables that have to be bound before `item` can run: all of a
+/// condition's or a unification's inputs, and those variables of a negated
+/// atom that the rule binds at all (`bindable`); the rest are existential.
+fn item_required_vars(item: &BodyItem, bindable: &FxHashSet<String>) -> FxHashSet<String> {
     let mut vars = FxHashSet::default();
     match item {
         BodyItem::Bind { expr, .. } => expr_vars(expr, &mut vars),
         BodyItem::Filter(e) => expr_vars(e, &mut vars),
-        BodyItem::Atom { negated: true, args, .. } => match args {
-            AtomArgs::Positional(ts) => {
-                for t in ts {
-                    if let Term::Var(v) = t {
-                        vars.insert(v.clone());
-                    }
-                }
-            }
-            AtomArgs::Named(ps) => {
-                for (_, t) in ps {
-                    if let Term::Var(v) = t {
-                        vars.insert(v.clone());
-                    }
-                }
-            }
-        },
-        BodyItem::NegGroup(inner) => {
-            for sub in inner {
-                vars.extend(item_required_vars(sub));
-            }
+        BodyItem::Atom { negated: true, args, .. } => {
+            vars.extend(atom_vars(args).filter(|v| bindable.contains(*v)).cloned());
         }
         BodyItem::Atom { negated: false, .. } => {}
     }
@@ -1672,6 +1859,7 @@ fn eval_rule_body(
     // Schedule body items: positive atoms & bindings as soon as their inputs are bound,
     // filters & negations as soon as all referenced variables are bound.
     let mut remaining: Vec<usize> = (0..body.len()).collect();
+    let bindable = bound_variables(body);
     let mut bound_vars: FxHashSet<String> = FxHashSet::default();
     let mut envs: Vec<FxHashMap<String, DValue>> = vec![FxHashMap::default()];
 
@@ -1688,7 +1876,7 @@ fn eval_rule_body(
                 let item = &body[idx];
                 let prio = match item {
                     BodyItem::Filter(_) => {
-                        let req = item_required_vars(item);
+                        let req = item_required_vars(item, &bindable);
                         if req.iter().all(|v| bound_vars.contains(v)) {
                             Some(0usize)
                         } else {
@@ -1704,8 +1892,8 @@ fn eval_rule_body(
                             None
                         }
                     }
-                    BodyItem::Atom { negated: true, .. } | BodyItem::NegGroup(_) => {
-                        let req = item_required_vars(item);
+                    BodyItem::Atom { negated: true, .. } => {
+                        let req = item_required_vars(item, &bindable);
                         if req.iter().all(|v| bound_vars.contains(v)) {
                             Some(2usize)
                         } else {
@@ -1765,16 +1953,6 @@ fn eval_rule_body(
                     next_envs.push(env);
                 }
                 bound_vars.insert(var.clone());
-                envs = next_envs;
-            }
-            BodyItem::NegGroup(inner) => {
-                let mut next_envs = Vec::new();
-                for env in envs {
-                    let matched = eval_group_exists(db, inner, &env, relations, params)?;
-                    if !matched {
-                        next_envs.push(env);
-                    }
-                }
                 envs = next_envs;
             }
             BodyItem::Atom {
@@ -2095,66 +2273,6 @@ fn atom_matches_any(
         }
         Ok(false)
     }
-}
-
-fn eval_group_exists(
-    db: &mut FactDbInner,
-    items: &[BodyItem],
-    base_env: &FxHashMap<String, DValue>,
-    relations: &FxHashMap<String, FxHashSet<Vec<DValue>>>,
-    params: &FxHashMap<String, DValue>,
-) -> Result<bool, String> {
-    let mut envs = vec![base_env.clone()];
-    for item in items {
-        let mut next = Vec::new();
-        for env in envs {
-            match item {
-                BodyItem::Filter(e) => {
-                    if as_bool(&eval_expr(e, &env, params)?) {
-                        next.push(env);
-                    }
-                }
-                BodyItem::Bind { var, expr } => {
-                    let val = eval_expr(expr, &env, params)?;
-                    let mut ne = env;
-                    if ne.get(var).map_or(true, |ex| ex == &val) {
-                        ne.insert(var.clone(), val);
-                        next.push(ne);
-                    }
-                }
-                BodyItem::Atom {
-                    negated: false,
-                    stored,
-                    name,
-                    args,
-                } => {
-                    if atom_matches_any(db, *stored, name, args, &env, relations, params)? {
-                        next.push(env);
-                    }
-                }
-                BodyItem::Atom {
-                    negated: true,
-                    stored,
-                    name,
-                    args,
-                } => {
-                    if !atom_matches_any(db, *stored, name, args, &env, relations, params)? {
-                        next.push(env);
-                    }
-                }
-                BodyItem::NegGroup(inner) => {
-                    if !eval_group_exists(db, inner, &env, relations, params)? {
-                        next.push(env);
-                    }
-                }
-            }
-        }
-        envs = next;
-        if envs.is_empty() {
-            return Ok(false);
-        }
-    }
-    Ok(!envs.is_empty())
 }
 
 fn aggregate_rows(
