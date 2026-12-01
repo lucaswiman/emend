@@ -871,3 +871,55 @@ def test_map_never_rewrites_a_file_it_could_not_load(tmp_path: Path, content: st
         assert res.returncode != 0, args
         assert "error" in res.stderr.lower()
         assert path.read_text(encoding="utf-8") == content
+
+
+# ---------------------------------------------------------------------------
+# edit replace: captures are substituted once; nothing is half-applied
+# ---------------------------------------------------------------------------
+
+
+def test_replace_never_rescans_captured_text(tmp_path: Path) -> None:
+    """A capture whose text contains `$B` must not have that `$B` substituted."""
+    source = 'emit("price $B", total)\n'
+    edit = ["edit", "replace", "emit($A, $B)", "send($B, $A)", "d.py", "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {"d.py": source}, edit)
+    assert rust.returncode == 0, rust.stderr
+    expected = 'send(total, "price $B")\n'
+    assert (py_root / "d.py").read_text(encoding="utf-8") == expected
+    assert (rust_root / "d.py").read_text(encoding="utf-8") == expected
+    # The old result depended on per-process hash order; repeat in fresh processes.
+    for attempt in range(8):
+        root = _project(tmp_path / f"again{attempt}", {"d.py": source})
+        assert _run(edit, root).returncode == 0
+        assert (root / "d.py").read_text(encoding="utf-8") == expected
+
+
+def test_replace_skips_non_utf8_files_and_applies_the_rest(tmp_path: Path) -> None:
+    files = {"a.py": "print(1)\n", "z.py": "print(3)\n"}
+    latin = b'x = "caf\xe9"\nprint(2)\n'
+    edit = ["edit", "replace", "print($A)", "log($A)", ".", "--apply"]
+    rust_root = _project(tmp_path / "rust" / "proj", files)
+    py_root = _project(tmp_path / "python" / "proj", files)
+    for root in (rust_root, py_root):
+        (root / "m_latin.py").write_bytes(latin)
+    rust = _run(edit, rust_root)
+    py = _py(edit, py_root)
+    assert rust.returncode == 0, rust.stderr
+    assert py.returncode == 0, py.stderr
+    for rel in files:
+        after = (rust_root / rel).read_text(encoding="utf-8")
+        assert after == (py_root / rel).read_text(encoding="utf-8")
+        assert after.startswith("log(")
+    assert (rust_root / "m_latin.py").read_bytes() == latin
+    assert "m_latin.py" in rust.stderr and "UTF-8" in rust.stderr
+
+
+def test_replace_that_would_break_syntax_writes_nothing(tmp_path: Path) -> None:
+    files = {"a.py": "old_api(1)\n", "b.py": "def f():\n    return old_api(2)\n"}
+    root = _project(tmp_path, files)
+    res = _run(["edit", "replace", "old_api($X)", "new_api($X", ".", "--apply"], root)
+    assert res.returncode != 0
+    assert res.stdout == ""
+    assert "unparseable" in res.stderr
+    for rel, text in files.items():
+        assert (root / rel).read_text(encoding="utf-8") == text

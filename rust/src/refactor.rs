@@ -978,7 +978,16 @@ pub fn find_pattern_in_files_rs(
             .par_iter()
             .filter_map(|path| {
                 let bytes = std::fs::read(path).ok()?;
-                let source = String::from_utf8_lossy(&bytes);
+                // A lossy decode would shift every byte offset after the first
+                // invalid byte, and those offsets drive edits. Skip the file
+                // and say so.
+                let source = match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        eprintln!("warning: skipping {path}: not valid UTF-8");
+                        return None;
+                    }
+                };
                 let tree = parse_by_extension(&source, &ext)?;
                 let spans = find_pattern_spans_in_tree(
                     &tree,
@@ -1028,16 +1037,33 @@ pub fn find_pattern_in_files_rs(
 }
 
 /// Interpolate captured metavariables (`$...NAME` and `$NAME`) into a replacement template.
+///
+/// The template is scanned once: text that comes from a capture is never
+/// scanned for further metavariables, so a captured `"price $B"` stays as
+/// written whatever else was captured.
 pub fn interpolate_replacement(template: &str, captures: &HashMap<String, String>) -> String {
-    let mut keys: Vec<&String> = captures.keys().collect();
-    keys.sort_by(|a, b| b.len().cmp(&a.len()));
-    let mut result = template.to_string();
-    for k in keys {
-        let val = &captures[k];
-        result = result.replace(&format!("$...{k}"), val);
-        result = result.replace(&format!("${k}"), val);
+    // Longest name first, so `$FOOBAR` is not read as `$FOO` followed by `BAR`.
+    let mut names: Vec<&str> = captures.keys().map(String::as_str).collect();
+    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let reference = after.strip_prefix("...").unwrap_or(after);
+        match names.iter().find(|name| reference.starts_with(**name)) {
+            Some(name) => {
+                out.push_str(&captures[*name]);
+                rest = &reference[name.len()..];
+            }
+            None => {
+                out.push('$');
+                rest = after;
+            }
+        }
     }
-    result
+    out.push_str(rest);
+    out
 }
 
 /// Generate a standard unified diff between `old_text` and `new_text`.
@@ -1093,6 +1119,10 @@ pub fn unified_diff_rs(file_path: &str, old_text: &str, new_text: &str) -> Strin
 }
 
 /// Pattern-based replacement across `files` with optional `--apply`.
+///
+/// All files are rewritten in memory and checked first; a replacement that
+/// would leave a parseable file unparseable is an error and nothing is
+/// written. Files that are not valid UTF-8 are skipped with a warning.
 pub fn replace_pattern_in_files_rs(
     pattern_str: &str,
     replacement: &str,
@@ -1107,15 +1137,16 @@ pub fn replace_pattern_in_files_rs(
         by_file.entry(m.file.clone()).or_default().push(m);
     }
 
-    let mut diffs = Vec::new();
     let mut file_keys: Vec<String> = by_file.keys().cloned().collect();
     file_keys.sort();
 
+    // Phase 1: plan.
+    let mut planned: Vec<(String, String, String, usize)> = Vec::new();
     for file in file_keys {
         let mut hits = by_file.remove(&file).unwrap_or_default();
         hits.sort_by_key(|h| (h.start_byte, std::cmp::Reverse(h.end_byte)));
 
-        let old_text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let old_text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
         let mut ft = FileTransform::new(old_text.clone());
         let mut last_end = 0usize;
         let mut count = 0usize;
@@ -1132,21 +1163,37 @@ pub fn replace_pattern_in_files_rs(
             continue;
         }
         let Some(new_text) = ft.apply() else {
-            continue;
+            return Err(format!("{file}: replacements overlap; nothing written"));
         };
-        let diff = unified_diff_rs(&file, &old_text, &new_text);
-        if !diff.is_empty() {
-            if apply {
-                std::fs::write(&file, &new_text).map_err(|e| e.to_string())?;
-            }
-            diffs.push(FileDiffRs {
-                file,
-                diff,
-                replacements: count,
-            });
+        if new_text == old_text {
+            continue;
+        }
+        let ext = Path::new(&file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("py");
+        if edit_breaks_syntax_rs(&old_text, &new_text, ext) {
+            return Err(format!(
+                "The replacement would leave {file} unparseable; nothing written"
+            ));
+        }
+        planned.push((file, old_text, new_text, count));
+    }
+
+    // Phase 2: report, and write only when asked to.
+    if apply {
+        for (file, _, new_text, _) in &planned {
+            write_file_atomic_rs(Path::new(file), new_text)?;
         }
     }
-    Ok(diffs)
+    Ok(planned
+        .into_iter()
+        .map(|(file, old_text, new_text, replacements)| FileDiffRs {
+            diff: unified_diff_rs(&file, &old_text, &new_text),
+            file,
+            replacements,
+        })
+        .collect())
 }
 
 /// Whether a file's text was parseable before an edit and no longer is.
