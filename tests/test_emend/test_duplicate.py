@@ -1185,3 +1185,154 @@ class TestDuplicateCodeViaRunChecks:
             "the duplicate section was not wired through"
         )
         assert all(v.kind == "duplicate-code" for v in dup)
+
+
+# ---------------------------------------------------------------------------
+# Malformed cached payloads
+# ---------------------------------------------------------------------------
+#
+# ``dup_cache`` rows live in the analysed checkout and are untrusted.  A row
+# that decodes but has the wrong shape used to raise ``KeyError``/``IndexError``
+# from the Python clustering code; the native clustering must do the same and
+# never panic (a ``PanicException`` is a ``BaseException`` and escapes every
+# ``except Exception`` between here and the user).
+
+
+class TestMalformedDuplicatePayloads:
+    _SEQUENCE = {
+        "function_qn": "f",
+        "hashes": ["a", "b", "c", "d"],
+        "line_ranges": [[0, 0], [1, 1], [2, 2], [3, 3]],
+        "kinds": ["expression_statement"] * 4,
+    }
+
+    @staticmethod
+    def _subtree(**changes):
+        subtree = {
+            "start_line": 0, "end_line": 5, "symbol": "f", "root_kind": "function_definition",
+            "node_count": 40, "total_lines": 6, "canonical_hash": "h" * 32, "score": 100.0,
+            "kind_seq": ["function_definition", "block"], "token_seq": ["a", "b", "c", "d", "e"],
+        }
+        subtree.update(changes)
+        return {key: value for key, value in subtree.items() if value is not ...}
+
+    @pytest.mark.parametrize("missing", ["start_line", "end_line", "node_count", "canonical_hash"])
+    def test_exact_clustering_missing_key_is_a_key_error(self, missing):
+        from emend import emend_core
+
+        payloads = [
+            ("a.py", [self._subtree(**{missing: ...})]),
+            ("b.py", [self._subtree()]),
+        ]
+        with pytest.raises(KeyError, match=missing):
+            emend_core.cluster_exact_duplicates(payloads)
+
+    def test_exact_clustering_rejects_non_dict_and_wrong_types(self):
+        from emend import emend_core
+
+        with pytest.raises(TypeError):
+            emend_core.cluster_exact_duplicates([("a.py", ["not a dict"])])
+        with pytest.raises(TypeError):
+            emend_core.cluster_exact_duplicates([("a.py", [self._subtree(start_line="x")])])
+        with pytest.raises((TypeError, OverflowError)):
+            emend_core.cluster_exact_duplicates([("a.py", [self._subtree(end_line=-1)])])
+
+    def test_exact_clustering_survives_absurd_line_numbers(self):
+        from emend import emend_core
+
+        huge = 2**64 - 1
+        payloads = [
+            (name, [self._subtree(start_line=huge, end_line=huge, total_lines=3)])
+            for name in ("a.py", "b.py")
+        ]
+        (cluster,) = emend_core.cluster_exact_duplicates(payloads)
+        assert len(cluster["members"]) == 2
+
+    @pytest.mark.parametrize("missing", ["file", "hashes", "line_ranges", "kinds"])
+    def test_sequence_clustering_missing_key_is_a_key_error(self, missing):
+        from emend import emend_core
+
+        good = {"file": "a.py", **self._SEQUENCE}
+        bad = {key: value for key, value in {"file": "b.py", **self._SEQUENCE}.items() if key != missing}
+        with pytest.raises(KeyError, match=missing):
+            emend_core.cluster_sequence_duplicates([good, bad])
+
+    @pytest.mark.parametrize("line_ranges", [
+        [[0], [1, 1], [2, 2], [3, 3]],     # an entry that is not a [start, end] pair
+        [[0, 0], [1, 1], [2, 2], []],
+        [[0, 0], [1, 1]],                  # fewer ranges than statements
+    ])
+    def test_sequence_clustering_short_line_ranges_is_an_index_error(self, line_ranges):
+        from emend import emend_core
+
+        seqs = [
+            {"file": "a.py", **self._SEQUENCE},
+            {"file": "b.py", **self._SEQUENCE, "line_ranges": line_ranges},
+        ]
+        with pytest.raises(IndexError):
+            emend_core.cluster_sequence_duplicates(seqs, min_lines=1)
+
+    def test_sequence_clustering_tolerates_kinds_shorter_than_hashes(self):
+        """A short ``kinds`` list only lowers the score, as slicing it did in Python."""
+        from emend import emend_core
+
+        full = [
+            {"file": name, **self._SEQUENCE} for name in ("a.py", "b.py")
+        ]
+        short = [dict(seq, kinds=[]) for seq in full]
+        (expected,) = emend_core.cluster_sequence_duplicates(full, min_lines=1)
+        (cluster,) = emend_core.cluster_sequence_duplicates(short, min_lines=1)
+        assert cluster["members"] == expected["members"]
+        # score = 10 per statement + 3 per distinct kind (+20 across files)
+        assert expected["score"] == 4 * 10.0 + 3.0 + 20.0
+        assert cluster["score"] == 4 * 10.0 + 20.0
+
+    def test_sequence_clustering_skips_reversed_line_ranges(self):
+        """``end < start`` gives a negative span, which is below any ``min_lines``."""
+        from emend import emend_core
+
+        seqs = [
+            {"file": name, **self._SEQUENCE, "line_ranges": [[9, 0]] * 4}
+            for name in ("a.py", "b.py")
+        ]
+        assert emend_core.cluster_sequence_duplicates(seqs, min_lines=1) == []
+
+    @pytest.fixture
+    def project_with_malformed_cache_row(self, tmp_path):
+        import sqlite3
+
+        from emend import cache_codec
+        from emend.duplicate import DUP_CACHE_VERSION, _duplicate_cache_key
+        from emend.transform import _cache_db_dir, warm_caches
+
+        body = "".join(f"    total += compute({index})\n" for index in range(8))
+        for name in ("first", "second"):
+            (tmp_path / f"{name}.py").write_text(f"def {name}(total):\n{body}    return total\n")
+        warm_caches(str(tmp_path), type_engine=None, build_duplicates=True)
+
+        source = tmp_path / "first.py"
+        row = cache_codec.encode({"subtrees": [{"symbol": "x"}], "sequences": []})
+        with sqlite3.connect(_cache_db_dir(str(tmp_path)) / "parse.db") as db:
+            assert db.execute(
+                "UPDATE dup_cache SET data = ? WHERE hash = ? AND version = ?",
+                (row, _duplicate_cache_key(str(source), source.read_text()), DUP_CACHE_VERSION),
+            ).rowcount == 1
+        return tmp_path
+
+    def test_query_with_malformed_cache_row_raises_an_ordinary_error(
+        self, project_with_malformed_cache_row,
+    ):
+        from emend.duplicate import query_duplicates
+
+        with pytest.raises(KeyError):
+            query_duplicates(str(project_with_malformed_cache_row), min_lines=3)
+
+    def test_cli_reports_malformed_cache_row_as_an_error(self, project_with_malformed_cache_row):
+        from typer.testing import CliRunner
+        from emend.cli import app
+
+        # A panic is a BaseException and would escape ``invoke`` altogether; the
+        # command must fail with the ordinary exception it raised before the port.
+        result = CliRunner().invoke(app, ["analyze", "dupes", str(project_with_malformed_cache_row)])
+        assert result.exit_code == 1
+        assert isinstance(result.exception, KeyError)

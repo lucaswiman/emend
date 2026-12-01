@@ -13,6 +13,8 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "python")]
+use pyo3::exceptions::{PyIndexError, PyKeyError};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3::types::{PyDict, PyList};
@@ -1059,8 +1061,8 @@ pub fn cluster_exact_duplicates_rs(
             groups[idx].push(ExactCand {
                 file: file_path.as_str(),
                 symbol: s.symbol.as_str(),
-                start_line_1: s.start_line + 1,
-                end_line_1: s.end_line + 1,
+                start_line_1: s.start_line.saturating_add(1),
+                end_line_1: s.end_line.saturating_add(1),
                 node_count: s.node_count,
                 unique_non_kw: uniq_non_kw,
                 kind_seq: &s.kind_seq,
@@ -1337,7 +1339,10 @@ pub fn cluster_sequence_duplicates_rs(
                 if pos + length > ranges.len() {
                     continue;
                 }
-                if ranges[pos + length - 1][1] - ranges[pos][0] + 1 < min_lines {
+                // Signed, as in `end - start + 1 < min_lines`: a reversed range
+                // (possible in a cached payload) is a negative span, never a wrap.
+                let span = ranges[pos + length - 1][1] as i128 - ranges[pos][0] as i128 + 1;
+                if span < min_lines as i128 {
                     continue;
                 }
                 if pos >= *last_end.get(&seq_i).unwrap_or(&0) {
@@ -1364,9 +1369,11 @@ pub fn cluster_sequence_duplicates_rs(
             let mut files: FxHashSet<&str> = FxHashSet::default();
             for &(seq_i, pos) in &nonoverlapping {
                 let s = &all_seqs[seq_i];
-                let start_1 = s.line_ranges[pos][0] + 1;
-                let end_1 = s.line_ranges[pos + length - 1][1] + 1;
-                for k in &s.kinds[pos..pos + length] {
+                let start_1 = s.line_ranges[pos][0].saturating_add(1);
+                let end_1 = s.line_ranges[pos + length - 1][1].saturating_add(1);
+                // `kinds` may be shorter than `hashes` in a cached payload; like a
+                // Python slice, take what is there.
+                for k in s.kinds.iter().skip(pos).take(length) {
                     kinds.insert(k.as_str());
                 }
                 files.insert(s.file.as_str());
@@ -1564,9 +1571,22 @@ pub fn extract_duplicate_payloads_from_paths<'py>(
     Ok(dict)
 }
 
+/// `d[key]`, raising `KeyError` like Python when the key is absent.
+///
+/// Payloads reach the clustering entry points from `dup_cache` rows, which are
+/// untrusted: a malformed row must surface as an ordinary exception, as it did
+/// when clustering was Python, never as a panic.
+#[cfg(feature = "python")]
+fn required_item<'py>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    d.get_item(key)?
+        .ok_or_else(|| PyKeyError::new_err(key.to_string()))
+}
+
 /// Cluster exact duplicate subtrees in Rust (including all boilerplate heuristics).
 ///
 /// `cached_subtrees` is a list of `(file_path, list[subtree_dict])` pairs.
+/// Raises `KeyError` for a subtree without `start_line`, `end_line`,
+/// `node_count` or `canonical_hash`, and `TypeError` for values of the wrong type.
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (cached_subtrees, min_lines=3, cross_file=None))]
@@ -1583,8 +1603,8 @@ pub fn cluster_exact_duplicates<'py>(
         let mut subtrees = Vec::with_capacity(subtrees_obj.len());
         for s_obj in subtrees_obj.iter() {
             let d = s_obj.cast::<PyDict>()?;
-            let start_line: usize = d.get_item("start_line")?.unwrap().extract()?;
-            let end_line: usize = d.get_item("end_line")?.unwrap().extract()?;
+            let start_line: usize = required_item(d, "start_line")?.extract()?;
+            let end_line: usize = required_item(d, "end_line")?.extract()?;
             let total_lines: usize = match d.get_item("total_lines")? {
                 Some(v) => v.extract()?,
                 None => end_line.saturating_sub(start_line) + 1,
@@ -1597,8 +1617,8 @@ pub fn cluster_exact_duplicates<'py>(
                 Some(v) => v.extract()?,
                 None => String::new(),
             };
-            let node_count: usize = d.get_item("node_count")?.unwrap().extract()?;
-            let canonical_hash: String = d.get_item("canonical_hash")?.unwrap().extract()?;
+            let node_count: usize = required_item(d, "node_count")?.extract()?;
+            let canonical_hash: String = required_item(d, "canonical_hash")?.extract()?;
             let score: f64 = match d.get_item("score")? {
                 Some(v) => v.extract()?,
                 None => 0.0,
@@ -1639,6 +1659,10 @@ pub fn cluster_exact_duplicates<'py>(
 }
 
 /// Cluster contiguous statement-sequence duplicates in Rust using suffix-array LCP + DSU.
+///
+/// Raises `KeyError` for a sequence without `file`, `hashes`, `line_ranges` or
+/// `kinds`, and `IndexError` when `line_ranges` has fewer entries than `hashes`
+/// or an entry that is not a `[start, end]` pair.
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (all_seqs, min_lines=3, cross_file=None))]
@@ -1651,18 +1675,30 @@ pub fn cluster_sequence_duplicates<'py>(
     let mut seqs: Vec<SeqInput> = Vec::with_capacity(all_seqs.len());
     for item in all_seqs.iter() {
         let d = item.cast::<PyDict>()?;
-        let file: String = d.get_item("file")?.unwrap().extract()?;
+        let file: String = required_item(d, "file")?.extract()?;
         let function_qn: String = match d.get_item("function_qn")? {
             Some(v) => v.extract()?,
             None => String::new(),
         };
-        let hashes: Vec<String> = d.get_item("hashes")?.unwrap().extract()?;
-        let raw_ranges: Vec<Vec<usize>> = d.get_item("line_ranges")?.unwrap().extract()?;
+        let hashes: Vec<String> = required_item(d, "hashes")?.extract()?;
+        let raw_ranges: Vec<Vec<usize>> = required_item(d, "line_ranges")?.extract()?;
+        if raw_ranges.len() < hashes.len() {
+            return Err(PyIndexError::new_err(format!(
+                "line_ranges has {} entries for {} hashes in {file}",
+                raw_ranges.len(),
+                hashes.len()
+            )));
+        }
         let line_ranges: Vec<[usize; 2]> = raw_ranges
-            .into_iter()
-            .map(|r| [r[0], r[1]])
-            .collect();
-        let kinds: Vec<String> = d.get_item("kinds")?.unwrap().extract()?;
+            .iter()
+            .map(|r| match r.as_slice() {
+                [start, end, ..] => Ok([*start, *end]),
+                _ => Err(PyIndexError::new_err(format!(
+                    "line_ranges entry is not a [start, end] pair in {file}"
+                ))),
+            })
+            .collect::<PyResult<_>>()?;
+        let kinds: Vec<String> = required_item(d, "kinds")?.extract()?;
         seqs.push(SeqInput {
             file,
             function_qn,
