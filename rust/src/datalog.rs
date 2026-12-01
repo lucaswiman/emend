@@ -882,27 +882,6 @@ impl Parser {
             return Err("expected command after ::".into());
         }
 
-        // Check for top-level `{:create ...}` or mutation directives anywhere
-        for i in 0..self.toks.len() {
-            if matches!(self.toks[i], Tok::Colon) {
-                if let Some(Tok::Ident(kw)) = self.toks.get(i + 1) {
-                    if matches!(
-                        kw.as_str(),
-                        "put" | "rm" | "replace" | "create" | "remove" | "update"
-                    ) {
-                        if read_only {
-                            return Err(format!(
-                                "Mutation :{kw} is not allowed in read-only query"
-                            ));
-                        }
-                        return Err(format!(
-                            "Direct Datalog mutation :{kw} is not supported; use FactGraph API"
-                        ));
-                    }
-                }
-            }
-        }
-
         let mut inline_rules = Vec::new();
         let mut rules = Vec::new();
         let mut order_by = Vec::new();
@@ -914,7 +893,7 @@ impl Parser {
             match self.peek() {
                 Tok::Eof => break,
                 Tok::Colon => {
-                    self.parse_directive(&mut order_by, &mut limit, &mut offset)?;
+                    self.parse_directive(read_only, &mut order_by, &mut limit, &mut offset)?;
                 }
                 Tok::Question | Tok::Ident(_) => {
                     let name = match self.next() {
@@ -965,8 +944,14 @@ impl Parser {
         })
     }
 
+    /// A query option, `:name ...`, written after the rules.
+    ///
+    /// The options that write to a stored relation are refused here, where
+    /// they are options: a variable, a column or a word in a string that
+    /// happens to be called `update` or `create` is not one.
     fn parse_directive(
         &mut self,
+        read_only: bool,
         order_by: &mut Vec<(String, bool)>,
         limit: &mut Option<usize>,
         offset: &mut Option<usize>,
@@ -1007,6 +992,14 @@ impl Parser {
                     return Err("expected integer after :offset".into());
                 };
                 *offset = Some(n.max(0) as usize);
+            }
+            "put" | "rm" | "replace" | "create" | "remove" | "update" | "insert" | "delete"
+            | "ensure" | "ensure_not" => {
+                return Err(if read_only {
+                    format!("Mutation :{kw} is not allowed in read-only query")
+                } else {
+                    format!("Direct Datalog mutation :{kw} is not supported; use FactGraph API")
+                });
             }
             other => {
                 return Err(format!("unsupported Datalog directive :{other}"));

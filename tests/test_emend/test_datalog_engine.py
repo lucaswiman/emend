@@ -355,3 +355,23 @@ class TestStratification:
         program = "n[x] <- [[1]]\np0[x] := n[x], x > 5\n" + rules
         assert rows(db, program + f"\n?[x] := p{depth}[x]") == []
         assert rows(db, program + f"\n?[x] := p{depth - 1}[x]") == [[1]]
+
+
+class TestReadOnly:
+    WORDS = ["update", "create", "put", "rm", "remove", "replace"]
+
+    @pytest.mark.parametrize("word", WORDS)
+    def test_a_variable_may_be_named_like_a_mutation(self, db, word):
+        db.put_relations({"symbol": [["m.f", "m.py", "f", "function", 1, 2, ""]]})
+        assert rows(db, f"?[{word}] := *symbol{{name: {word}}}") == [["f"]]
+        assert rows(db, f"?[{word}] := *symbol{{ name : {word} , kind: 'function' }}") == [["f"]]
+
+    @pytest.mark.parametrize("word", ["put", "rm", "replace", "create", "remove", "update",
+                                      "insert", "delete", "ensure", "ensure_not"])
+    def test_mutations_are_rejected(self, db, word):
+        message = rejected(db, f"?[name] <- [['x']] :{word} entry_point_name {{name}}")
+        assert "read-only" in message or "not supported" in message
+        assert rows(db, "?[n] := *entry_point_name[n]") == []
+
+    def test_mutation_keyword_inside_a_string_is_text(self, db):
+        assert rows(db, "?[a] := a = ':put x {a}'") == [[":put x {a}"]]
