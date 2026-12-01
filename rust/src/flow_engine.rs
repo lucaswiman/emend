@@ -6,7 +6,10 @@
 //! call-graph components, resolves pattern spans to flow occurrences, and runs
 //! both value-graph BFS and path-sensitive value/control correlation in Rust.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 #[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
@@ -255,6 +258,57 @@ impl EventNode {
         }
         Some(path)
     }
+}
+
+/// The event table as the linking passes read it.  Every walk of the whole
+/// table and every row read is counted, so a test can tell a pass that scans
+/// the table a fixed number of times from one that scans it once per call
+/// site: whole-project traces hold millions of rows.
+struct EventTable<'a> {
+    rows: &'a [EventNode],
+    scans: Cell<u64>,
+    reads: Cell<u64>,
+}
+
+impl<'a> EventTable<'a> {
+    fn new(rows: &'a [EventNode]) -> Self {
+        Self {
+            rows,
+            scans: Cell::new(0),
+            reads: Cell::new(0),
+        }
+    }
+
+    /// Every row in order.  One scan.
+    fn iter(&self) -> std::slice::Iter<'a, EventNode> {
+        self.scans.set(self.scans.get() + 1);
+        self.rows.iter()
+    }
+}
+
+impl std::ops::Index<usize> for EventTable<'_> {
+    type Output = EventNode;
+
+    #[inline]
+    fn index(&self, index: usize) -> &EventNode {
+        self.reads.set(self.reads.get() + 1);
+        &self.rows[index]
+    }
+}
+
+/// Work counters, read by the scaling tests through `PyFlowEngine::stats`.
+#[derive(Default)]
+struct EngineStats {
+    /// Whole-table scans and row reads made while linking calls to callees.
+    link_event_scans: u64,
+    link_event_reads: u64,
+    /// The same, while linking container mutations.
+    container_event_scans: u64,
+    container_event_reads: u64,
+    /// How many functions each control-path walker was built over.
+    walker_function_counts: Mutex<Vec<u32>>,
+    /// Calls of `returns_normally_rec`, answered from its cache or not.
+    returns_normally_calls: AtomicU64,
 }
 
 enum FileEventLookup {
@@ -1475,6 +1529,7 @@ struct FlowEngineInner {
     components: Vec<Vec<u32>>,
     callees: FxHashMap<(u32, u32), FxHashSet<u32>>,
     finally_functions: FxHashSet<u32>,
+    stats: EngineStats,
 }
 
 struct DecodedFileWork {
@@ -1641,8 +1696,10 @@ impl FlowEngineInner {
         }
 
         // Cross-file call linking
+        let mut stats = EngineStats::default();
+        let table = EventTable::new(&events);
         let resolved_calls = Self::add_cross_file_calls(
-            &events,
+            &table,
             &file_paths,
             &file_strings,
             &file_to_idx,
@@ -1655,9 +1712,14 @@ impl FlowEngineInner {
             &symbols,
             &lang_meta,
         );
+        stats.link_event_scans = table.scans.get();
+        stats.link_event_reads = table.reads.get();
 
         // Container mutations
-        Self::add_container_mutations(&events, &file_paths, &file_strings, &mut value_adj, &lang_meta);
+        let table = EventTable::new(&events);
+        Self::add_container_mutations(&table, &file_paths, &file_strings, &mut value_adj, &lang_meta);
+        stats.container_event_scans = table.scans.get();
+        stats.container_event_reads = table.reads.get();
 
         // Build call components + callees + finally_functions
         let mut func_neighbors_set: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
@@ -1769,12 +1831,13 @@ impl FlowEngineInner {
             components,
             callees,
             finally_functions,
+            stats,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn add_cross_file_calls(
-        events: &[EventNode],
+        events: &EventTable<'_>,
         file_paths: &[String],
         file_strings: &[Vec<String>],
         file_to_idx: &FxHashMap<String, u32>,
@@ -2017,7 +2080,7 @@ impl FlowEngineInner {
             active: &mut FxHashSet<(u32, String)>,
             escapes: &mut FxHashMap<(u32, String), bool>,
             func_members: &[Vec<u32>],
-            events: &[EventNode],
+            events: &EventTable<'_>,
             file_strings: &'a [Vec<String>],
             resolved_calls: &FxHashSet<(u32, u32)>,
             arg_callees: &FxHashMap<u32, Vec<(u32, Option<&'a str>)>>,
@@ -2150,7 +2213,7 @@ impl FlowEngineInner {
     }
 
     fn collect_resolved_calls(
-        events: &[EventNode],
+        events: &EventTable<'_>,
         value_adj: &[Vec<(u32, EdgeKind)>],
     ) -> FxHashSet<(u32, u32)> {
         let mut resolved = FxHashSet::default();
@@ -2168,7 +2231,7 @@ impl FlowEngineInner {
     }
 
     fn add_container_mutations(
-        events: &[EventNode],
+        events: &EventTable<'_>,
         file_paths: &[String],
         file_strings: &[Vec<String>],
         value_adj: &mut [Vec<(u32, EdgeKind)>],
@@ -2312,6 +2375,7 @@ impl FlowEngineInner {
         active: &mut FxHashSet<u32>,
         cache: &mut FxHashMap<u32, bool>,
     ) -> (bool, bool) {
+        self.stats.returns_normally_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(&cached) = cache.get(&func_idx) {
             return (cached, false);
         }
@@ -2693,6 +2757,39 @@ impl PyFlowEngine {
         self.inner.events.is_empty()
     }
 
+    /// Work counters for the scaling tests.
+    ///
+    /// - `events`: rows in the event table.
+    /// - `link_event_scans` / `link_event_reads`: whole-table scans and row
+    ///   reads made while linking calls to their callees.
+    /// - `container_event_scans` / `container_event_reads`: the same, while
+    ///   linking container mutations.
+    /// - `walker_function_counts`: for each control-path walker built so far,
+    ///   how many functions it covers (sorted).
+    /// - `returns_normally_calls`: how often "can this function return?" was
+    ///   asked so far, answered from its cache or not.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let stats = &self.inner.stats;
+        let out = pyo3::types::PyDict::new(py);
+        out.set_item("events", self.inner.events.len())?;
+        out.set_item("link_event_scans", stats.link_event_scans)?;
+        out.set_item("link_event_reads", stats.link_event_reads)?;
+        out.set_item("container_event_scans", stats.container_event_scans)?;
+        out.set_item("container_event_reads", stats.container_event_reads)?;
+        let mut counts = stats
+            .walker_function_counts
+            .lock()
+            .map(|counts| counts.clone())
+            .unwrap_or_default();
+        counts.sort_unstable();
+        out.set_item("walker_function_counts", counts)?;
+        out.set_item(
+            "returns_normally_calls",
+            stats.returns_normally_calls.load(Ordering::Relaxed),
+        )?;
+        Ok(out)
+    }
+
     /// Resolve pattern spans to `(span_idx, node_id, variable, completion_node_id_or_none)`.
     ///
     /// Each span input is `(stored_path, start_byte, end_byte, text, captures)`
@@ -2994,6 +3091,9 @@ impl PyFlowEngine {
                             comp_funcs
                         };
 
+                        if let Ok(mut counts) = engine.stats.walker_function_counts.lock() {
+                            counts.push(scope_funcs.len() as u32);
+                        }
                         let mut rn_cache = FxHashMap::default();
                         let walker = ComponentWalker::build(
                             &scope_funcs,
