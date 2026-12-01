@@ -1471,6 +1471,15 @@ impl ComponentWalker {
 // Core FlowEngine graph container
 // ---------------------------------------------------------------------------
 
+/// One reported flow: indices into the rule's `sources` and `sinks`, whether
+/// the witness crosses a call, and the witness as event nodes.
+struct FlowHit {
+    source_idx: usize,
+    sink_idx: usize,
+    via_call: bool,
+    path: Vec<u32>,
+}
+
 struct CallInput {
     callee_qn: String,
     file_path: String,
@@ -2463,6 +2472,475 @@ impl FlowEngineInner {
         })
     }
 
+    /// Resolve pattern spans to `(span_idx, node_id, variable, completion_node_id_or_none)`.
+    ///
+    /// Each span input is `(stored_path, start_byte, end_byte, text, captures)`
+    /// where `captures` is `[(name, start_byte, end_byte, text), ...]`.
+    #[allow(clippy::type_complexity)]
+    fn resolve_endpoints(
+        &self,
+        purpose: &str,
+        spans: &[(String, usize, usize, String, Vec<(String, usize, usize, String)>)],
+    ) -> Vec<(usize, u32, String, Option<u32>)> {
+        let mut results = Vec::new();
+        for (span_idx, (stored_path, sb, eb, text, captures)) in spans.iter().enumerate() {
+            let Some(&file_idx) = self.file_to_idx.get(stored_path) else {
+                continue;
+            };
+            let index = &self.file_indices[file_idx as usize];
+            let candidates = index.within(*sb, *eb);
+            let named_captures: Vec<&(String, usize, usize, String)> =
+                captures.iter().filter(|c| c.0 != "_").collect();
+            let targets: Vec<Option<&(String, usize, usize, String)>> =
+                if matches!(purpose, "sink" | "sanitizer") && !named_captures.is_empty() {
+                    named_captures.iter().copied().map(Some).collect()
+                } else {
+                    vec![None]
+                };
+            let mut seen_nodes: FxHashSet<u32> = FxHashSet::default();
+            for capture in targets {
+                let cap_range = capture.map(|c| (c.1, c.2));
+                let Some(node) = self.choose_event(&candidates, *sb, *eb, captures, purpose, cap_range) else {
+                    continue;
+                };
+                if !seen_nodes.insert(node) {
+                    continue;
+                }
+                let ev = &self.events[node as usize];
+                let captured_value: &str = match capture {
+                    Some(c) => c.3.as_str(),
+                    None => named_captures.first().map(|c| c.3.as_str()).unwrap_or(""),
+                };
+                let mut variable = ev.binding(&self.file_strings).unwrap_or("");
+                if let Some(c) = capture {
+                    if ev.role == Role::Use && ev.end_byte > c.2 {
+                        variable = captured_value;
+                    }
+                }
+                let final_var = if !variable.is_empty() {
+                    variable
+                } else if !captured_value.is_empty() {
+                    captured_value
+                } else {
+                    text.as_str()
+                };
+                let completion = if matches!(purpose, "sanitizer" | "scope") {
+                    ev.call_id().and_then(|cid| index.completions.get(&cid).copied())
+                } else {
+                    None
+                };
+                results.push((span_idx, node, final_var.to_owned(), completion));
+            }
+        }
+        results
+    }
+
+    /// Expand resolved source matches for downstream def/mutation transfer or
+    /// `source_capture` reverse reaching-definition lookup.
+    ///
+    /// Input `sources`: `(source_idx, node_id, variable, stored_path, sb, eb, captures)`
+    /// Returns: `(source_idx, node_id, variable)`
+    #[allow(clippy::type_complexity)]
+    fn expand_sources(
+        &self,
+        sources: Vec<(usize, u32, String, String, usize, usize, Vec<(String, usize, usize, String)>)>,
+        has_source_capture: bool,
+    ) -> Vec<(usize, u32, String)> {
+        let mut out = Vec::with_capacity(sources.len());
+        for (source_idx, node, variable, stored_path, sb, eb, captures) in sources {
+            let downstream_def = self.value_adj[node as usize]
+                .iter()
+                .find_map(|(tgt, kind)| {
+                    if matches!(kind, EdgeKind::Transfer) {
+                        let tev = &self.events[*tgt as usize];
+                        if matches!(tev.role, Role::Def | Role::Mutation) {
+                            return Some(tev);
+                        }
+                    }
+                    None
+                });
+            if let Some(d) = downstream_def {
+                let var = d
+                    .binding(&self.file_strings)
+                    .unwrap_or(variable.as_str())
+                    .to_owned();
+                out.push((source_idx, node, var));
+            } else if has_source_capture {
+                let capture_node = self
+                    .file_to_idx
+                    .get(&stored_path)
+                    .and_then(|&fidx| {
+                        let cands = self.file_indices[fidx as usize].within(sb, eb);
+                        self.choose_event(&cands, sb, eb, &captures, "source_capture", None)
+                    })
+                    .unwrap_or(node);
+                let mut pending = vec![capture_node];
+                let mut visited: FxHashSet<u32> = FxHashSet::default();
+                visited.insert(capture_node);
+                let mut origins = Vec::new();
+                while let Some(target) = pending.pop() {
+                    for (origin, kind) in &self.reverse_value_adj[target as usize] {
+                        match kind {
+                            EdgeKind::Reaching => origins.push(*origin),
+                            EdgeKind::Transfer => {
+                                if visited.insert(*origin) {
+                                    pending.push(*origin);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if origins.is_empty() {
+                    out.push((source_idx, capture_node, variable));
+                } else {
+                    for orig in origins {
+                        out.push((source_idx, orig, variable.clone()));
+                    }
+                }
+            } else {
+                out.push((source_idx, node, variable));
+            }
+        }
+        out
+    }
+
+    /// Resolve effect sinks (`writes` or `reads`) for allowed stored file paths.
+    ///
+    /// Returns `(node_id, stored_path, loc_sb, loc_eb, loc_sl, loc_sc, loc_el, loc_ec, variable)`.
+    #[allow(clippy::type_complexity)]
+    fn resolve_effect_sinks(
+        &self,
+        effect: &str,
+        allowed_stored_paths: &[String],
+    ) -> Vec<(u32, String, usize, usize, u32, u32, u32, u32, String)> {
+        let allowed_files: FxHashSet<u32> = allowed_stored_paths
+            .iter()
+            .filter_map(|p| self.file_to_idx.get(p).copied())
+            .collect();
+        let mut calls_by_path: FxHashMap<(u32, u32, &str), Vec<u32>> = FxHashMap::default();
+        if effect == "writes" {
+            for (idx, ev) in self.events.iter().enumerate() {
+                if ev.role == Role::Call && allowed_files.contains(&ev.file_idx) {
+                    if let Some(ap) = ev.access_path(&self.file_strings) {
+                        calls_by_path
+                            .entry((ev.file_idx, ev.func_idx, ap))
+                            .or_default()
+                            .push(idx as u32);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (idx, ev) in self.events.iter().enumerate() {
+            if !allowed_files.contains(&ev.file_idx) {
+                continue;
+            }
+            let mut method_call: Option<u32> = None;
+            if effect == "writes" {
+                if ev.role == Role::Use {
+                    if let Some(ap) = ev.access_path(&self.file_strings) {
+                        if ap.contains('.') {
+                            if let Some(cands) = calls_by_path.get(&(ev.file_idx, ev.func_idx, ap)) {
+                                method_call = cands.iter().copied().find(|&c| {
+                                    let cev = &self.events[c as usize];
+                                    cev.start_byte <= ev.start_byte && ev.end_byte <= cev.end_byte
+                                });
+                            }
+                        }
+                    }
+                }
+                if ev.role != Role::Mutation && method_call.is_none() {
+                    continue;
+                }
+            } else if ev.role != Role::Use {
+                continue;
+            }
+            let loc = method_call.map(|c| &self.events[c as usize]).unwrap_or(ev);
+            out.push((
+                idx as u32,
+                self.file_paths[ev.file_idx as usize].clone(),
+                loc.start_byte,
+                loc.end_byte,
+                loc.start_line,
+                loc.start_col,
+                loc.end_line,
+                loc.end_col,
+                ev.binding(&self.file_strings).unwrap_or("").to_owned(),
+            ));
+        }
+        out
+    }
+
+    /// Evaluate one rule over resolved sources, sinks and sanitizers: the
+    /// evaluator behind `PyFlowEngine::evaluate_rule` and
+    /// `NativeFlowEngine::evaluate_rule`.
+    ///
+    /// - `sources`: `(node, stored_path, span_start_byte, span_end_byte)`
+    /// - `sinks`: sink nodes
+    /// - `sanitizers`: `(node, control_node, stored_path, span_start_byte, span_end_byte)`
+    /// - `return_sanitizers`: nodes whose value is clean (`effect: returns`)
+    /// - `scope_sanitizers`: control nodes that clear every value
+    /// - `quantifier`: `"all_paths"` (a sanitizer must be met on every path
+    ///   to the sink) or `"some_path"` (on any one)
+    ///
+    /// A hit with an empty `path` was kept conservatively after the
+    /// control/value correlation met recursion or its state budget.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_rule(
+        &self,
+        sources: &[(u32, String, usize, usize)],
+        sinks: &[u32],
+        sanitizers: &[(u32, u32, String, usize, usize)],
+        return_sanitizers: &[u32],
+        scope_sanitizers: &[u32],
+        quantifier: &str,
+        max_call_depth: Option<usize>,
+        value_state_limit: Option<usize>,
+    ) -> Vec<FlowHit> {
+        let return_sanitizers: Vec<u32> = return_sanitizers.to_vec();
+        let scope_sanitizers: Vec<u32> = scope_sanitizers.to_vec();
+        let engine = self;
+        let is_all_paths = quantifier == "all_paths";
+        let state_limit = value_state_limit.unwrap_or(VALUE_STATE_LIMIT);
+
+        let san_pairs: Vec<(u32, u32)> = sanitizers.iter().map(|&(n, cn, _, _, _)| (n, cn)).collect();
+        let san_spans: Vec<(u32, u32, usize, usize)> = sanitizers
+            .iter()
+            .filter_map(|&(n, _, ref fp, sb, eb)| {
+                engine.file_to_idx.get(fp).map(|&fidx| (n, fidx, sb, eb))
+            })
+            .collect();
+        let sink_set: FxHashSet<u32> = sinks.iter().copied().collect();
+        let mut sinks_by_node: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for (idx, &sn) in sinks.iter().enumerate() {
+            sinks_by_node.entry(sn).or_default().push(idx);
+        }
+
+        let has_any_sanitizer = !sanitizers.is_empty() || !scope_sanitizers.is_empty() || !return_sanitizers.is_empty();
+        let ret_san_set: FxHashSet<u32> = return_sanitizers.iter().copied().collect();
+
+        // Evaluate sources in parallel (read-only access to `engine`).
+        let per_source: Vec<Vec<FlowHit>> = {
+            sources
+                .par_iter()
+                .enumerate()
+                .map(|(source_idx, (src_node, src_fp, src_sb, src_eb))| {
+                    let mut hits = Vec::new();
+                    let (states, predecessors) = walk_graph(
+                        *src_node,
+                        &engine.value_adj,
+                        &engine.events,
+                        &engine.file_strings,
+                        false,
+                        engine.interprocedural,
+                        max_call_depth,
+                        None,
+                    );
+                    let mut states_by_node: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+                    let mut reached_sinks: FxHashSet<u32> = FxHashSet::default();
+                    for (sidx, st) in states.iter().enumerate() {
+                        if st.part.is_empty() {
+                            states_by_node.entry(st.node).or_default().push(sidx);
+                            if sink_set.contains(&st.node) {
+                                reached_sinks.insert(st.node);
+                            }
+                        }
+                    }
+                    if reached_sinks.is_empty() {
+                        return hits;
+                    }
+
+                    let src_ev = &engine.events[*src_node as usize];
+                    let src_file_idx = engine
+                        .file_to_idx
+                        .get(src_fp)
+                        .copied()
+                        .unwrap_or(src_ev.file_idx);
+
+                    let correlate = engine.finally_functions.contains(&src_ev.func_idx)
+                        || (is_all_paths && has_any_sanitizer);
+
+                    let surviving: Option<FxHashMap<u32, Vec<u32>>> = if correlate {
+                        let comp_id = engine.func_component_id[src_ev.func_idx as usize] as usize;
+                        let comp_funcs: FxHashSet<u32> = engine.components[comp_id].iter().copied().collect();
+                        let scope_funcs = if scope_sanitizers.is_empty() || !is_all_paths {
+                            let mut reached_funcs: FxHashSet<u32> = FxHashSet::default();
+                            reached_funcs.insert(src_ev.func_idx);
+                            for st in &states {
+                                let f = engine.events[st.node as usize].func_idx;
+                                if comp_funcs.contains(&f) {
+                                    reached_funcs.insert(f);
+                                }
+                            }
+                            reached_funcs
+                        } else {
+                            comp_funcs
+                        };
+
+                        if let Ok(mut counts) = engine.stats.walker_function_counts.lock() {
+                            counts.push(scope_funcs.len() as u32);
+                        }
+                        let mut rn_cache = FxHashMap::default();
+                        let walker = ComponentWalker::build(
+                            &scope_funcs,
+                            engine,
+                            if is_all_paths { &san_pairs } else { &[] },
+                            if is_all_paths { &scope_sanitizers } else { &[] },
+                            if is_all_paths { &return_sanitizers } else { &[] },
+                            &mut rn_cache,
+                        );
+                        walker.walk(
+                            *src_node,
+                            src_file_idx,
+                            *src_sb,
+                            *src_eb,
+                            &reached_sinks,
+                            if is_all_paths { &san_spans } else { &[] },
+                            engine,
+                            max_call_depth,
+                            state_limit,
+                        )
+                    } else {
+                        Some(FxHashMap::default())
+                    };
+
+                    // Compute clean_nodes when not correlating or quantifier == some_path
+                    let mut all_clean = false;
+                    let mut clean_nodes: FxHashSet<u32> = FxHashSet::default();
+                    if !correlate || quantifier == "some_path" {
+                        if ret_san_set.contains(src_node)
+                            || engine.source_starts_clean(
+                                *src_node,
+                                src_file_idx,
+                                *src_sb,
+                                *src_eb,
+                                &san_spans,
+                                max_call_depth,
+                            )
+                        {
+                            all_clean = true;
+                        } else {
+                            let hit_ret: Vec<WalkState> = ret_san_set
+                                .iter()
+                                .copied()
+                                .filter(|n| states_by_node.contains_key(n))
+                                .map(|node| WalkState {
+                                    node,
+                                    stack: Vec::new(),
+                                    pending: Vec::new(),
+                                    part: String::new(),
+                                })
+                                .collect();
+                            if !hit_ret.is_empty() {
+                                let (onward, _) = walk_graph(
+                                    *src_node,
+                                    &engine.value_adj,
+                                    &engine.events,
+                                    &engine.file_strings,
+                                    false,
+                                    engine.interprocedural,
+                                    max_call_depth,
+                                    Some(hit_ret),
+                                );
+                                for st in onward {
+                                    if st.part.is_empty() {
+                                        clean_nodes.insert(st.node);
+                                    }
+                                }
+                            }
+                            let mut controls: FxHashSet<u32> = FxHashSet::default();
+                            for &(sn, cn) in &san_pairs {
+                                if states_by_node.contains_key(&sn) {
+                                    controls.insert(cn);
+                                }
+                            }
+                            for &cn in &scope_sanitizers {
+                                controls.insert(cn);
+                            }
+                            if !controls.is_empty() {
+                                let (reachable, _) = walk_graph(
+                                    *src_node,
+                                    &engine.control_adj,
+                                    &engine.events,
+                                    &engine.file_strings,
+                                    true,
+                                    engine.interprocedural,
+                                    max_call_depth,
+                                    None,
+                                );
+                                let seeds: Vec<WalkState> = reachable
+                                    .into_iter()
+                                    .filter(|st| controls.contains(&st.node))
+                                    .collect();
+                                if !seeds.is_empty() {
+                                    let (onward, _) = walk_graph(
+                                        *src_node,
+                                        &engine.control_adj,
+                                        &engine.events,
+                                        &engine.file_strings,
+                                        true,
+                                        engine.interprocedural,
+                                        max_call_depth,
+                                        Some(seeds),
+                                    );
+                                    for st in onward {
+                                        clean_nodes.insert(st.node);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if all_clean {
+                        return hits;
+                    }
+
+                    for &sink_node in &reached_sinks {
+                        if clean_nodes.contains(&sink_node) {
+                            continue;
+                        }
+                        let event_path: Vec<u32> = if correlate {
+                            match &surviving {
+                                Some(map) => match map.get(&sink_node) {
+                                    Some(p) => p.clone(),
+                                    None => continue,
+                                },
+                                None => Vec::new(),
+                            }
+                        } else {
+                            let sink_states = &states_by_node[&sink_node];
+                            sink_states
+                                .iter()
+                                .map(|&sidx| path_to_state(sidx, &states, &predecessors))
+                                .min_by_key(Vec::len)
+                                .unwrap_or_default()
+                        };
+                        let via_call = {
+                            let mut funcs = FxHashSet::default();
+                            for &n in &event_path {
+                                funcs.insert(engine.func_ids[engine.events[n as usize].func_idx as usize].as_str());
+                            }
+                            funcs.len() > 1
+                        };
+                        if let Some(sink_indices) = sinks_by_node.get(&sink_node) {
+                            for &sink_idx in sink_indices {
+                                hits.push(FlowHit {
+                                    source_idx,
+                                    sink_idx,
+                                    via_call,
+                                    path: event_path.clone(),
+                                });
+                            }
+                        }
+                    }
+                    hits
+                })
+                .collect()
+        };
+        per_source.into_iter().flatten().collect()
+    }
+
     /// The `param_in` occurrence of every parameter, in event order.
     fn param_nodes(&self) -> Vec<u32> {
         self.events
@@ -2794,62 +3272,13 @@ impl PyFlowEngine {
     ///
     /// Each span input is `(stored_path, start_byte, end_byte, text, captures)`
     /// where `captures` is `[(name, start_byte, end_byte, text), ...]`.
+    #[allow(clippy::type_complexity)]
     fn resolve_endpoints(
         &self,
         purpose: &str,
         spans: Vec<(String, usize, usize, String, Vec<(String, usize, usize, String)>)>,
     ) -> Vec<(usize, u32, String, Option<u32>)> {
-        let mut results = Vec::new();
-        for (span_idx, (stored_path, sb, eb, text, captures)) in spans.iter().enumerate() {
-            let Some(&file_idx) = self.inner.file_to_idx.get(stored_path) else {
-                continue;
-            };
-            let index = &self.inner.file_indices[file_idx as usize];
-            let candidates = index.within(*sb, *eb);
-            let named_captures: Vec<&(String, usize, usize, String)> =
-                captures.iter().filter(|c| c.0 != "_").collect();
-            let targets: Vec<Option<&(String, usize, usize, String)>> =
-                if matches!(purpose, "sink" | "sanitizer") && !named_captures.is_empty() {
-                    named_captures.iter().copied().map(Some).collect()
-                } else {
-                    vec![None]
-                };
-            let mut seen_nodes: FxHashSet<u32> = FxHashSet::default();
-            for capture in targets {
-                let cap_range = capture.map(|c| (c.1, c.2));
-                let Some(node) = self.inner.choose_event(&candidates, *sb, *eb, captures, purpose, cap_range) else {
-                    continue;
-                };
-                if !seen_nodes.insert(node) {
-                    continue;
-                }
-                let ev = &self.inner.events[node as usize];
-                let captured_value: &str = match capture {
-                    Some(c) => c.3.as_str(),
-                    None => named_captures.first().map(|c| c.3.as_str()).unwrap_or(""),
-                };
-                let mut variable = ev.binding(&self.inner.file_strings).unwrap_or("");
-                if let Some(c) = capture {
-                    if ev.role == Role::Use && ev.end_byte > c.2 {
-                        variable = captured_value;
-                    }
-                }
-                let final_var = if !variable.is_empty() {
-                    variable
-                } else if !captured_value.is_empty() {
-                    captured_value
-                } else {
-                    text.as_str()
-                };
-                let completion = if matches!(purpose, "sanitizer" | "scope") {
-                    ev.call_id().and_then(|cid| index.completions.get(&cid).copied())
-                } else {
-                    None
-                };
-                results.push((span_idx, node, final_var.to_owned(), completion));
-            }
-        }
-        results
+        self.inner.resolve_endpoints(purpose, &spans)
     }
 
     /// Expand resolved source matches for downstream def/mutation transfer or
@@ -2857,135 +3286,25 @@ impl PyFlowEngine {
     ///
     /// Input `sources`: `(source_idx, node_id, variable, stored_path, sb, eb, captures)`
     /// Returns: `(source_idx, node_id, variable)`
+    #[allow(clippy::type_complexity)]
     fn expand_sources(
         &self,
         sources: Vec<(usize, u32, String, String, usize, usize, Vec<(String, usize, usize, String)>)>,
         has_source_capture: bool,
     ) -> Vec<(usize, u32, String)> {
-        let mut out = Vec::with_capacity(sources.len());
-        for (source_idx, node, variable, stored_path, sb, eb, captures) in sources {
-            let downstream_def = self.inner.value_adj[node as usize]
-                .iter()
-                .find_map(|(tgt, kind)| {
-                    if matches!(kind, EdgeKind::Transfer) {
-                        let tev = &self.inner.events[*tgt as usize];
-                        if matches!(tev.role, Role::Def | Role::Mutation) {
-                            return Some(tev);
-                        }
-                    }
-                    None
-                });
-            if let Some(d) = downstream_def {
-                let var = d
-                    .binding(&self.inner.file_strings)
-                    .unwrap_or(variable.as_str())
-                    .to_owned();
-                out.push((source_idx, node, var));
-            } else if has_source_capture {
-                let capture_node = self
-                    .inner
-                    .file_to_idx
-                    .get(&stored_path)
-                    .and_then(|&fidx| {
-                        let cands = self.inner.file_indices[fidx as usize].within(sb, eb);
-                        self.inner.choose_event(&cands, sb, eb, &captures, "source_capture", None)
-                    })
-                    .unwrap_or(node);
-                let mut pending = vec![capture_node];
-                let mut visited: FxHashSet<u32> = FxHashSet::default();
-                visited.insert(capture_node);
-                let mut origins = Vec::new();
-                while let Some(target) = pending.pop() {
-                    for (origin, kind) in &self.inner.reverse_value_adj[target as usize] {
-                        match kind {
-                            EdgeKind::Reaching => origins.push(*origin),
-                            EdgeKind::Transfer => {
-                                if visited.insert(*origin) {
-                                    pending.push(*origin);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if origins.is_empty() {
-                    out.push((source_idx, capture_node, variable));
-                } else {
-                    for orig in origins {
-                        out.push((source_idx, orig, variable.clone()));
-                    }
-                }
-            } else {
-                out.push((source_idx, node, variable));
-            }
-        }
-        out
+        self.inner.expand_sources(sources, has_source_capture)
     }
 
     /// Resolve effect sinks (`writes` or `reads`) for allowed stored file paths.
     ///
     /// Returns `(node_id, stored_path, loc_sb, loc_eb, loc_sl, loc_sc, loc_el, loc_ec, variable)`.
+    #[allow(clippy::type_complexity)]
     fn resolve_effect_sinks(
         &self,
         effect: &str,
         allowed_stored_paths: Vec<String>,
     ) -> Vec<(u32, String, usize, usize, u32, u32, u32, u32, String)> {
-        let allowed_files: FxHashSet<u32> = allowed_stored_paths
-            .iter()
-            .filter_map(|p| self.inner.file_to_idx.get(p).copied())
-            .collect();
-        let mut calls_by_path: FxHashMap<(u32, u32, &str), Vec<u32>> = FxHashMap::default();
-        if effect == "writes" {
-            for (idx, ev) in self.inner.events.iter().enumerate() {
-                if ev.role == Role::Call && allowed_files.contains(&ev.file_idx) {
-                    if let Some(ap) = ev.access_path(&self.inner.file_strings) {
-                        calls_by_path
-                            .entry((ev.file_idx, ev.func_idx, ap))
-                            .or_default()
-                            .push(idx as u32);
-                    }
-                }
-            }
-        }
-        let mut out = Vec::new();
-        for (idx, ev) in self.inner.events.iter().enumerate() {
-            if !allowed_files.contains(&ev.file_idx) {
-                continue;
-            }
-            let mut method_call: Option<u32> = None;
-            if effect == "writes" {
-                if ev.role == Role::Use {
-                    if let Some(ap) = ev.access_path(&self.inner.file_strings) {
-                        if ap.contains('.') {
-                            if let Some(cands) = calls_by_path.get(&(ev.file_idx, ev.func_idx, ap)) {
-                                method_call = cands.iter().copied().find(|&c| {
-                                    let cev = &self.inner.events[c as usize];
-                                    cev.start_byte <= ev.start_byte && ev.end_byte <= cev.end_byte
-                                });
-                            }
-                        }
-                    }
-                }
-                if ev.role != Role::Mutation && method_call.is_none() {
-                    continue;
-                }
-            } else if ev.role != Role::Use {
-                continue;
-            }
-            let loc = method_call.map(|c| &self.inner.events[c as usize]).unwrap_or(ev);
-            out.push((
-                idx as u32,
-                self.inner.file_paths[ev.file_idx as usize].clone(),
-                loc.start_byte,
-                loc.end_byte,
-                loc.start_line,
-                loc.start_col,
-                loc.end_line,
-                loc.end_col,
-                ev.binding(&self.inner.file_strings).unwrap_or("").to_owned(),
-            ));
-        }
-        out
+        self.inner.resolve_effect_sinks(effect, &allowed_stored_paths)
     }
 
     /// Evaluate one compiled rule over resolved sources, sinks, and sanitizers.
@@ -3014,260 +3333,38 @@ impl PyFlowEngine {
         value_state_limit: Option<usize>,
     ) -> PyResult<Bound<'py, PyList>> {
         let engine = &self.inner;
-        let is_all_paths = quantifier == "all_paths";
-        let state_limit = value_state_limit.unwrap_or(VALUE_STATE_LIMIT);
-
-        let san_pairs: Vec<(u32, u32)> = sanitizers.iter().map(|&(n, cn, _, _, _)| (n, cn)).collect();
-        let san_spans: Vec<(u32, u32, usize, usize)> = sanitizers
-            .iter()
-            .filter_map(|&(n, _, ref fp, sb, eb)| {
-                engine.file_to_idx.get(fp).map(|&fidx| (n, fidx, sb, eb))
-            })
-            .collect();
-        let sink_set: FxHashSet<u32> = sinks.iter().copied().collect();
-        let mut sinks_by_node: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
-        for (idx, &sn) in sinks.iter().enumerate() {
-            sinks_by_node.entry(sn).or_default().push(idx);
-        }
-
-        let has_any_sanitizer = !sanitizers.is_empty() || !scope_sanitizers.is_empty() || !return_sanitizers.is_empty();
-        let ret_san_set: FxHashSet<u32> = return_sanitizers.iter().copied().collect();
-
-        // Evaluate sources in parallel (read-only access to `engine`).
-        let per_source: Vec<Vec<(usize, usize, bool, Vec<u32>)>> = py.detach(|| {
-            sources
-                .par_iter()
-                .enumerate()
-                .map(|(source_idx, (src_node, src_fp, src_sb, src_eb))| {
-                    let mut hits = Vec::new();
-                    let (states, predecessors) = walk_graph(
-                        *src_node,
-                        &engine.value_adj,
-                        &engine.events,
-                        &engine.file_strings,
-                        false,
-                        engine.interprocedural,
-                        max_call_depth,
-                        None,
-                    );
-                    let mut states_by_node: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
-                    let mut reached_sinks: FxHashSet<u32> = FxHashSet::default();
-                    for (sidx, st) in states.iter().enumerate() {
-                        if st.part.is_empty() {
-                            states_by_node.entry(st.node).or_default().push(sidx);
-                            if sink_set.contains(&st.node) {
-                                reached_sinks.insert(st.node);
-                            }
-                        }
-                    }
-                    if reached_sinks.is_empty() {
-                        return hits;
-                    }
-
-                    let src_ev = &engine.events[*src_node as usize];
-                    let src_file_idx = engine
-                        .file_to_idx
-                        .get(src_fp)
-                        .copied()
-                        .unwrap_or(src_ev.file_idx);
-
-                    let correlate = engine.finally_functions.contains(&src_ev.func_idx)
-                        || (is_all_paths && has_any_sanitizer);
-
-                    let surviving: Option<FxHashMap<u32, Vec<u32>>> = if correlate {
-                        let comp_id = engine.func_component_id[src_ev.func_idx as usize] as usize;
-                        let comp_funcs: FxHashSet<u32> = engine.components[comp_id].iter().copied().collect();
-                        let scope_funcs = if scope_sanitizers.is_empty() || !is_all_paths {
-                            let mut reached_funcs: FxHashSet<u32> = FxHashSet::default();
-                            reached_funcs.insert(src_ev.func_idx);
-                            for st in &states {
-                                let f = engine.events[st.node as usize].func_idx;
-                                if comp_funcs.contains(&f) {
-                                    reached_funcs.insert(f);
-                                }
-                            }
-                            reached_funcs
-                        } else {
-                            comp_funcs
-                        };
-
-                        if let Ok(mut counts) = engine.stats.walker_function_counts.lock() {
-                            counts.push(scope_funcs.len() as u32);
-                        }
-                        let mut rn_cache = FxHashMap::default();
-                        let walker = ComponentWalker::build(
-                            &scope_funcs,
-                            engine,
-                            if is_all_paths { &san_pairs } else { &[] },
-                            if is_all_paths { &scope_sanitizers } else { &[] },
-                            if is_all_paths { &return_sanitizers } else { &[] },
-                            &mut rn_cache,
-                        );
-                        walker.walk(
-                            *src_node,
-                            src_file_idx,
-                            *src_sb,
-                            *src_eb,
-                            &reached_sinks,
-                            if is_all_paths { &san_spans } else { &[] },
-                            engine,
-                            max_call_depth,
-                            state_limit,
-                        )
-                    } else {
-                        Some(FxHashMap::default())
-                    };
-
-                    // Compute clean_nodes when not correlating or quantifier == some_path
-                    let mut all_clean = false;
-                    let mut clean_nodes: FxHashSet<u32> = FxHashSet::default();
-                    if !correlate || quantifier == "some_path" {
-                        if ret_san_set.contains(src_node)
-                            || engine.source_starts_clean(
-                                *src_node,
-                                src_file_idx,
-                                *src_sb,
-                                *src_eb,
-                                &san_spans,
-                                max_call_depth,
-                            )
-                        {
-                            all_clean = true;
-                        } else {
-                            let hit_ret: Vec<WalkState> = ret_san_set
-                                .iter()
-                                .copied()
-                                .filter(|n| states_by_node.contains_key(n))
-                                .map(|node| WalkState {
-                                    node,
-                                    stack: Vec::new(),
-                                    pending: Vec::new(),
-                                    part: String::new(),
-                                })
-                                .collect();
-                            if !hit_ret.is_empty() {
-                                let (onward, _) = walk_graph(
-                                    *src_node,
-                                    &engine.value_adj,
-                                    &engine.events,
-                                    &engine.file_strings,
-                                    false,
-                                    engine.interprocedural,
-                                    max_call_depth,
-                                    Some(hit_ret),
-                                );
-                                for st in onward {
-                                    if st.part.is_empty() {
-                                        clean_nodes.insert(st.node);
-                                    }
-                                }
-                            }
-                            let mut controls: FxHashSet<u32> = FxHashSet::default();
-                            for &(sn, cn) in &san_pairs {
-                                if states_by_node.contains_key(&sn) {
-                                    controls.insert(cn);
-                                }
-                            }
-                            for &cn in &scope_sanitizers {
-                                controls.insert(cn);
-                            }
-                            if !controls.is_empty() {
-                                let (reachable, _) = walk_graph(
-                                    *src_node,
-                                    &engine.control_adj,
-                                    &engine.events,
-                                    &engine.file_strings,
-                                    true,
-                                    engine.interprocedural,
-                                    max_call_depth,
-                                    None,
-                                );
-                                let seeds: Vec<WalkState> = reachable
-                                    .into_iter()
-                                    .filter(|st| controls.contains(&st.node))
-                                    .collect();
-                                if !seeds.is_empty() {
-                                    let (onward, _) = walk_graph(
-                                        *src_node,
-                                        &engine.control_adj,
-                                        &engine.events,
-                                        &engine.file_strings,
-                                        true,
-                                        engine.interprocedural,
-                                        max_call_depth,
-                                        Some(seeds),
-                                    );
-                                    for st in onward {
-                                        clean_nodes.insert(st.node);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if all_clean {
-                        return hits;
-                    }
-
-                    for &sink_node in &reached_sinks {
-                        if clean_nodes.contains(&sink_node) {
-                            continue;
-                        }
-                        let event_path: Vec<u32> = if correlate {
-                            match &surviving {
-                                Some(map) => match map.get(&sink_node) {
-                                    Some(p) => p.clone(),
-                                    None => continue,
-                                },
-                                None => Vec::new(),
-                            }
-                        } else {
-                            let sink_states = &states_by_node[&sink_node];
-                            sink_states
-                                .iter()
-                                .map(|&sidx| path_to_state(sidx, &states, &predecessors))
-                                .min_by_key(Vec::len)
-                                .unwrap_or_default()
-                        };
-                        let via_call = {
-                            let mut funcs = FxHashSet::default();
-                            for &n in &event_path {
-                                funcs.insert(engine.func_ids[engine.events[n as usize].func_idx as usize].as_str());
-                            }
-                            funcs.len() > 1
-                        };
-                        if let Some(sink_indices) = sinks_by_node.get(&sink_node) {
-                            for &sink_idx in sink_indices {
-                                hits.push((source_idx, sink_idx, via_call, event_path.clone()));
-                            }
-                        }
-                    }
-                    hits
-                })
-                .collect()
+        let hits = py.detach(|| {
+            engine.evaluate_rule(
+                &sources,
+                &sinks,
+                &sanitizers,
+                &return_sanitizers,
+                &scope_sanitizers,
+                quantifier,
+                max_call_depth,
+                value_state_limit,
+            )
         });
 
         let output = PyList::empty(py);
-        for batch in per_source {
-            for (source_idx, sink_idx, via_call, path) in batch {
-                let py_path = PyList::empty(py);
-                for node in path {
-                    let ev = &engine.events[node as usize];
-                    let binding = ev.binding(&engine.file_strings).unwrap_or("");
-                    py_path.append(PyTuple::new(
-                        py,
-                        [
-                            node.into_pyobject(py)?.into_any(),
-                            engine.file_paths[ev.file_idx as usize].as_str().into_pyobject(py)?.into_any(),
-                            ev.start_line.into_pyobject(py)?.into_any(),
-                            ev.start_col.into_pyobject(py)?.into_any(),
-                            ev.role_str(&engine.file_strings).into_pyobject(py)?.into_any(),
-                            binding.into_pyobject(py)?.into_any(),
-                        ],
-                    )?)?;
-                }
-                output.append((source_idx, sink_idx, via_call, py_path))?;
+        for FlowHit { source_idx, sink_idx, via_call, path } in hits {
+            let py_path = PyList::empty(py);
+            for node in path {
+                let ev = &engine.events[node as usize];
+                let binding = ev.binding(&engine.file_strings).unwrap_or("");
+                py_path.append(PyTuple::new(
+                    py,
+                    [
+                        node.into_pyobject(py)?.into_any(),
+                        engine.file_paths[ev.file_idx as usize].as_str().into_pyobject(py)?.into_any(),
+                        ev.start_line.into_pyobject(py)?.into_any(),
+                        ev.start_col.into_pyobject(py)?.into_any(),
+                        ev.role_str(&engine.file_strings).into_pyobject(py)?.into_any(),
+                        binding.into_pyobject(py)?.into_any(),
+                    ],
+                )?)?;
             }
+            output.append((source_idx, sink_idx, via_call, py_path))?;
         }
         Ok(output)
     }
@@ -3439,70 +3536,117 @@ impl NativeFlowEngine {
 
     /// Resolve pattern spans `(stored_path, start_byte, end_byte, text, captures)`
     /// into `(span_idx, node_id, variable, completion_node_id)`.
+    ///
+    /// `purpose` is `"source"`, `"sink"`, `"sanitizer"` or `"scope"`; resolve
+    /// an `effect: returns` sanitizer as a `"source"`.  A sanitizer or scope
+    /// sanitizer acts where its call completes: pass
+    /// `completion_node_id.unwrap_or(node_id)` as its control node.
     #[allow(clippy::type_complexity)]
     pub fn resolve_endpoints(
         &self,
         purpose: &str,
         spans: &[(String, usize, usize, String, Vec<(String, usize, usize, String)>)],
     ) -> Vec<(usize, u32, String, Option<u32>)> {
-        let mut results = Vec::new();
-        for (span_idx, (stored_path, sb, eb, text, captures)) in spans.iter().enumerate() {
-            let Some(&file_idx) = self.inner.file_to_idx.get(stored_path) else {
-                continue;
-            };
-            let index = &self.inner.file_indices[file_idx as usize];
-            let candidates = index.within(*sb, *eb);
-            let named_captures: Vec<&(String, usize, usize, String)> =
-                captures.iter().filter(|c| c.0 != "_").collect();
-            let targets: Vec<Option<&(String, usize, usize, String)>> =
-                if matches!(purpose, "sink" | "sanitizer") && !named_captures.is_empty() {
-                    named_captures.iter().copied().map(Some).collect()
-                } else {
-                    vec![None]
-                };
-            let mut seen_nodes: FxHashSet<u32> = FxHashSet::default();
-            for capture in targets {
-                let cap_range = capture.map(|c| (c.1, c.2));
-                let Some(node) =
-                    self.inner
-                        .choose_event(&candidates, *sb, *eb, captures, purpose, cap_range)
-                else {
-                    continue;
-                };
-                if !seen_nodes.insert(node) {
-                    continue;
-                }
-                let ev = &self.inner.events[node as usize];
-                let captured_value: &str = match capture {
-                    Some(c) => c.3.as_str(),
-                    None => named_captures.first().map(|c| c.3.as_str()).unwrap_or(""),
-                };
-                let mut variable = ev.binding(&self.inner.file_strings).unwrap_or("");
-                if let Some(c) = capture {
-                    if ev.role == Role::Use && ev.end_byte > c.2 {
-                        variable = captured_value;
-                    }
-                }
-                let final_var = if !variable.is_empty() {
-                    variable
-                } else if !captured_value.is_empty() {
-                    captured_value
-                } else {
-                    text.as_str()
-                };
-                let completion = if matches!(purpose, "sanitizer" | "scope") {
-                    ev.call_id().and_then(|cid| index.completions.get(&cid).copied())
-                } else {
-                    None
-                };
-                results.push((span_idx, node, final_var.to_owned(), completion));
-            }
-        }
-        results
+        self.inner.resolve_endpoints(purpose, spans)
     }
 
-    /// Evaluate value-graph reachability from resolved `sources` to `sinks`,
-    /// blocking through `sanitizers`.
+    /// Move each resolved source `(source_idx, node_id, variable, stored_path,
+    /// start_byte, end_byte, captures)` to the occurrence the evaluator starts
+    /// from, as `(source_idx, node_id, variable)`: a source assigned to a name
+    /// is reported under that name, and with `has_source_capture` a captured
+    /// expression is traced back to its reaching definitions.
+    #[allow(clippy::type_complexity)]
+    pub fn expand_sources(
+        &self,
+        sources: Vec<(usize, u32, String, String, usize, usize, Vec<(String, usize, usize, String)>)>,
+        has_source_capture: bool,
+    ) -> Vec<(usize, u32, String)> {
+        self.inner.expand_sources(sources, has_source_capture)
+    }
+
+    /// The occurrences an effect sink (`"writes"` or `"reads"`) matches in the
+    /// given stored files, as `(node_id, stored_path, start_byte, end_byte,
+    /// start_line, start_col, end_line, end_col, variable)`.
+    #[allow(clippy::type_complexity)]
+    pub fn resolve_effect_sinks(
+        &self,
+        effect: &str,
+        allowed_stored_paths: &[String],
+    ) -> Vec<(u32, String, usize, usize, u32, u32, u32, u32, String)> {
+        self.inner.resolve_effect_sinks(effect, allowed_stored_paths)
+    }
+
+    /// Evaluate one flow rule with the full evaluator, the one the Python
+    /// surfaces run through `PyFlowEngine::evaluate_rule`.
+    ///
+    /// Inputs are occurrence nodes from `resolve_endpoints` (and
+    /// `expand_sources` / `resolve_effect_sinks`):
+    ///
+    /// - `sources`: `(node, stored_path, span_start_byte, span_end_byte)`
+    /// - `sinks`: sink nodes; a hit's `sink_idx` indexes this slice
+    /// - `sanitizers`: `(node, control_node, stored_path, span_start_byte,
+    ///   span_end_byte)` for value sanitizers (`not-through`)
+    /// - `return_sanitizers`: nodes of `effect: returns` sanitizers, whose
+    ///   result is clean while their argument stays tainted
+    /// - `scope_sanitizers`: control nodes of scope sanitizers, which clear
+    ///   every tainted value where control meets them
+    /// - `quantifier`: `"all_paths"`, the default of a rule (the value must
+    ///   be sanitized on every control path to the sink), or `"some_path"`
+    /// - `max_call_depth`: nested resolved calls a flow may cross; `None`
+    ///   for no limit, which is the default of every Python surface
+    ///
+    /// Each hit carries the witness as steps whose `line` is 0-based.  A hit
+    /// with an empty `path` was kept conservatively: the control/value
+    /// correlation met recursion or ran out of its state budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_rule(
+        &self,
+        sources: &[(u32, String, usize, usize)],
+        sinks: &[u32],
+        sanitizers: &[(u32, u32, String, usize, usize)],
+        return_sanitizers: &[u32],
+        scope_sanitizers: &[u32],
+        quantifier: &str,
+        max_call_depth: Option<usize>,
+    ) -> Vec<NativeFlowHit> {
+        let engine = &self.inner;
+        engine
+            .evaluate_rule(
+                sources,
+                sinks,
+                sanitizers,
+                return_sanitizers,
+                scope_sanitizers,
+                quantifier,
+                max_call_depth,
+                None,
+            )
+            .into_iter()
+            .map(|hit| NativeFlowHit {
+                source_idx: hit.source_idx,
+                sink_idx: hit.sink_idx,
+                via_call: hit.via_call,
+                path: hit
+                    .path
+                    .into_iter()
+                    .map(|node| {
+                        let ev = &engine.events[node as usize];
+                        NativeWitnessStep {
+                            file_path: engine.file_paths[ev.file_idx as usize].clone(),
+                            line: ev.start_line,
+                            col: ev.start_col,
+                            role: ev.role_str(&engine.file_strings).to_owned(),
+                            binding: ev.binding(&engine.file_strings).unwrap_or("").to_owned(),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// `evaluate_rule` for a rule that has only value sanitizers, each of
+    /// which must be met on every path (`"all_paths"`, as a `not-through`
+    /// rule means): no scope or `returns` sanitizers.
     pub fn evaluate_simple(
         &self,
         sources: &[(u32, String, usize, usize)],
@@ -3510,149 +3654,183 @@ impl NativeFlowEngine {
         sanitizers: &[(u32, u32, String, usize, usize)],
         max_call_depth: Option<usize>,
     ) -> Vec<NativeFlowHit> {
-        let engine = &self.inner;
-        let sink_set: FxHashSet<u32> = sinks.iter().copied().collect();
-        let mut sinks_by_node: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
-        for (idx, &sn) in sinks.iter().enumerate() {
-            sinks_by_node.entry(sn).or_default().push(idx);
+        self.evaluate_rule(sources, sinks, sanitizers, &[], &[], "all_paths", max_call_depth)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Span = (String, usize, usize, String, Vec<(String, usize, usize, String)>);
+
+    const SOURCE: &str = "\
+def enclosed():
+    x = \"ok\"
+    y = validate(x, source())
+    sink(y)
+
+def one_branch(flag):
+    x = source()
+    if flag:
+        validate(x, 1)
+    sink(x)
+
+def every_path():
+    x = source()
+    validate(x, 1)
+    sink(x)
+";
+
+    fn engine() -> NativeFlowEngine {
+        let facts = crate::cfg::build_flow_facts(SOURCE, "py");
+        let blob = crate::flow_blob::encode(facts.events, facts.edges);
+        NativeFlowEngine::build(vec![("app.py".to_owned(), blob)], Vec::new(), Vec::new(), false)
+            .expect("flow engine")
+    }
+
+    /// Every match of `text`, capturing as `$X` the first `capture` inside it.
+    fn spans(text_start: &str, capture: Option<&str>) -> Vec<Span> {
+        let mut found = Vec::new();
+        let mut from = 0;
+        while let Some(offset) = SOURCE[from..].find(text_start) {
+            let start = from + offset;
+            let end = start + SOURCE[start..].find('\n').expect("line end");
+            let text = &SOURCE[start..end];
+            let captures = capture
+                .map(|name| {
+                    let at = start + text.find(name).expect("capture");
+                    vec![("X".to_owned(), at, at + name.len(), name.to_owned())]
+                })
+                .unwrap_or_default();
+            found.push(("app.py".to_owned(), start, end, text.to_owned(), captures));
+            from = end;
         }
-        let san_pairs: Vec<(u32, u32)> = sanitizers.iter().map(|&(n, cn, _, _, _)| (n, cn)).collect();
-        let san_spans: Vec<(u32, u32, usize, usize)> = sanitizers
+        found
+    }
+
+    fn line_of(byte: usize) -> usize {
+        SOURCE[..byte].matches('\n').count() + 1
+    }
+
+    /// The lines of the sinks a rule with `validate($X, $_)` as its only
+    /// sanitizer reports, by the given evaluation.
+    fn reported(
+        evaluate: impl Fn(
+            &NativeFlowEngine,
+            &[(u32, String, usize, usize)],
+            &[u32],
+            &[(u32, u32, String, usize, usize)],
+        ) -> Vec<NativeFlowHit>,
+    ) -> Vec<usize> {
+        let engine = engine();
+        let source_spans = spans("source()", None);
+        // `source()` ends at its closing parenthesis, not at the line's end.
+        let source_spans: Vec<Span> = source_spans
+            .into_iter()
+            .map(|(path, start, _end, _text, captures)| {
+                (path, start, start + "source()".len(), "source()".to_owned(), captures)
+            })
+            .collect();
+        let sink_spans: Vec<Span> = ["sink(y)", "sink(x)"]
             .iter()
-            .filter_map(|&(n, _, ref fp, sb, eb)| {
-                engine.file_to_idx.get(fp).map(|&fidx| (n, fidx, sb, eb))
+            .flat_map(|text| spans(text, Some(&text[5..6])))
+            .collect();
+        let sanitizer_spans = spans("validate(x", Some("x"));
+
+        let sources: Vec<_> = engine
+            .resolve_endpoints("source", &source_spans)
+            .into_iter()
+            .map(|(span, node, _variable, _completion)| {
+                let (path, start, end, _, _) = &source_spans[span];
+                (node, path.clone(), *start, *end)
             })
             .collect();
-
-        let per_source: Vec<Vec<NativeFlowHit>> = sources
-            .par_iter()
-            .enumerate()
-            .map(|(source_idx, (src_node, src_fp, src_sb, src_eb))| {
-                let mut hits = Vec::new();
-                let (states, predecessors) = walk_graph(
-                    *src_node,
-                    &engine.value_adj,
-                    &engine.events,
-                    &engine.file_strings,
-                    false,
-                    engine.interprocedural,
-                    max_call_depth,
-                    None,
-                );
-                let mut states_by_node: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
-                let mut reached_sinks: FxHashSet<u32> = FxHashSet::default();
-                for (sidx, st) in states.iter().enumerate() {
-                    if st.part.is_empty() {
-                        states_by_node.entry(st.node).or_default().push(sidx);
-                        if sink_set.contains(&st.node) {
-                            reached_sinks.insert(st.node);
-                        }
-                    }
-                }
-                if reached_sinks.is_empty() {
-                    return hits;
-                }
-
-                let src_ev = &engine.events[*src_node as usize];
-                let src_file_idx = engine
-                    .file_to_idx
-                    .get(src_fp)
-                    .copied()
-                    .unwrap_or(src_ev.file_idx);
-
-                let mut clean_nodes: FxHashSet<u32> = FxHashSet::default();
-                if !sanitizers.is_empty() {
-                    for &(_, san_fidx, san_sb, san_eb) in &san_spans {
-                        if san_fidx == src_file_idx && san_sb <= *src_sb && *src_eb <= san_eb {
-                            return hits;
-                        }
-                    }
-                    let mut controls: FxHashSet<u32> = FxHashSet::default();
-                    for &(sn, cn) in &san_pairs {
-                        if states_by_node.contains_key(&sn) {
-                            controls.insert(cn);
-                        }
-                    }
-                    if !controls.is_empty() {
-                        let (reachable, _) = walk_graph(
-                            *src_node,
-                            &engine.control_adj,
-                            &engine.events,
-                            &engine.file_strings,
-                            true,
-                            engine.interprocedural,
-                            max_call_depth,
-                            None,
-                        );
-                        let seeds: Vec<WalkState> = reachable
-                            .into_iter()
-                            .filter(|st| controls.contains(&st.node))
-                            .collect();
-                        if !seeds.is_empty() {
-                            let (onward, _) = walk_graph(
-                                *src_node,
-                                &engine.control_adj,
-                                &engine.events,
-                                &engine.file_strings,
-                                true,
-                                engine.interprocedural,
-                                max_call_depth,
-                                Some(seeds),
-                            );
-                            for st in onward {
-                                clean_nodes.insert(st.node);
-                            }
-                        }
-                    }
-                }
-
-                for &sink_node in &reached_sinks {
-                    if clean_nodes.contains(&sink_node) {
-                        continue;
-                    }
-                    let event_path = states_by_node[&sink_node]
-                        .iter()
-                        .map(|&sidx| path_to_state(sidx, &states, &predecessors))
-                        .min_by_key(Vec::len)
-                        .unwrap_or_default();
-                    let via_call = {
-                        let mut funcs = FxHashSet::default();
-                        for &n in &event_path {
-                            funcs.insert(
-                                engine.func_ids[engine.events[n as usize].func_idx as usize]
-                                    .as_str(),
-                            );
-                        }
-                        funcs.len() > 1
-                    };
-                    let steps: Vec<NativeWitnessStep> = event_path
-                        .into_iter()
-                        .map(|node| {
-                            let ev = &engine.events[node as usize];
-                            NativeWitnessStep {
-                                file_path: engine.file_paths[ev.file_idx as usize].clone(),
-                                line: ev.start_line,
-                                col: ev.start_col,
-                                role: ev.role_str(&engine.file_strings).to_owned(),
-                                binding: ev.binding(&engine.file_strings).unwrap_or("").to_owned(),
-                            }
-                        })
-                        .collect();
-                    if let Some(sink_indices) = sinks_by_node.get(&sink_node) {
-                        for &sink_idx in sink_indices {
-                            hits.push(NativeFlowHit {
-                                source_idx,
-                                sink_idx,
-                                via_call,
-                                path: steps.clone(),
-                            });
-                        }
-                    }
-                }
-                hits
+        let resolved_sinks = engine.resolve_endpoints("sink", &sink_spans);
+        let sinks: Vec<u32> = resolved_sinks.iter().map(|row| row.1).collect();
+        let sanitizers: Vec<_> = engine
+            .resolve_endpoints("sanitizer", &sanitizer_spans)
+            .into_iter()
+            .map(|(span, node, _variable, completion)| {
+                let (path, start, end, _, _) = &sanitizer_spans[span];
+                (node, completion.unwrap_or(node), path.clone(), *start, *end)
             })
             .collect();
+        assert_eq!((sources.len(), sinks.len(), sanitizers.len()), (3, 3, 3));
 
-        per_source.into_iter().flatten().collect()
+        let mut lines: Vec<usize> = evaluate(&engine, &sources, &sinks, &sanitizers)
+            .into_iter()
+            .map(|hit| line_of(sink_spans[resolved_sinks[hit.sink_idx].0].1))
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    #[test]
+    fn a_sanitizer_must_be_met_on_every_path_by_default() {
+        let lines = reported(|engine, sources, sinks, sanitizers| {
+            engine.evaluate_rule(sources, sinks, sanitizers, &[], &[], "all_paths", None)
+        });
+        // `enclosed`: the sanitizer call holds the source but validates `x`.
+        // `one_branch`: the path that skips the `if` is not sanitized.
+        assert_eq!(lines, vec![4, 10]);
+    }
+
+    #[test]
+    fn some_path_accepts_a_sanitizer_on_one_branch() {
+        let lines = reported(|engine, sources, sinks, sanitizers| {
+            engine.evaluate_rule(sources, sinks, sanitizers, &[], &[], "some_path", None)
+        });
+        assert_eq!(lines, vec![4]);
+    }
+
+    #[test]
+    fn evaluate_simple_is_the_default_evaluation() {
+        // It used to accept a sanitizer on any one path, and to drop a source
+        // whenever a sanitizer's text merely enclosed it.
+        let lines = reported(|engine, sources, sinks, sanitizers| {
+            engine.evaluate_simple(sources, sinks, sanitizers, None)
+        });
+        assert_eq!(lines, vec![4, 10]);
+    }
+
+    #[test]
+    fn a_witness_runs_from_the_source_to_the_sink() {
+        let engine = engine();
+        let source_spans: Vec<Span> = spans("source()", None)
+            .into_iter()
+            .map(|(path, start, _end, _text, captures)| {
+                (path, start, start + "source()".len(), "source()".to_owned(), captures)
+            })
+            .collect();
+        let sink_spans = spans("sink(x)", Some("x"));
+        let sources: Vec<_> = engine
+            .resolve_endpoints("source", &source_spans)
+            .into_iter()
+            .map(|(span, node, _, _)| {
+                let (path, start, end, _, _) = &source_spans[span];
+                (node, path.clone(), *start, *end)
+            })
+            .collect();
+        let sinks: Vec<u32> = engine
+            .resolve_endpoints("sink", &sink_spans)
+            .into_iter()
+            .map(|row| row.1)
+            .collect();
+
+        let hits = engine.evaluate_rule(&sources, &sinks, &[], &[], &[], "all_paths", None);
+
+        // Without a sanitizer both `sink(x)` are reached, each from the
+        // `source()` of its own function.
+        assert_eq!(hits.len(), 2);
+        for hit in &hits {
+            assert!(!hit.via_call);
+            let first = hit.path.first().expect("witness");
+            let last = hit.path.last().expect("witness");
+            assert_eq!(first.file_path, "app.py");
+            assert_eq!(first.line as usize + 1, line_of(sources[hit.source_idx].2));
+            assert_eq!(last.line as usize + 1, line_of(sink_spans[hit.sink_idx].1));
+        }
     }
 }
