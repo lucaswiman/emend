@@ -27,8 +27,6 @@ from emend.dsl import (
     resolve_graphql_links,
     analyze_file,
     format_symbols,
-    _singularize,
-    _to_pascal_case,
     _find_tablename_mapping,
 )
 
@@ -87,18 +85,34 @@ def graphql_region(content, **kwargs):
     return _region(DslKind.GRAPHQL, content, **kwargs)
 
 
+def _orm_class_hint(table: str) -> str:
+    """Class name the SQL extractor proposes for *table*: singular, PascalCase.
+
+    The naming rules live in the native extractor; this reads them off the
+    ``orm_model`` link hint that ``resolve_orm_links`` matches against classes.
+    """
+    (symbol,) = [
+        s for s in extract_sql_symbols(sql_region(f"SELECT 1 FROM {table}"))
+        if s.kind == DslSymbolKind.TABLE
+    ]
+    assert symbol.name == table.lower()
+    (hint,) = symbol.link_hints
+    assert (hint.strategy, hint.target_kind) == ("orm_model", "class")
+    return hint.target_pattern
+
+
 class TestNamingHelpers:
     def test_singularize_regular(self):
-        assert _singularize("users") == "user"
-        assert _singularize("posts") == "post"
+        assert _orm_class_hint("users") == "User"
+        assert _orm_class_hint("posts") == "Post"
 
     def test_singularize_ies(self):
-        assert _singularize("categories") == "category"
-        assert _singularize("entries") == "entry"
+        assert _orm_class_hint("categories") == "Category"
+        assert _orm_class_hint("entries") == "Entry"
 
     def test_singularize_ses(self):
-        assert _singularize("addresses") == "address"
-        assert _singularize("buses") == "bus"
+        assert _orm_class_hint("addresses") == "Address"
+        assert _orm_class_hint("buses") == "Bus"
 
     def test_singularize_xes_zes_sses(self):
         """Words ending in xes/zes/sses should strip 'es', not just 's'.
@@ -107,37 +121,40 @@ class TestNamingHelpers:
         The plural suffix is 'es', so singularizing must remove 2 chars.
         Removing only 1 char ('s') produces wrong stems like 'boxe', 'buzze', 'classe'.
         """
-        assert _singularize("boxes") == "box"
-        assert _singularize("classes") == "class"
-        assert _singularize("buzzes") == "buzz"
+        assert _orm_class_hint("boxes") == "Box"
+        assert _orm_class_hint("classes") == "Class"
+        assert _orm_class_hint("buzzes") == "Buzz"
 
     def test_singularize_already_singular(self):
-        assert _singularize("user") == "user"
-        assert _singularize("class") == "class"  # ends in ss
+        assert _orm_class_hint("user") == "User"
+        assert _orm_class_hint("class") == "Class"  # ends in ss
 
     def test_singularize_ches_shes(self):
         """Words ending in -ches/-shes need 'es' stripped, not just 's'."""
-        assert _singularize("watches") == "watch"
-        assert _singularize("batches") == "batch"
-        assert _singularize("churches") == "church"
-        assert _singularize("dishes") == "dish"
-        assert _singularize("crashes") == "crash"
+        assert _orm_class_hint("watches") == "Watch"
+        assert _orm_class_hint("batches") == "Batch"
+        assert _orm_class_hint("churches") == "Church"
+        assert _orm_class_hint("dishes") == "Dish"
+        assert _orm_class_hint("crashes") == "Crash"
         # vowel + ches: singular ends in -che, just strip -s
-        assert _singularize("caches") == "cache"
-        assert _singularize("niches") == "niche"
+        assert _orm_class_hint("caches") == "Cache"
+        assert _orm_class_hint("niches") == "Niche"
 
     def test_singularize_already_singular_ending_in_s(self):
         """Words like 'status' are already singular—must not strip the trailing 's'."""
         # 'status' ends in 's' but NOT 'ss', so the naive rule would strip it to 'statu'.
         # The correct answer is 'status' (unchanged) because the word is already singular.
-        assert _singularize("status") == "status"
-        assert _singularize("nexus") == "nexus"
-        assert _singularize("corpus") == "corpus"
+        assert _orm_class_hint("status") == "Status"
+        assert _orm_class_hint("nexus") == "Nexus"
+        assert _orm_class_hint("corpus") == "Corpus"
+        assert _orm_class_hint("analysis") == "Analysis"
 
     def test_to_pascal_case(self):
-        assert _to_pascal_case("user") == "User"
-        assert _to_pascal_case("user_profile") == "UserProfile"
-        assert _to_pascal_case("order_item") == "OrderItem"
+        assert _orm_class_hint("user") == "User"
+        assert _orm_class_hint("user_profile") == "UserProfile"
+        assert _orm_class_hint("order_item") == "OrderItem"
+        assert _orm_class_hint("order_items") == "OrderItem"
+        assert _orm_class_hint("USER_PROFILES") == "UserProfile"
 
 
 class TestFindTablenameMapping:
@@ -1539,24 +1556,51 @@ class TestGraphqlFindInDsl:
 
 
 def test_detection_reads_a_files_comments_and_strings_once(tmp_path, monkeypatch):
-    """Three detectors look at the same file; it is parsed for them once in Rust."""
+    """Three detectors look at the same file; it is parsed for them once.
+
+    The parse now happens inside ``emend_core.detect_dsl_regions`` (one tree,
+    one walk collecting strings and comments for the SQL, Jinja and GraphQL
+    detectors) and cannot be counted from Python.  What is observable is the
+    boundary: one native call for the file, whatever DSLs are asked for, and
+    no use of the per-detector collectors that each parse the source again.
+    """
     from unittest.mock import Mock
 
     from emend import emend_core
     from emend.dsl import DslKind, detect_dsl_regions
 
-    wrapped = Mock(wraps=emend_core.detect_dsl_regions)
-    monkeypatch.setattr(emend_core, "detect_dsl_regions", wrapped)
+    collectors = ("collect_comments", "collect_string_literals", "parse_source")
+    watched = {
+        name: Mock(wraps=getattr(emend_core, name))
+        for name in ("detect_dsl_regions", *collectors)
+    }
+    for name, mock in watched.items():
+        monkeypatch.setattr(emend_core, name, mock)
     path = tmp_path / "queries.py"
-    path.write_text(
+    source = (
+        '# language=sql\n'
         'QUERY = "SELECT id, email FROM users WHERE id = 1"\n'
-        'PAGE = "{% for user in users %}{{ user.email }}{% endfor %}"\n'
+        'TEMPLATE = "Hello {{ name }}"\n'
+        'SCHEMA = "type User { id: ID }"\n'
     )
+    path.write_text(source)
 
     regions = detect_dsl_regions(str(path))
 
-    assert {region.dsl for region in regions} >= {DslKind.SQL, DslKind.JINJA}
-    assert wrapped.call_count == 1
+    assert {region.dsl for region in regions} == {DslKind.SQL, DslKind.JINJA, DslKind.GRAPHQL}
+    # The magic comment was seen by the same pass that found the strings.
+    assert {region.trigger for region in regions if region.dsl == DslKind.SQL} == {"magic_comment"}
+    native = watched["detect_dsl_regions"]
+    assert native.call_count == 1
+    assert native.call_args.args == (str(path), source, None)
+    assert {name: watched[name].call_count for name in collectors} == dict.fromkeys(collectors, 0)
+
+    # Narrowing the DSLs is still one call, not one per kind.
+    native.reset_mock()
+    detect_dsl_regions(str(path), source=source, dsls=[DslKind.SQL, DslKind.GRAPHQL])
+    assert native.call_count == 1
+    assert native.call_args.args == (str(path), source, ["sql", "graphql"])
+    assert {name: watched[name].call_count for name in collectors} == dict.fromkeys(collectors, 0)
 
 
 # ---------------------------------------------------------------------------
