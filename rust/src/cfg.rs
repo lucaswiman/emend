@@ -2368,26 +2368,35 @@ impl<'a> FlowExtractor<'a> {
         Some(path)
     }
 
-    fn define(
-        state: &mut std::rc::Rc<HashMap<String, HashSet<u32>>>, event: &FlowEvent,
-        weak: &HashSet<u32>, bound: &HashMap<String, Vec<String>>,
+    fn define_indexed(
+        state: &mut std::rc::Rc<Vec<Vec<u32>>>,
+        event: &FlowEvent,
+        bind_id: Option<usize>,
+        weak: &HashSet<u32>,
+        clears_on_def: &[Vec<usize>],
     ) {
-        let Some(name) = Self::binding(event) else { return };
+        let Some(pid) = bind_id else { return };
         if Self::is_def(event) {
-            let state = std::rc::Rc::make_mut(state);
-            // A new object has none of the stores made into the old one.
-            for below in event.var.as_deref().and_then(|root| bound.get(root)).into_iter().flatten()
-                .filter(|below| is_below(below, name))
-            {
-                state.remove(below.as_str());
+            let needs_clear = clears_on_def[pid].iter().any(|&below| !state[below].is_empty());
+            let already_set = state[pid].len() == 1 && state[pid][0] == event.id;
+            if !needs_clear && already_set {
+                return;
             }
-            state.insert(name.into(), HashSet::from([event.id]));
+            let state = std::rc::Rc::make_mut(state);
+            for &below in &clears_on_def[pid] {
+                state[below].clear();
+            }
+            let slot = &mut state[pid];
+            slot.clear();
+            slot.push(event.id);
         } else if Self::is_weak_def(event) {
-            // One call supersedes the previous one on the same object; the
-            // chain between them carries what the earlier calls stored.
-            let defs = std::rc::Rc::make_mut(state).entry(name.into()).or_default();
-            defs.retain(|def| !weak.contains(def));
-            defs.insert(event.id);
+            let state = std::rc::Rc::make_mut(state);
+            let slot = &mut state[pid];
+            slot.retain(|def| !weak.contains(def));
+            match slot.binary_search(&event.id) {
+                Ok(_) => {}
+                Err(pos) => slot.insert(pos, event.id),
+            }
         }
     }
 
@@ -2404,16 +2413,47 @@ impl<'a> FlowExtractor<'a> {
         // retaining every original occurrence in the public control graph.
         let weak: HashSet<u32> = self.events.iter().filter(|event| Self::is_weak_def(event))
             .map(|event| event.id).collect();
-        // Every path a function binds below a root (including `arg_out` from
-        // calls on nested objects like `box.inner.store(x)`), to find the
-        // stores made into an object and clear them when the object is rebound.
-        let mut bound: HashMap<String, Vec<String>> = HashMap::new();
+        // Intern every bound path to a dense integer ID so dataflow state is a
+        // flat Vec<Vec<u32>> rather than HashMap<String, HashSet<u32>>.
+        let mut path_to_id: HashMap<&str, usize> = HashMap::new();
+        let mut id_to_path: Vec<&str> = Vec::new();
+        let mut bound_by_root: HashMap<&str, Vec<usize>> = HashMap::new();
         for event in self.events.iter().filter(|event| Self::is_def(event) || Self::is_weak_def(event)) {
-            if let (Some(root), Some(name)) = (event.var.as_deref(), Self::binding(event)) {
-                if name.len() > root.len() { bound.entry(root.into()).or_default().push(name.into()); }
+            if let Some(name) = Self::binding(event) {
+                let pid = *path_to_id.entry(name).or_insert_with(|| {
+                    let id = id_to_path.len();
+                    id_to_path.push(name);
+                    id
+                });
+                if let Some(root) = event.var.as_deref() {
+                    if name.len() > root.len() {
+                        bound_by_root.entry(root).or_default().push(pid);
+                    }
+                }
             }
         }
-        for names in bound.values_mut() { names.sort_unstable(); names.dedup(); }
+        for ids in bound_by_root.values_mut() { ids.sort_unstable(); ids.dedup(); }
+        let num_paths = id_to_path.len();
+        // Precompute which bound paths lie strictly below each bound path.
+        let mut clears_on_def: Vec<Vec<usize>> = vec![Vec::new(); num_paths];
+        for (pid, &path) in id_to_path.iter().enumerate() {
+            let root = path.split(['.', '[']).next().unwrap_or(path);
+            if let Some(candidates) = bound_by_root.get(root) {
+                for &other_pid in candidates {
+                    if other_pid != pid && is_below(id_to_path[other_pid], path) {
+                        clears_on_def[pid].push(other_pid);
+                    }
+                }
+            }
+        }
+        let event_bind_id: Vec<Option<usize>> = self.events.iter().map(|event| {
+            if Self::is_def(event) || Self::is_weak_def(event) {
+                Self::binding(event).and_then(|name| path_to_id.get(name).copied())
+            } else {
+                None
+            }
+        }).collect();
+
         let transparent: Vec<_> = self.events.iter().enumerate().map(|(i, event)|
             successors[i].len() == 1 && !Self::is_def(event) && !Self::is_weak_def(event)
                 && !matches!(event.role.as_str(), "use" | "param_out")).collect();
@@ -2457,18 +2497,19 @@ impl<'a> FlowExtractor<'a> {
             }
             segments.push(segment);
         }
-        let mut incoming_segments = vec![HashSet::new(); segments.len()];
+        let mut incoming_segments = vec![Vec::new(); segments.len()];
         for (from, targets) in successors.iter().enumerate() {
             for &to in targets {
                 if owner[from] != owner[to] || to == segments[owner[to]][0] {
-                    incoming_segments[owner[to]].insert(owner[from]);
+                    incoming_segments[owner[to]].push(owner[from]);
                 }
             }
         }
-        type State = HashMap<String, HashSet<u32>>;
+        for preds in &mut incoming_segments { preds.sort_unstable(); preds.dedup(); }
+        let empty_state = Rc::new(vec![Vec::<u32>::new(); num_paths]);
         // Most evaluation exits do not change bindings; share their state
         // instead of copying a large environment at every possible throw.
-        let mut incoming = vec![Rc::new(State::new()); segments.len()];
+        let mut incoming = vec![Rc::clone(&empty_state); segments.len()];
         let mut outgoing = incoming.clone();
         let mut segment_successors = vec![Vec::new(); segments.len()];
         for (target, sources) in incoming_segments.iter().enumerate() {
@@ -2497,20 +2538,34 @@ impl<'a> FlowExtractor<'a> {
             for &index in &order {
                 let segment = &segments[index];
                 let mut state = if incoming_segments[index].len() == 1 {
-                    outgoing[*incoming_segments[index].iter().next().unwrap()].clone()
-                } else { incoming[index].clone() };
+                    Rc::clone(&outgoing[incoming_segments[index][0]])
+                } else { Rc::clone(&incoming[index]) };
                 for &pred in &incoming_segments[index] {
-                    if !Rc::ptr_eq(&state, &outgoing[pred]) {
-                        for (name, defs) in outgoing[pred].iter() {
-                            if state.get(name).is_some_and(|current| defs.is_subset(current)) { continue; }
-                            Rc::make_mut(&mut state).entry(name.clone()).or_default().extend(defs);
+                    let pred_state = &outgoing[pred];
+                    if !Rc::ptr_eq(&state, pred_state) {
+                        for pid in 0..num_paths {
+                            let defs = &pred_state[pid];
+                            if defs.is_empty() { continue; }
+                            let cur = &state[pid];
+                            if cur == defs || defs.iter().all(|d| cur.binary_search(d).is_ok()) {
+                                continue;
+                            }
+                            let slot = &mut Rc::make_mut(&mut state)[pid];
+                            for &d in defs {
+                                if let Err(pos) = slot.binary_search(&d) {
+                                    slot.insert(pos, d);
+                                }
+                            }
                         }
                     }
                 }
-                incoming[index] = state.clone();
-                for &i in segment { Self::define(&mut state, &self.events[i], &weak, &bound); }
+                incoming[index] = Rc::clone(&state);
+                for &i in segment {
+                    Self::define_indexed(&mut state, &self.events[i], event_bind_id[i], &weak, &clears_on_def);
+                }
                 if !Rc::ptr_eq(&outgoing[index], &state) && outgoing[index] != state {
-                    outgoing[index] = state; changed = true;
+                    outgoing[index] = state;
+                    changed = true;
                 }
             }
         }
@@ -2524,8 +2579,10 @@ impl<'a> FlowExtractor<'a> {
                     // object it is read from: `b.inner.raw` sees `b` and `b.inner`.
                     if let Some(path) = Self::binding(event) {
                         for end in path_prefixes(path) {
-                            for &def in state.get(&path[..end]).into_iter().flatten() {
-                                additions.push(FlowEdge { from: def, to: event.id, kind: "reaching".into() });
+                            if let Some(&pid) = path_to_id.get(&path[..end]) {
+                                for &def in &state[pid] {
+                                    additions.push(FlowEdge { from: def, to: event.id, kind: "reaching".into() });
+                                }
                             }
                         }
                     }
@@ -2533,10 +2590,10 @@ impl<'a> FlowExtractor<'a> {
                     // What earlier calls stored into the object is still in
                     // it: after the next call, and when the function is done.
                     if let Some(path) = Self::binding(event) {
-                        for &def in state.get(path).into_iter().flatten()
-                            .filter(|&&def| weak.contains(&def) && def != event.id)
-                        {
-                            additions.push(FlowEdge { from: def, to: event.id, kind: "reaching".into() });
+                        if let Some(&pid) = path_to_id.get(path) {
+                            for &def in state[pid].iter().filter(|&&def| weak.contains(&def) && def != event.id) {
+                                additions.push(FlowEdge { from: def, to: event.id, kind: "reaching".into() });
+                            }
                         }
                     }
                 }
@@ -2545,16 +2602,16 @@ impl<'a> FlowExtractor<'a> {
                 // that was given `b`.
                 if matches!(role, "use" | "param_out") {
                     if let (Some(root), Some(object)) = (event.var.as_deref(), Self::object_path(event)) {
-                        for name in bound.get(root).into_iter().flatten()
-                            .filter(|name| is_below(name, object))
-                        {
-                            for &def in state.get(name.as_str()).into_iter().flatten() {
-                                additions.push(FlowEdge { from: def, to: event.id, kind: "store".into() });
+                        for &pid in bound_by_root.get(root).into_iter().flatten() {
+                            if is_below(id_to_path[pid], object) {
+                                for &def in &state[pid] {
+                                    additions.push(FlowEdge { from: def, to: event.id, kind: "store".into() });
+                                }
                             }
                         }
                     }
                 }
-                Self::define(&mut state, event, &weak, &bound);
+                Self::define_indexed(&mut state, event, event_bind_id[i], &weak, &clears_on_def);
             }
         }
         self.edges.extend(additions);

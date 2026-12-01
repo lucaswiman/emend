@@ -15,12 +15,15 @@ mod scope;
 mod scope_py;
 mod transform;
 mod transform_py;
-mod cozo_db;
+mod datalog;
+mod fact_db;
+mod fact_linker;
 mod cfg;
 mod cfg_py;
 mod tree_py;
 mod fact_rows;
 mod flow_blob;
+mod flow_engine;
 
 /// A match result returned to Python.
 #[pyclass(from_py_object)]
@@ -362,11 +365,14 @@ fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_syntax, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_spans_in_files, m)?)?;
+    m.add_function(wrap_pyfunction!(matcher::find_multi_pattern_spans_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_multi_patterns_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::compile_pattern_treesitter, m)?)?;
     m.add_class::<scope_py::PyScopeResolver>()?;
     m.add_class::<transform_py::PyFileTransform>()?;
-    m.add_class::<cozo_db::PyCozoDb>()?;
+    m.add_class::<fact_db::PyFactDb>()?;
+    m.add_class::<fact_linker::PyModuleCatalog>()?;
+    m.add_function(wrap_pyfunction!(fact_linker::normalize_qn, m)?)?;
     m.add_class::<cfg_py::PyCfg>()?;
     m.add_function(wrap_pyfunction!(cfg_py::build_cfgs, m)?)?;
     m.add_function(wrap_pyfunction!(cfg_py::build_flow_facts, m)?)?;
@@ -375,6 +381,8 @@ fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(flow_blob::encode_flow_facts, m)?)?;
     m.add_function(wrap_pyfunction!(flow_blob::decode_flow_events, m)?)?;
     m.add_function(wrap_pyfunction!(flow_blob::decode_flow_edges, m)?)?;
+    m.add_function(wrap_pyfunction!(flow_blob::decode_flow_facts, m)?)?;
+    m.add_class::<flow_engine::PyFlowEngine>()?;
     m.add_class::<tree_py::PyTree>()?;
     m.add_class::<tree_py::PyNode>()?;
     m.add_function(wrap_pyfunction!(tree_py::parse_source, m)?)?;

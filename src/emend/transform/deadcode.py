@@ -1197,7 +1197,7 @@ def find_dead_code(
     query_options = {}
     first_pass = {}
     raw_dead, raw_unreachable = [], []
-    for (namespace,) in graph.client.run("?[ns] := *file_namespace[_, ns]")["rows"]:
+    for namespace in graph.namespaces():
         query_options[namespace] = dict(
             **_project_entry_point_options(
                 graph, project_root_resolved, entry_point_decorators, entry_point_names,
@@ -1212,9 +1212,7 @@ def find_dead_code(
         first_pass[namespace] = dead
         raw_dead.extend(dead)
         raw_unreachable.extend(unreachable)
-    local_names = {(fp, qn): local for fp, qn, local in graph.client.run(
-        "?[fp, mqn, local_qn] := *search_symbol[fp, mqn, _, local_qn, _, _, _, _, _, _, _, _]"
-    )["rows"]}
+    local_names = {(fp, qn): local for fp, qn, local in graph.all_search_symbol_local_names()}
 
     # Build a language-plugin-backed cache for noqa checking.  This keeps
     # dead-code suppression aligned with lint and avoids treating arbitrary
@@ -1481,7 +1479,7 @@ def safe_delete(
     """Delete a symbol and optionally cascade to newly-dead dependents.
 
     Without ``--cascade``, removes the target symbol only.  With cascade,
-    uses CozoDB Datalog queries on the persisted ``facts.db`` to
+    uses native Rust graph queries on the persisted ``facts.db`` to
     iteratively identify symbols that become dead after the deletion
     (i.e. symbols whose *only* remaining callers are in the delete set)
     and includes them in the plan.
@@ -1528,7 +1526,7 @@ def safe_delete(
         "reason": "target of delete",
     })
     if cascade:
-        # Compute cascade via CozoDB queries on the persisted facts.db.
+        # Compute cascade via native graph queries on the persisted facts.db.
         # Iteratively finds callees of deleted symbols, then checks
         # whether each callee has references outside the delete set.
         store = AnalysisStore.open(scan_root)
@@ -1538,15 +1536,13 @@ def safe_delete(
         if fdb is not None:
             # Resolve the selected symbol through the graph's canonical projection;
             # leaf names are not identities (methods can shadow module functions).
-            rows = fdb.run(
-                "?[mqn] := *search_symbol[fp, mqn, _, local_qn, _, _, _, _, _, _, _, _], "
-                "fp == $fp, local_qn == $qn",
-                {"fp": graph._id(str(Path(file_path).relative_to(store.project_root))),
-                 "qn": ".".join(selector.symbol_path)},
-            )["rows"]
+            rows = graph.lookup_search_symbol_mqn(
+                str(Path(file_path).relative_to(store.project_root)),
+                ".".join(selector.symbol_path),
+            )
             if len(rows) != 1:
                 raise ValueError(f"Cannot resolve unique cascade identity for {selector_str}")
-            delete_qns.add(rows[0][0])
+            delete_qns.add(rows[0])
             graph.require_unambiguous_symbols(delete_qns, namespace=namespace)
             entry_points = graph.entry_point_qualified_names(
                 namespace=namespace,
@@ -1570,42 +1566,13 @@ def safe_delete(
             changed = True
             while changed:
                 changed = False
-                # Build inline relation for current delete set.  The graph
-                # stores names as ids; the empty string's id means no parent.
-                del_rows = ", ".join(f"[{qn}]" for qn in graph._known_ids(delete_qns))
                 try:
-                    # Find callees of deleted symbols that have no
-                    # external references (references not from deleted symbols).
-                    result = graph._run_namespaced(
-                        f'deleted[mqn] <- [{del_rows}]\n'
-                        # Find callees: symbols called by deleted functions
-                        'callee_of_deleted[callee_mqn] := '
-                        '  deleted[caller_mqn], '
-                        '  scope_call[caller_mqn, callee_mqn, _, _, _, _, _], '
-                        '  not deleted[callee_mqn]\n'
-                        # Has external ref: any reference from outside the
-                        # delete set, not just calls.  Attribute reads,
-                        # aliases, and module-level references all keep a
-                        # helper live just as a call does.
-                        'has_ext_ref[mqn] := '
-                        '  callee_of_deleted[mqn], '
-                        '  scope_reference[mqn, ref_fp, ref_line, _, ref_kind, ref_mqn, _], '
-                        '  ref_kind != "import", ref_kind != "definition", '
-                        '  scope_symbol[mqn, sym_fp, _, _, sym_line, _, _], '
-                        '  not (ref_fp == sym_fp, ref_line == sym_line), '
-                        '  not deleted[ref_mqn]\n'
-                        # Cascade candidates: callees with no external refs
-                        '?[mqn, name, kind, fp, line] := '
-                        '  callee_of_deleted[mqn], not has_ext_ref[mqn], '
-                        '  scope_symbol[mqn, fp, name, kind, line, _, parent], '
-                        f'  parent == {graph._id("")}\n',
-                        namespace=namespace,
-                    )
+                    step_rows = graph.cascade_step(sorted(delete_qns), namespace)
                 except Exception:
-                    logger.debug("CozoDB cascade query failed", exc_info=True)
+                    logger.debug("FactDb cascade query failed", exc_info=True)
                     break
-                graph.require_unambiguous_symbols({row[0] for row in result["rows"]}, namespace=namespace)
-                for row in result["rows"]:
+                graph.require_unambiguous_symbols({row[0] for row in step_rows}, namespace=namespace)
+                for row in step_rows:
                     mqn, name, sym_kind, fp, line = row
                     if mqn not in delete_qns and mqn not in entry_points:
                         # Convert relative path back to absolute.

@@ -235,15 +235,12 @@ def _project_summaries(
     paths: list[str], rules: tuple[CompiledFlowRule, ...],
     language: str, project_path: str | None,
 ) -> dict[str, FunctionSummary]:
-    """Project parameter behavior from the evaluator's occurrence graph."""
+    """Project parameter behavior from the native Rust occurrence graph."""
     if not paths or not rules:
         return {}
     from collections import defaultdict
     from emend.analysis_store import AnalysisStore
-    from emend.checks.flow import (
-        _CALL_EDGES, _INTRA_VALUE_EDGES, _OPAQUE_CALL_EDGE, _add_cross_file_calls,
-        _resolve_endpoints, _walk,
-    )
+    from emend.checks.flow import _build_rust_flow_engine, _multi_pattern_spans
 
     actual_paths = [str(Path(path).resolve()) for path in paths if Path(path).is_file()]
     if not actual_paths:
@@ -253,85 +250,82 @@ def _project_summaries(
     actual_to_stored = {path: graph.stored_path(path) for path in actual_paths}
     stored_to_actual = {stored: path for path, stored in actual_to_stored.items()}
     contents = {path: graph.source_text(path) for path in actual_paths}
-    events = {(event.file_path, event.event_id): event for event in graph.flow_events()}
-    by_actual: dict[str, list[Any]] = defaultdict(list)
-    for event in events.values():
-        actual = stored_to_actual.get(
-            event.file_path, str((Path(root) / event.file_path).resolve()),
-        )
-        stored_to_actual[event.file_path] = actual
-        if actual in actual_to_stored:
-            by_actual[actual].append(event)
-    adjacency: dict[Any, list[Any]] = defaultdict(list)
-    control: dict[Any, list[Any]] = defaultdict(list)
-    for edge in graph.flow_edges():
-        source, target = ((edge.file_path, edge.from_event),
-                          (edge.file_path, edge.to_event))
-        if source not in events or target not in events:
-            continue
-        (control if edge.edge_kind == "control" or edge.edge_kind.startswith("control;") else adjacency)[source].append(
-            (target, edge.edge_kind)
-        )
-    resolved_calls = _add_cross_file_calls(events, adjacency, control, graph)
-    for source_node, outgoing in adjacency.items():
-        source_event = events[source_node]
-        if (source_event.file_path, source_event.call_id) in resolved_calls:
-            outgoing[:] = [edge for edge in outgoing if edge[1] != _OPAQUE_CALL_EDGE]
 
-    sink_rows: list[tuple[CompiledFlowRule, Any, Any]] = []
-    pairs = list(contents.items())
-    from emend.checks.flow import _EventIndex
-    event_indices = {path: _EventIndex.build(rows) for path, rows in by_actual.items()}
-    match_cache: dict[tuple[Any, ...], list[Any]] = {}
+    engine = _build_rust_flow_engine(graph, interprocedural=True, language=language)
+    if engine is None or engine.is_empty():
+        return {}
+
+    sink_patterns = [
+        endpoint.pattern
+        for rule in rules
+        for endpoint in rule.sinks
+        if endpoint.pattern
+    ]
+    all_pattern_spans = (
+        _multi_pattern_spans(sink_patterns, list(contents.items()), language)
+        if sink_patterns else {}
+    )
+    sink_nodes: list[int] = []
+    sink_meta: list[tuple[str, str, int]] = []
     for rule in rules:
         for endpoint in rule.sinks:
-            if endpoint.pattern:
-                sink_rows.extend(
-                    (rule, endpoint, match)
-                    for match in _resolve_endpoints(
-                        endpoint, "sink", pairs, event_indices, actual_to_stored, language,
-                        match_cache,
-                    )
+            if not endpoint.pattern:
+                continue
+            spans = all_pattern_spans.get(endpoint.pattern, ())
+            if not spans:
+                continue
+            rust_spans = [
+                (
+                    actual_to_stored.get(s.file_path, s.file_path),
+                    s.start_byte, s.end_byte, s.text,
+                    [(c[0], c[1], c[2], c[7]) for c in s.captures],
                 )
-    allowed = _INTRA_VALUE_EDGES | _CALL_EDGES | frozenset({_OPAQUE_CALL_EDGE})
-    summaries: dict[str, FunctionSummary] = {}
+                for s in spans
+            ]
+            for span_idx, node_id, _var, _comp in engine.resolve_endpoints("sink", rust_spans):
+                sink_nodes.append(node_id)
+                sink_meta.append((
+                    rule.label,
+                    endpoint.pattern or endpoint.effect,
+                    spans[span_idx].start_line + 1,
+                ))
+
     symbols = graph.symbols()
     symbols_by_qn = {(symbol.file_path, symbol.qualified_name): symbol for symbol in symbols}
+    symbols_by_file_name: dict[tuple[str, str], list[Any]] = defaultdict(list)
+    for symbol in symbols:
+        symbols_by_file_name[(symbol.file_path, symbol.name)].append(symbol)
 
-    def summary_name(event: Any, actual: str) -> str:
+    def summary_name(stored_fp: str, func_id: str, func_name: str, start_line: int) -> str:
         candidates = [
-            symbol for symbol in symbols
-            if symbol.file_path == event.file_path and symbol.name == event.func_name
-            and symbol.line <= event.start_line + 1 <= symbol.end_line
+            symbol for symbol in symbols_by_file_name.get((stored_fp, func_name), ())
+            if symbol.line <= start_line + 1 <= symbol.end_line
         ]
         if not candidates:
-            return event.func_id.rsplit("@", 1)[0]
+            return func_id.rsplit("@", 1)[0]
         symbol = min(candidates, key=lambda item: item.end_line - item.line)
         names = [symbol.name]
         parent = symbol.parent
-        while (event.file_path, parent) in symbols_by_qn:
-            owner = symbols_by_qn[event.file_path, parent]
+        while (stored_fp, parent) in symbols_by_qn:
+            owner = symbols_by_qn[stored_fp, parent]
             names.append(owner.name)
             parent = owner.parent
         return "::".join(reversed(names))
 
-    for node, event in events.items():
-        if event.role != "param_in":
-            continue
-        actual = stored_to_actual.get(event.file_path, event.file_path)
-        qn = f"{actual}::{summary_name(event, actual)}"
+    labels = {rule.label for rule in rules}
+    summaries: dict[str, FunctionSummary] = {}
+    for stored_fp, func_id, func_name, start_line, var_name, reaches_exit, hit_sinks in (
+        engine.project_summaries(sink_nodes)
+    ):
+        actual = stored_to_actual.get(stored_fp)
+        if actual is None:
+            actual = stored_to_actual[stored_fp] = str((Path(root) / stored_fp).resolve())
+        qn = f"{actual}::{summary_name(stored_fp, func_id, func_name, start_line)}"
         summary = summaries.setdefault(qn, FunctionSummary(qn, actual))
-        reached, _predecessor = _walk(node, adjacency, events, allowed)
-        reached_nodes = {state[0] for state in reached}
-        labels = {rule.label for rule in rules}
-        if any(events[target].role == "function_exit" for target in reached_nodes):
-            summary.param_to_return.setdefault(event.var, set()).update(labels)
-        for rule, endpoint, match in sink_rows:
-            if match.node in reached_nodes:
-                summary.param_to_sink.setdefault(event.var, []).append((
-                    rule.label, endpoint.pattern or endpoint.effect,
-                    match.span.start_line + 1,
-                ))
+        if reaches_exit:
+            summary.param_to_return.setdefault(var_name, set()).update(labels)
+        for si in hit_sinks:
+            summary.param_to_sink.setdefault(var_name, []).append(sink_meta[si])
     return summaries
 
 

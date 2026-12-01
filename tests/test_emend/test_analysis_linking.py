@@ -100,6 +100,8 @@ def test_package_imports_do_not_reference_same_named_local_module(tmp_path, spec
     from emend import analysis_extraction, analysis_linking
     from emend.analysis_store import AnalysisStore
 
+    from emend.fact_graph import FactGraph
+
     (tmp_path / "react.ts").write_text("export function greet() {}\n")
     (tmp_path / "consumer.ts").write_text(
         f"import {{ greet }} from '{specifier}';\ngreet();\n"
@@ -110,15 +112,21 @@ def test_package_imports_do_not_reference_same_named_local_module(tmp_path, spec
     assert bool(callers) == (specifier == "./react")
     if specifier == "react":
         assert graph.callers_datalog("<external>.react.greet")
-    extract = Mock(wraps=analysis_extraction._extract_file_facts)
-    monkeypatch.setattr(analysis_extraction, "_extract_file_facts", extract)
+    parsed_files = []
+    orig_native = FactGraph.extract_and_replace_files
+
+    def tracked_native(self, inventory, changed_files, removed_paths, *, bulk_cold=False):
+        parsed_files.extend(item[0] for item in changed_files)
+        return orig_native(self, inventory, changed_files, removed_paths, bulk_cold=bulk_cold)
+
+    monkeypatch.setattr(FactGraph, "extract_and_replace_files", tracked_native)
     monkeypatch.setattr(analysis_linking, "LINKER_VERSION", "next")
     relinked = store.query_facts()
     assert relinked.snapshot.snapshot_id != graph.snapshot.snapshot_id
     assert relinked.callers_datalog("react.greet") == callers
     # Relinking starts from each file's local facts, which are not kept
     # outside the fact database, so both files are parsed again.
-    assert extract.call_count == 2
+    assert len(parsed_files) == 2
 
 
 def test_exact_import_binding_prevents_file_global_alias_guess(tmp_path):
@@ -251,24 +259,22 @@ def test_native_local_facts_link_end_to_end(
 
 
 def test_module_inventory_change_relinks_callers(tmp_path, monkeypatch):
+    from emend.fact_graph import FactGraph
+
     caller = tmp_path / "main.ts"
     caller.write_text('import {run} from "./dep"; export function entry() { return run(); }')
     target = tmp_path / "dep" / "index.ts"
     extracted, linked = Counter(), []
-    extract = analysis_extraction._extract_file_facts
-    link = analysis_linking.link_extracted_files
+    orig_native = FactGraph.extract_and_replace_files
 
-    def tracked_extract(revision, *args):
-        extracted[Path(revision.file_path).name] += 1
-        return extract(revision, *args)
+    def tracked_native(self, inventory, changed_files, removed_paths, *, bulk_cold=False):
+        names = {Path(item[0]).name for item in changed_files}
+        for item in changed_files:
+            extracted[Path(item[0]).name] += 1
+        linked.append(names)
+        return orig_native(self, inventory, changed_files, removed_paths, bulk_cold=bulk_cold)
 
-    def tracked_link(files, catalog):
-        files = list(files)
-        linked.append({Path(file.revision.file_path).name for file in files})
-        return link(files, catalog)
-
-    monkeypatch.setattr(analysis_extraction, "_extract_file_facts", tracked_extract)
-    monkeypatch.setattr(analysis_linking, "link_extracted_files", tracked_link)
+    monkeypatch.setattr(FactGraph, "extract_and_replace_files", tracked_native)
     store = AnalysisStore(tmp_path)
     try:
         initial = store.query_facts()

@@ -1,0 +1,2215 @@
+//! Self-contained semi-naive Datalog / CozoScript read-only query evaluator
+//! backed directly by native SQLite `FactDb`.
+//!
+//! Supports the CozoScript subset used by `FactGraph.run_query()`, user
+//! `datalog` policy checks, and temporal sequence queries:
+//! - `::relations`
+//! - Inline relations (`name[a, b] <- [[...]]` and `<- $param`)
+//! - Stored relations (positional `*rel[a, _]` and named `*rel{col: a}`)
+//! - Derived & recursive rules (stratified bottom-up fixpoint)
+//! - Stratified negation (`not rel[...]` and `not (e1, e2)`)
+//! - Head aggregations (`count(x)`, `min(x)`, `max(x)`, `collect(x)`)
+//! - Expressions (`==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`/`and`, `||`/`or`,
+//!   `!`/`not`, `in [...]`, `+`, `-`, `*`, `/`, `starts_with`, `ends_with`,
+//!   `lowercase`, `uppercase`, `concat`, `str_includes`, `is_in`, `length`)
+//! - `:order` / `:sort`, `:limit`, `:offset`
+//! - Read-only enforcement (rejects `:put`, `:rm`, `:replace`, `:create`, `:remove`)
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::fact_db::{FactDbInner, ID_BASE};
+
+// ---------------------------------------------------------------------------
+// Dynamic value type with total ordering & hashing
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) enum DValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bytes(Vec<u8>),
+    List(Vec<DValue>),
+}
+
+impl DValue {
+    fn type_rank(&self) -> u8 {
+        match self {
+            DValue::Null => 0,
+            DValue::Bool(_) => 1,
+            DValue::Int(_) | DValue::Float(_) => 2,
+            DValue::Str(_) => 3,
+            DValue::Bytes(_) => 4,
+            DValue::List(_) => 5,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            DValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if obj.is_none() {
+            return Ok(DValue::Null);
+        }
+        if obj.is_exact_instance_of::<PyBool>() {
+            return Ok(DValue::Bool(obj.extract::<bool>()?));
+        }
+        if obj.is_exact_instance_of::<PyString>() {
+            return Ok(DValue::Str(obj.extract::<String>()?));
+        }
+        if obj.is_exact_instance_of::<PyInt>() {
+            if let Ok(i) = obj.extract::<i64>() {
+                return Ok(DValue::Int(i));
+            }
+            return Ok(DValue::Float(obj.extract::<f64>()?));
+        }
+        if obj.is_exact_instance_of::<PyFloat>() {
+            return Ok(DValue::Float(obj.extract::<f64>()?));
+        }
+        if let Ok(b) = obj.cast_exact::<PyBytes>() {
+            return Ok(DValue::Bytes(b.as_bytes().to_vec()));
+        }
+        if let Ok(list) = obj.cast::<PyList>() {
+            let items = list
+                .iter()
+                .map(|item| Self::from_py(&item))
+                .collect::<PyResult<Vec<_>>>()?;
+            return Ok(DValue::List(items));
+        }
+        if let Ok(b) = obj.extract::<bool>() {
+            Ok(DValue::Bool(b))
+        } else if let Ok(i) = obj.extract::<i64>() {
+            Ok(DValue::Int(i))
+        } else if let Ok(f) = obj.extract::<f64>() {
+            Ok(DValue::Float(f))
+        } else if let Ok(s) = obj.extract::<String>() {
+            Ok(DValue::Str(s))
+        } else {
+            Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "Cannot convert {} to Datalog value",
+                obj.get_type().name()?
+            )))
+        }
+    }
+
+    pub(crate) fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(match self {
+            DValue::Null => py.None(),
+            DValue::Bool(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
+            DValue::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
+            DValue::Float(f) => {
+                if f.is_finite() {
+                    f.into_pyobject(py)?.into_any().unbind()
+                } else {
+                    py.None()
+                }
+            }
+            DValue::Str(s) => s.into_pyobject(py)?.into_any().unbind(),
+            DValue::Bytes(b) => PyBytes::new(py, &b).into_any().unbind(),
+            DValue::List(items) => {
+                let converted: Vec<Py<PyAny>> = items
+                    .into_iter()
+                    .map(|v| v.into_py(py))
+                    .collect::<PyResult<_>>()?;
+                PyList::new(py, &converted)?.into_any().unbind()
+            }
+        })
+    }
+}
+
+impl PartialEq for DValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for DValue {}
+
+impl Ord for DValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (DValue::Null, DValue::Null) => Ordering::Equal,
+            (DValue::Bool(a), DValue::Bool(b)) => a.cmp(b),
+            (DValue::Int(a), DValue::Int(b)) => a.cmp(b),
+            (DValue::Float(a), DValue::Float(b)) => a.total_cmp(b),
+            (DValue::Int(a), DValue::Float(b)) => (*a as f64).total_cmp(b),
+            (DValue::Float(a), DValue::Int(b)) => a.total_cmp(&(*b as f64)),
+            (DValue::Str(a), DValue::Str(b)) => a.cmp(b),
+            (DValue::Bytes(a), DValue::Bytes(b)) => a.cmp(b),
+            (DValue::List(a), DValue::List(b)) => a.cmp(b),
+            _ => self.type_rank().cmp(&other.type_rank()),
+        }
+    }
+}
+
+impl PartialOrd for DValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for DValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.type_rank().hash(state);
+        match self {
+            DValue::Null => {}
+            DValue::Bool(b) => b.hash(state),
+            DValue::Int(i) => i.hash(state),
+            DValue::Float(f) => {
+                if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
+                    (*f as i64).hash(state);
+                } else {
+                    f.to_bits().hash(state);
+                }
+            }
+            DValue::Str(s) => s.hash(state),
+            DValue::Bytes(b) => b.hash(state),
+            DValue::List(items) => items.hash(state),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Ident(String),
+    Param(String),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Question,
+    Star,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    Comma,
+    Colon,
+    DoubleColon,
+    Assign,      // :=
+    LeftArrow,   // <-
+    Eq,          // ==
+    SingleEq,    // =
+    Ne,          // !=
+    Lt,          // <
+    Le,          // <=
+    Gt,          // >
+    Ge,          // >=
+    AndAnd,      // &&
+    OrOr,        // ||
+    Bang,        // !
+    Plus,        // +
+    Minus,       // -
+    Slash,       // /
+    FatArrow,    // =>
+    Newline,
+    Eof,
+}
+
+fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut out = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+            }
+            b'\n' => {
+                out.push(Tok::Newline);
+                i += 1;
+            }
+            b'#' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let quote = b;
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < len {
+                    let ch = input[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                    if ch as u32 == quote as u32 {
+                        closed = true;
+                        break;
+                    }
+                    if ch == '\\' && i < len {
+                        let esc = input[i..].chars().next().unwrap();
+                        i += esc.len_utf8();
+                        match esc {
+                            'n' => s.push('\n'),
+                            'r' => s.push('\r'),
+                            't' => s.push('\t'),
+                            '\\' => s.push('\\'),
+                            '"' => s.push('"'),
+                            '\'' => s.push('\''),
+                            other => s.push(other),
+                        }
+                    } else {
+                        s.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err("unterminated string literal in Datalog query".into());
+                }
+                out.push(Tok::Str(s));
+            }
+            b'$' => {
+                i += 1;
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if i == start {
+                    return Err("expected parameter name after '$'".into());
+                }
+                out.push(Tok::Param(input[start..i].to_owned()));
+            }
+            b'?' => {
+                out.push(Tok::Question);
+                i += 1;
+            }
+            b'*' => {
+                out.push(Tok::Star);
+                i += 1;
+            }
+            b'[' => {
+                out.push(Tok::LBracket);
+                i += 1;
+            }
+            b']' => {
+                out.push(Tok::RBracket);
+                i += 1;
+            }
+            b'{' => {
+                out.push(Tok::LBrace);
+                i += 1;
+            }
+            b'}' => {
+                out.push(Tok::RBrace);
+                i += 1;
+            }
+            b'(' => {
+                out.push(Tok::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(Tok::RParen);
+                i += 1;
+            }
+            b',' => {
+                out.push(Tok::Comma);
+                i += 1;
+            }
+            b'+' => {
+                out.push(Tok::Plus);
+                i += 1;
+            }
+            b'-' => {
+                out.push(Tok::Minus);
+                i += 1;
+            }
+            b'/' => {
+                out.push(Tok::Slash);
+                i += 1;
+            }
+            b':' => {
+                if i + 1 < len && bytes[i + 1] == b'=' {
+                    out.push(Tok::Assign);
+                    i += 2;
+                } else if i + 1 < len && bytes[i + 1] == b':' {
+                    out.push(Tok::DoubleColon);
+                    i += 2;
+                } else {
+                    out.push(Tok::Colon);
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if i + 1 < len && bytes[i + 1] == b'-' {
+                    out.push(Tok::LeftArrow);
+                    i += 2;
+                } else if i + 1 < len && bytes[i + 1] == b'=' {
+                    out.push(Tok::Le);
+                    i += 2;
+                } else {
+                    out.push(Tok::Lt);
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < len && bytes[i + 1] == b'=' {
+                    out.push(Tok::Ge);
+                    i += 2;
+                } else {
+                    out.push(Tok::Gt);
+                    i += 1;
+                }
+            }
+            b'=' => {
+                if i + 1 < len && bytes[i + 1] == b'=' {
+                    out.push(Tok::Eq);
+                    i += 2;
+                } else if i + 1 < len && bytes[i + 1] == b'>' {
+                    out.push(Tok::FatArrow);
+                    i += 2;
+                } else {
+                    out.push(Tok::SingleEq);
+                    i += 1;
+                }
+            }
+            b'!' => {
+                if i + 1 < len && bytes[i + 1] == b'=' {
+                    out.push(Tok::Ne);
+                    i += 2;
+                } else {
+                    out.push(Tok::Bang);
+                    i += 1;
+                }
+            }
+            b'&' if i + 1 < len && bytes[i + 1] == b'&' => {
+                out.push(Tok::AndAnd);
+                i += 2;
+            }
+            b'|' if i + 1 < len && bytes[i + 1] == b'|' => {
+                out.push(Tok::OrOr);
+                i += 2;
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let f: f64 = input[start..i]
+                        .parse()
+                        .map_err(|e| format!("invalid float literal: {e}"))?;
+                    out.push(Tok::Float(f));
+                } else {
+                    let n: i64 = input[start..i]
+                        .parse()
+                        .map_err(|e| format!("invalid int literal: {e}"))?;
+                    out.push(Tok::Int(n));
+                }
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(Tok::Ident(input[start..i].to_owned()));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected character {:?} in Datalog query",
+                    other as char
+                ));
+            }
+        }
+    }
+    out.push(Tok::Eof);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// AST
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum HeadCol {
+    Var(String),
+    Agg { func: String, var: String },
+}
+
+impl HeadCol {
+    fn header_name(&self) -> String {
+        match self {
+            HeadCol::Var(v) => v.clone(),
+            HeadCol::Agg { func, var } => format!("{func}({var})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Term {
+    Wildcard,
+    Var(String),
+    Param(String),
+    Lit(DValue),
+}
+
+#[derive(Debug, Clone)]
+enum AtomArgs {
+    Positional(Vec<Term>),
+    Named(Vec<(String, Term)>),
+}
+
+#[derive(Debug, Clone)]
+enum Expr {
+    Lit(DValue),
+    Var(String),
+    Param(String),
+    List(Vec<Expr>),
+    Not(Box<Expr>),
+    Neg(Box<Expr>),
+    Bin {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Call {
+        func: String,
+        args: Vec<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    In,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone)]
+enum BodyItem {
+    Atom {
+        negated: bool,
+        stored: bool,
+        name: String,
+        args: AtomArgs,
+    },
+    NegGroup(Vec<BodyItem>),
+    Bind {
+        var: String,
+        expr: Expr,
+    },
+    Filter(Expr),
+}
+
+#[derive(Debug, Clone)]
+struct InlineRule {
+    name: String,
+    cols: Vec<String>,
+    source: InlineSource,
+}
+
+#[derive(Debug, Clone)]
+enum InlineSource {
+    Param(String),
+    Rows(Vec<Vec<Expr>>),
+}
+
+#[derive(Debug, Clone)]
+struct Rule {
+    name: String,
+    head: Vec<HeadCol>,
+    body: Vec<BodyItem>,
+}
+
+#[derive(Debug, Clone)]
+struct Program {
+    meta_relations: bool,
+    inline_rules: Vec<InlineRule>,
+    rules: Vec<Rule>,
+    order_by: Vec<(String, bool)>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(toks: Vec<Tok>) -> Self {
+        Self { toks, pos: 0 }
+    }
+
+    fn peek(&self) -> &Tok {
+        self.toks.get(self.pos).unwrap_or(&Tok::Eof)
+    }
+
+    fn skip_newlines(&mut self) {
+        while matches!(self.peek(), Tok::Newline) {
+            self.pos += 1;
+        }
+    }
+
+    fn next(&mut self) -> Tok {
+        let t = self.peek().clone();
+        if self.pos < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn expect(&mut self, expected: &Tok) -> Result<(), String> {
+        let got = self.next();
+        if &got == expected {
+            Ok(())
+        } else {
+            Err(format!("expected {expected:?}, got {got:?}"))
+        }
+    }
+
+    fn parse_program(&mut self, read_only: bool) -> Result<Program, String> {
+        self.skip_newlines();
+        if matches!(self.peek(), Tok::DoubleColon) {
+            self.next();
+            if let Tok::Ident(cmd) = self.next() {
+                if cmd == "relations" {
+                    return Ok(Program {
+                        meta_relations: true,
+                        inline_rules: Vec::new(),
+                        rules: Vec::new(),
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                    });
+                }
+                return Err(format!("unsupported system command ::{cmd}"));
+            }
+            return Err("expected command after ::".into());
+        }
+
+        // Check for top-level `{:create ...}` or mutation directives anywhere
+        for i in 0..self.toks.len() {
+            if matches!(self.toks[i], Tok::Colon) {
+                if let Some(Tok::Ident(kw)) = self.toks.get(i + 1) {
+                    if matches!(
+                        kw.as_str(),
+                        "put" | "rm" | "replace" | "create" | "remove" | "update"
+                    ) {
+                        if read_only {
+                            return Err(format!(
+                                "Mutation :{kw} is not allowed in read-only query"
+                            ));
+                        }
+                        return Err(format!(
+                            "Direct Datalog mutation :{kw} is not supported; use FactGraph API"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut inline_rules = Vec::new();
+        let mut rules = Vec::new();
+        let mut order_by = Vec::new();
+        let mut limit = None;
+        let mut offset = None;
+
+        loop {
+            self.skip_newlines();
+            match self.peek() {
+                Tok::Eof => break,
+                Tok::Colon => {
+                    self.parse_directive(&mut order_by, &mut limit, &mut offset)?;
+                }
+                Tok::Question | Tok::Ident(_) => {
+                    let name = match self.next() {
+                        Tok::Question => "?".to_owned(),
+                        Tok::Ident(s) => s,
+                        _ => unreachable!(),
+                    };
+                    self.expect(&Tok::LBracket)?;
+                    let head = self.parse_head_cols()?;
+                    self.expect(&Tok::RBracket)?;
+                    match self.next() {
+                        Tok::LeftArrow => {
+                            let cols: Vec<String> =
+                                head.into_iter().map(|c| c.header_name()).collect();
+                            let source = self.parse_inline_source()?;
+                            inline_rules.push(InlineRule { name, cols, source });
+                        }
+                        Tok::Assign => {
+                            let body = self.parse_body()?;
+                            rules.push(Rule { name, head, body });
+                        }
+                        other => {
+                            return Err(format!(
+                                "expected ':=' or '<-' after rule head {name}[...], got {other:?}"
+                            ));
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!("unexpected token {other:?} at top level of Datalog query"));
+                }
+            }
+        }
+
+        Ok(Program {
+            meta_relations: false,
+            inline_rules,
+            rules,
+            order_by,
+            limit,
+            offset,
+        })
+    }
+
+    fn parse_directive(
+        &mut self,
+        order_by: &mut Vec<(String, bool)>,
+        limit: &mut Option<usize>,
+        offset: &mut Option<usize>,
+    ) -> Result<(), String> {
+        self.expect(&Tok::Colon)?;
+        let Tok::Ident(kw) = self.next() else {
+            return Err("expected directive name after ':'".into());
+        };
+        match kw.as_str() {
+            "order" | "sort" => loop {
+                let desc = if matches!(self.peek(), Tok::Minus) {
+                    self.next();
+                    true
+                } else if matches!(self.peek(), Tok::Plus) {
+                    self.next();
+                    false
+                } else {
+                    false
+                };
+                let Tok::Ident(col) = self.next() else {
+                    return Err("expected column name in :order".into());
+                };
+                order_by.push((col, desc));
+                if matches!(self.peek(), Tok::Comma) {
+                    self.next();
+                } else {
+                    break;
+                }
+            },
+            "limit" => {
+                let Tok::Int(n) = self.next() else {
+                    return Err("expected integer after :limit".into());
+                };
+                *limit = Some(n.max(0) as usize);
+            }
+            "offset" => {
+                let Tok::Int(n) = self.next() else {
+                    return Err("expected integer after :offset".into());
+                };
+                *offset = Some(n.max(0) as usize);
+            }
+            other => {
+                return Err(format!("unsupported Datalog directive :{other}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_head_cols(&mut self) -> Result<Vec<HeadCol>, String> {
+        let mut cols = Vec::new();
+        if matches!(self.peek(), Tok::RBracket) {
+            return Ok(cols);
+        }
+        loop {
+            let Tok::Ident(name) = self.next() else {
+                return Err("expected identifier in rule head".into());
+            };
+            if matches!(self.peek(), Tok::LParen) {
+                self.next();
+                let Tok::Ident(var) = self.next() else {
+                    return Err(format!("expected variable inside aggregate {name}(...)"));
+                };
+                self.expect(&Tok::RParen)?;
+                cols.push(HeadCol::Agg { func: name, var });
+            } else {
+                cols.push(HeadCol::Var(name));
+            }
+            if matches!(self.peek(), Tok::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        Ok(cols)
+    }
+
+    fn parse_inline_source(&mut self) -> Result<InlineSource, String> {
+        match self.next() {
+            Tok::Param(p) => Ok(InlineSource::Param(p)),
+            Tok::LBracket => {
+                let mut rows = Vec::new();
+                self.skip_newlines();
+                while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
+                    self.expect(&Tok::LBracket)?;
+                    let mut row = Vec::new();
+                    self.skip_newlines();
+                    while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
+                        row.push(self.parse_literal()?);
+                        self.skip_newlines();
+                        if matches!(self.peek(), Tok::Comma) {
+                            self.next();
+                            self.skip_newlines();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RBracket)?;
+                    rows.push(row);
+                    self.skip_newlines();
+                    if matches!(self.peek(), Tok::Comma) {
+                        self.next();
+                        self.skip_newlines();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RBracket)?;
+                Ok(InlineSource::Rows(rows))
+            }
+            other => Err(format!("expected '[' or '$param' after '<-', got {other:?}")),
+        }
+    }
+
+    fn parse_literal(&mut self) -> Result<Expr, String> {
+        match self.next() {
+            Tok::Str(s) => Ok(Expr::Lit(DValue::Str(s))),
+            Tok::Int(n) => Ok(Expr::Lit(DValue::Int(n))),
+            Tok::Float(f) => Ok(Expr::Lit(DValue::Float(f))),
+            Tok::Param(p) => Ok(Expr::Param(p)),
+            Tok::Minus => match self.next() {
+                Tok::Int(n) => Ok(Expr::Lit(DValue::Int(-n))),
+                Tok::Float(f) => Ok(Expr::Lit(DValue::Float(-f))),
+                other => Err(format!("expected number after '-', got {other:?}")),
+            },
+            Tok::Ident(s) => match s.as_str() {
+                "true" => Ok(Expr::Lit(DValue::Bool(true))),
+                "false" => Ok(Expr::Lit(DValue::Bool(false))),
+                "null" => Ok(Expr::Lit(DValue::Null)),
+                other => Err(format!("unexpected identifier {other:?} in inline literal")),
+            },
+            Tok::LBracket => {
+                let mut items = Vec::new();
+                self.skip_newlines();
+                while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
+                    items.push(self.parse_literal()?);
+                    self.skip_newlines();
+                    if matches!(self.peek(), Tok::Comma) {
+                        self.next();
+                        self.skip_newlines();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RBracket)?;
+                Ok(Expr::List(items))
+            }
+            other => Err(format!("expected literal, got {other:?}")),
+        }
+    }
+
+    fn parse_body(&mut self) -> Result<Vec<BodyItem>, String> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_newlines();
+            items.push(self.parse_body_item()?);
+            if matches!(self.peek(), Tok::Comma) {
+                self.next();
+                self.skip_newlines();
+            } else {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    fn is_atom_start(&self, offset: usize) -> bool {
+        match self.toks.get(offset) {
+            Some(Tok::Star) => true,
+            Some(Tok::Ident(name)) if name != "not" => {
+                matches!(self.toks.get(offset + 1), Some(Tok::LBracket | Tok::LBrace))
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_body_item(&mut self) -> Result<BodyItem, String> {
+        // Check `not ...`
+        if matches!(self.peek(), Tok::Ident(s) if s == "not") {
+            let save = self.pos;
+            self.next();
+            if self.is_atom_start(self.pos) {
+                let mut atom = self.parse_atom()?;
+                if let BodyItem::Atom { ref mut negated, .. } = atom {
+                    *negated = true;
+                }
+                return Ok(atom);
+            }
+            if matches!(self.peek(), Tok::LParen) {
+                // Check if grouped conjunction `not (item1, item2)` vs expression `not (a || b)`
+                self.next();
+                let mut group = Vec::new();
+                loop {
+                    group.push(self.parse_body_item()?);
+                    if matches!(self.peek(), Tok::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen)?;
+                return Ok(BodyItem::NegGroup(group));
+            }
+            self.pos = save;
+        }
+
+        if self.is_atom_start(self.pos) {
+            return self.parse_atom();
+        }
+
+        // Check `var = expr` (single `=`, not `==`)
+        if matches!(self.peek(), Tok::Ident(_))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::SingleEq))
+        {
+            let Tok::Ident(var) = self.next() else {
+                unreachable!();
+            };
+            self.next(); // consume '='
+            let expr = self.parse_expr()?;
+            return Ok(BodyItem::Bind { var, expr });
+        }
+
+        let expr = self.parse_expr()?;
+        Ok(BodyItem::Filter(expr))
+    }
+
+    fn parse_atom(&mut self) -> Result<BodyItem, String> {
+        let stored = if matches!(self.peek(), Tok::Star) {
+            self.next();
+            true
+        } else {
+            false
+        };
+        let Tok::Ident(name) = self.next() else {
+            return Err("expected relation name in atom".into());
+        };
+        let args = match self.next() {
+            Tok::LBracket => {
+                let mut terms = Vec::new();
+                self.skip_newlines();
+                while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
+                    terms.push(self.parse_term()?);
+                    self.skip_newlines();
+                    if matches!(self.peek(), Tok::Comma) {
+                        self.next();
+                        self.skip_newlines();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RBracket)?;
+                AtomArgs::Positional(terms)
+            }
+            Tok::LBrace => {
+                let mut pairs = Vec::new();
+                self.skip_newlines();
+                while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
+                    let Tok::Ident(col) = self.next() else {
+                        return Err("expected column name in named atom".into());
+                    };
+                    self.skip_newlines();
+                    let term = if matches!(self.peek(), Tok::Colon) {
+                        self.next();
+                        self.skip_newlines();
+                        self.parse_term()?
+                    } else {
+                        Term::Var(col.clone())
+                    };
+                    pairs.push((col, term));
+                    self.skip_newlines();
+                    if matches!(self.peek(), Tok::Comma) {
+                        self.next();
+                        self.skip_newlines();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RBrace)?;
+                AtomArgs::Named(pairs)
+            }
+            other => return Err(format!("expected '[' or '{{' after {name}, got {other:?}")),
+        };
+        Ok(BodyItem::Atom {
+            negated: false,
+            stored,
+            name,
+            args,
+        })
+    }
+
+    fn parse_term(&mut self) -> Result<Term, String> {
+        match self.next() {
+            Tok::Ident(s) if s == "_" => Ok(Term::Wildcard),
+            Tok::Ident(s) if s == "true" => Ok(Term::Lit(DValue::Bool(true))),
+            Tok::Ident(s) if s == "false" => Ok(Term::Lit(DValue::Bool(false))),
+            Tok::Ident(s) if s == "null" => Ok(Term::Lit(DValue::Null)),
+            Tok::Ident(s) => Ok(Term::Var(s)),
+            Tok::Param(p) => Ok(Term::Param(p)),
+            Tok::Str(s) => Ok(Term::Lit(DValue::Str(s))),
+            Tok::Int(n) => Ok(Term::Lit(DValue::Int(n))),
+            Tok::Float(f) => Ok(Term::Lit(DValue::Float(f))),
+            Tok::Minus => match self.next() {
+                Tok::Int(n) => Ok(Term::Lit(DValue::Int(-n))),
+                Tok::Float(f) => Ok(Term::Lit(DValue::Float(-f))),
+                other => Err(format!("expected number after '-', got {other:?}")),
+            },
+            other => Err(format!("unexpected token {other:?} in atom term")),
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_and()?;
+        while matches!(self.peek(), Tok::OrOr) || matches!(self.peek(), Tok::Ident(s) if s == "or")
+        {
+            self.next();
+            let right = self.parse_and()?;
+            left = Expr::Bin {
+                op: BinOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        while matches!(self.peek(), Tok::AndAnd)
+            || matches!(self.peek(), Tok::Ident(s) if s == "and")
+        {
+            self.next();
+            let right = self.parse_unary()?;
+            left = Expr::Bin {
+                op: BinOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        if matches!(self.peek(), Tok::Bang) || matches!(self.peek(), Tok::Ident(s) if s == "not") {
+            self.next();
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Not(Box::new(inner)));
+        }
+        self.parse_cmp()
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let left = self.parse_add()?;
+        let op = match self.peek() {
+            Tok::Eq => Some(BinOp::Eq),
+            Tok::Ne => Some(BinOp::Ne),
+            Tok::Lt => Some(BinOp::Lt),
+            Tok::Le => Some(BinOp::Le),
+            Tok::Gt => Some(BinOp::Gt),
+            Tok::Ge => Some(BinOp::Ge),
+            Tok::Ident(s) if s == "in" => Some(BinOp::In),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.next();
+            let right = self.parse_add()?;
+            Ok(Expr::Bin {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            })
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_mul()?;
+        while let Some(op) = match self.peek() {
+            Tok::Plus => Some(BinOp::Add),
+            Tok::Minus => Some(BinOp::Sub),
+            _ => None,
+        } {
+            self.next();
+            let right = self.parse_mul()?;
+            left = Expr::Bin {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_primary()?;
+        while let Some(op) = match self.peek() {
+            Tok::Star => Some(BinOp::Mul),
+            Tok::Slash => Some(BinOp::Div),
+            _ => None,
+        } {
+            self.next();
+            let right = self.parse_primary()?;
+            left = Expr::Bin {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        match self.next() {
+            Tok::LParen => {
+                let e = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok(e)
+            }
+            Tok::LBracket => {
+                let mut items = Vec::new();
+                while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
+                    items.push(self.parse_expr()?);
+                    if matches!(self.peek(), Tok::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RBracket)?;
+                Ok(Expr::List(items))
+            }
+            Tok::Minus => {
+                let inner = self.parse_primary()?;
+                Ok(Expr::Neg(Box::new(inner)))
+            }
+            Tok::Int(n) => Ok(Expr::Lit(DValue::Int(n))),
+            Tok::Float(f) => Ok(Expr::Lit(DValue::Float(f))),
+            Tok::Str(s) => Ok(Expr::Lit(DValue::Str(s))),
+            Tok::Param(p) => Ok(Expr::Param(p)),
+            Tok::Ident(s) => match s.as_str() {
+                "true" => Ok(Expr::Lit(DValue::Bool(true))),
+                "false" => Ok(Expr::Lit(DValue::Bool(false))),
+                "null" => Ok(Expr::Lit(DValue::Null)),
+                _ => {
+                    if matches!(self.peek(), Tok::LParen) {
+                        self.next();
+                        let mut args = Vec::new();
+                        while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
+                            args.push(self.parse_expr()?);
+                            if matches!(self.peek(), Tok::Comma) {
+                                self.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        self.expect(&Tok::RParen)?;
+                        Ok(Expr::Call { func: s, args })
+                    } else {
+                        Ok(Expr::Var(s))
+                    }
+                }
+            },
+            other => Err(format!("unexpected token {other:?} in expression")),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression evaluator
+// ---------------------------------------------------------------------------
+
+fn eval_expr(
+    expr: &Expr,
+    env: &FxHashMap<String, DValue>,
+    params: &FxHashMap<String, DValue>,
+) -> Result<DValue, String> {
+    match expr {
+        Expr::Lit(v) => Ok(v.clone()),
+        Expr::Var(name) => env
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unbound variable {name:?} in Datalog expression")),
+        Expr::Param(name) => params
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("missing parameter ${name} in Datalog query")),
+        Expr::List(items) => {
+            let vals = items
+                .iter()
+                .map(|e| eval_expr(e, env, params))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(DValue::List(vals))
+        }
+        Expr::Not(inner) => {
+            let v = eval_expr(inner, env, params)?;
+            Ok(DValue::Bool(!as_bool(&v)))
+        }
+        Expr::Neg(inner) => match eval_expr(inner, env, params)? {
+            DValue::Int(i) => Ok(DValue::Int(-i)),
+            DValue::Float(f) => Ok(DValue::Float(-f)),
+            other => Err(format!("cannot negate {other:?}")),
+        },
+        Expr::Bin { op, left, right } => {
+            if *op == BinOp::And {
+                let l = eval_expr(left, env, params)?;
+                if !as_bool(&l) {
+                    return Ok(DValue::Bool(false));
+                }
+                let r = eval_expr(right, env, params)?;
+                return Ok(DValue::Bool(as_bool(&r)));
+            }
+            if *op == BinOp::Or {
+                let l = eval_expr(left, env, params)?;
+                if as_bool(&l) {
+                    return Ok(DValue::Bool(true));
+                }
+                let r = eval_expr(right, env, params)?;
+                return Ok(DValue::Bool(as_bool(&r)));
+            }
+            let l = eval_expr(left, env, params)?;
+            let r = eval_expr(right, env, params)?;
+            Ok(match op {
+                BinOp::Eq => DValue::Bool(l == r),
+                BinOp::Ne => DValue::Bool(l != r),
+                BinOp::Lt => DValue::Bool(l < r),
+                BinOp::Le => DValue::Bool(l <= r),
+                BinOp::Gt => DValue::Bool(l > r),
+                BinOp::Ge => DValue::Bool(l >= r),
+                BinOp::In => match r {
+                    DValue::List(items) => DValue::Bool(items.contains(&l)),
+                    _ => return Err("right-hand side of 'in' must be a list".into()),
+                },
+                BinOp::Add => match (l, r) {
+                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a + b),
+                    (DValue::Float(a), DValue::Float(b)) => DValue::Float(a + b),
+                    (DValue::Int(a), DValue::Float(b)) => DValue::Float(a as f64 + b),
+                    (DValue::Float(a), DValue::Int(b)) => DValue::Float(a + b as f64),
+                    (DValue::Str(a), DValue::Str(b)) => DValue::Str(a + &b),
+                    (a, b) => return Err(format!("cannot add {a:?} and {b:?}")),
+                },
+                BinOp::Sub => match (l, r) {
+                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a - b),
+                    (DValue::Float(a), DValue::Float(b)) => DValue::Float(a - b),
+                    (a, b) => return Err(format!("cannot subtract {a:?} and {b:?}")),
+                },
+                BinOp::Mul => match (l, r) {
+                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a * b),
+                    (DValue::Float(a), DValue::Float(b)) => DValue::Float(a * b),
+                    (a, b) => return Err(format!("cannot multiply {a:?} and {b:?}")),
+                },
+                BinOp::Div => match (l, r) {
+                    (DValue::Int(a), DValue::Int(b)) if b != 0 => DValue::Int(a / b),
+                    (DValue::Float(a), DValue::Float(b)) if b != 0.0 => DValue::Float(a / b),
+                    (a, b) => return Err(format!("cannot divide {a:?} by {b:?}")),
+                },
+                BinOp::And | BinOp::Or => unreachable!(),
+            })
+        }
+        Expr::Call { func, args } => {
+            let vals = args
+                .iter()
+                .map(|a| eval_expr(a, env, params))
+                .collect::<Result<Vec<_>, _>>()?;
+            match func.as_str() {
+                "starts_with" if vals.len() == 2 => {
+                    let s = vals[0].as_str().unwrap_or("");
+                    let p = vals[1].as_str().unwrap_or("");
+                    Ok(DValue::Bool(s.starts_with(p)))
+                }
+                "ends_with" if vals.len() == 2 => {
+                    let s = vals[0].as_str().unwrap_or("");
+                    let p = vals[1].as_str().unwrap_or("");
+                    Ok(DValue::Bool(s.ends_with(p)))
+                }
+                "str_includes" if vals.len() == 2 => {
+                    let s = vals[0].as_str().unwrap_or("");
+                    let p = vals[1].as_str().unwrap_or("");
+                    Ok(DValue::Bool(s.contains(p)))
+                }
+                "lowercase" if vals.len() == 1 => {
+                    Ok(DValue::Str(vals[0].as_str().unwrap_or("").to_lowercase()))
+                }
+                "uppercase" if vals.len() == 1 => {
+                    Ok(DValue::Str(vals[0].as_str().unwrap_or("").to_uppercase()))
+                }
+                "concat" => {
+                    let mut out = String::new();
+                    for v in &vals {
+                        match v {
+                            DValue::Str(s) => out.push_str(s),
+                            DValue::Int(i) => out.push_str(&i.to_string()),
+                            _ => {}
+                        }
+                    }
+                    Ok(DValue::Str(out))
+                }
+                "is_in" if vals.len() == 2 => match &vals[1] {
+                    DValue::List(items) => Ok(DValue::Bool(items.contains(&vals[0]))),
+                    _ => Err("second argument to is_in must be a list".into()),
+                },
+                "length" if vals.len() == 1 => match &vals[0] {
+                    DValue::Str(s) => Ok(DValue::Int(s.chars().count() as i64)),
+                    DValue::List(items) => Ok(DValue::Int(items.len() as i64)),
+                    DValue::Bytes(b) => Ok(DValue::Int(b.len() as i64)),
+                    _ => Ok(DValue::Int(0)),
+                },
+                "to_string" if vals.len() == 1 => Ok(DValue::Str(match &vals[0] {
+                    DValue::Str(s) => s.clone(),
+                    DValue::Int(i) => i.to_string(),
+                    DValue::Float(f) => f.to_string(),
+                    DValue::Bool(b) => b.to_string(),
+                    DValue::Null => "null".to_owned(),
+                    other => format!("{other:?}"),
+                })),
+                "max" if !vals.is_empty() => Ok(vals.into_iter().max().unwrap_or(DValue::Null)),
+                "min" if !vals.is_empty() => Ok(vals.into_iter().min().unwrap_or(DValue::Null)),
+                other => Err(format!("unsupported Datalog function {other:?}")),
+            }
+        }
+    }
+}
+
+fn as_bool(v: &DValue) -> bool {
+    match v {
+        DValue::Bool(b) => *b,
+        DValue::Null => false,
+        DValue::Int(i) => *i != 0,
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stratification & Execution Engine
+// ---------------------------------------------------------------------------
+
+pub(crate) struct QueryResult {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<DValue>>,
+}
+
+pub(crate) fn run_datalog(
+    db: &mut FactDbInner,
+    script: &str,
+    params: &FxHashMap<String, DValue>,
+    read_only: bool,
+    decode: bool,
+) -> Result<QueryResult, String> {
+    let toks = tokenize(script)?;
+    let mut parser = Parser::new(toks);
+    let program = parser.parse_program(read_only)?;
+
+    if program.meta_relations {
+        let names = db.relation_names();
+        return Ok(QueryResult {
+            headers: vec!["name".to_owned()],
+            rows: names.into_iter().map(|n| vec![DValue::Str(n)]).collect(),
+        });
+    }
+
+    // Materialized derived & inline relations
+    let mut relations: FxHashMap<String, FxHashSet<Vec<DValue>>> = FxHashMap::default();
+    let mut headers_by_pred: FxHashMap<String, Vec<String>> = FxHashMap::default();
+
+    for inline in &program.inline_rules {
+        headers_by_pred
+            .entry(inline.name.clone())
+            .or_insert_with(|| inline.cols.clone());
+        let entry = relations.entry(inline.name.clone()).or_default();
+        match &inline.source {
+            InlineSource::Rows(rows) => {
+                let empty_env = FxHashMap::default();
+                for row in rows {
+                    if row.len() != inline.cols.len() {
+                        return Err(format!(
+                            "inline relation {} expects {} columns, got {}",
+                            inline.name,
+                            inline.cols.len(),
+                            row.len()
+                        ));
+                    }
+                    let evaluated: Vec<DValue> = row
+                        .iter()
+                        .map(|expr| eval_expr(expr, &empty_env, params))
+                        .collect::<Result<_, _>>()?;
+                    entry.insert(evaluated);
+                }
+            }
+            InlineSource::Param(pname) => {
+                let val = params
+                    .get(pname)
+                    .ok_or_else(|| format!("missing parameter ${pname}"))?;
+                let DValue::List(rows) = val else {
+                    return Err(format!("parameter ${pname} must be a list of rows"));
+                };
+                for item in rows {
+                    let DValue::List(row) = item else {
+                        return Err(format!("each row in ${pname} must be a list"));
+                    };
+                    entry.insert(row.clone());
+                }
+            }
+        }
+    }
+
+    // Group rules by head predicate name
+    let mut pred_names: Vec<String> = Vec::new();
+    let mut pred_seen: FxHashSet<String> = FxHashSet::default();
+    let mut rules_by_pred: FxHashMap<String, Vec<&Rule>> = FxHashMap::default();
+    for rule in &program.rules {
+        headers_by_pred
+            .entry(rule.name.clone())
+            .or_insert_with(|| rule.head.iter().map(HeadCol::header_name).collect());
+        if pred_seen.insert(rule.name.clone()) {
+            pred_names.push(rule.name.clone());
+        }
+        rules_by_pred.entry(rule.name.clone()).or_default().push(rule);
+    }
+
+    // Compute stratum numbers for predicates (Bellman-Ford on dependency graph)
+    let mut stratum: FxHashMap<String, usize> = pred_names.iter().map(|n| (n.clone(), 0)).collect();
+    let max_stratum = pred_names.len().max(1);
+    for _ in 0..=max_stratum {
+        let mut changed = false;
+        for rule in &program.rules {
+            let head_has_agg = rule.head.iter().any(|c| matches!(c, HeadCol::Agg { .. }));
+            let mut deps = Vec::new();
+            collect_deps(&rule.body, false, &mut deps);
+            for (dep_name, is_neg) in deps {
+                if let Some(&dep_s) = stratum.get(&dep_name) {
+                    let req = if is_neg || head_has_agg { dep_s + 1 } else { dep_s };
+                    let cur = stratum[&rule.name];
+                    if req > cur {
+                        if req > max_stratum {
+                            return Err(format!(
+                                "unstratifiable recursion through negation/aggregation on {dep_name}"
+                            ));
+                        }
+                        stratum.insert(rule.name.clone(), req);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Group predicates by stratum
+    let mut by_stratum: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for name in &pred_names {
+        by_stratum.entry(stratum[name]).or_default().push(name.clone());
+    }
+
+    // Evaluate each stratum to fixpoint
+    for (_s, preds) in by_stratum {
+        loop {
+            let mut any_added = false;
+            for pred in &preds {
+                let Some(pred_rules) = rules_by_pred.get(pred) else {
+                    continue;
+                };
+                let has_agg = pred_rules
+                    .iter()
+                    .any(|r| r.head.iter().any(|c| matches!(c, HeadCol::Agg { .. })));
+                if has_agg {
+                    // Collect all raw bindings across all rules for this predicate
+                    let mut all_envs: Vec<(&Rule, FxHashMap<String, DValue>)> = Vec::new();
+                    for rule in pred_rules {
+                        let envs = eval_rule_body(db, &rule.body, &relations, params)?;
+                        for env in envs {
+                            all_envs.push((rule, env));
+                        }
+                    }
+                    let new_rows = aggregate_rows(pred_rules[0], &all_envs)?;
+                    let target = relations.entry(pred.clone()).or_default();
+                    for row in new_rows {
+                        if target.insert(row) {
+                            any_added = true;
+                        }
+                    }
+                } else {
+                    let mut additions: Vec<Vec<DValue>> = Vec::new();
+                    for rule in pred_rules {
+                        let envs = eval_rule_body(db, &rule.body, &relations, params)?;
+                        for env in envs {
+                            let mut row = Vec::with_capacity(rule.head.len());
+                            for col in &rule.head {
+                                match col {
+                                    HeadCol::Var(v) => {
+                                        let val = env.get(v).cloned().ok_or_else(|| {
+                                            format!("head variable {v:?} unbound in rule {}", rule.name)
+                                        })?;
+                                        row.push(val);
+                                    }
+                                    HeadCol::Agg { .. } => unreachable!(),
+                                }
+                            }
+                            additions.push(row);
+                        }
+                    }
+                    let target = relations.entry(pred.clone()).or_default();
+                    for row in additions {
+                        if target.insert(row) {
+                            any_added = true;
+                        }
+                    }
+                }
+            }
+            if !any_added {
+                break;
+            }
+        }
+    }
+
+    let headers = headers_by_pred.remove("?").unwrap_or_default();
+    let mut rows: Vec<Vec<DValue>> = relations
+        .remove("?")
+        .map(|s| s.into_iter().collect())
+        .unwrap_or_default();
+
+    let ordered = !program.order_by.is_empty();
+    if ordered {
+        let mut specs: Vec<(usize, bool)> = Vec::new();
+        for (col, desc) in &program.order_by {
+            let idx = headers
+                .iter()
+                .position(|h| h == col)
+                .ok_or_else(|| format!("unknown :order column {col:?}"))?;
+            specs.push((idx, *desc));
+        }
+        rows.sort_by(|a, b| {
+            for &(idx, desc) in &specs {
+                let ord = a[idx].cmp(&b[idx]);
+                if ord != Ordering::Equal {
+                    return if desc { ord.reverse() } else { ord };
+                }
+            }
+            a.cmp(b)
+        });
+        if decode {
+            for row in &mut rows {
+                for cell in row.iter_mut() {
+                    db.decode_dvalue(cell)?;
+                }
+            }
+        }
+    } else {
+        if decode {
+            for row in &mut rows {
+                for cell in row.iter_mut() {
+                    db.decode_dvalue(cell)?;
+                }
+            }
+        }
+        rows.sort_unstable();
+    }
+
+    if let Some(off) = program.offset {
+        if off >= rows.len() {
+            rows.clear();
+        } else {
+            rows.drain(..off);
+        }
+    }
+    if let Some(lim) = program.limit {
+        rows.truncate(lim);
+    }
+
+    Ok(QueryResult {
+        headers,
+        rows,
+    })
+}
+
+fn collect_deps(items: &[BodyItem], in_neg: bool, out: &mut Vec<(String, bool)>) {
+    for item in items {
+        match item {
+            BodyItem::Atom {
+                negated,
+                stored,
+                name,
+                ..
+            } => {
+                if !stored {
+                    out.push((name.clone(), in_neg || *negated));
+                }
+            }
+            BodyItem::NegGroup(inner) => collect_deps(inner, true, out),
+            BodyItem::Bind { .. } | BodyItem::Filter(_) => {}
+        }
+    }
+}
+
+fn expr_vars(expr: &Expr, out: &mut FxHashSet<String>) {
+    match expr {
+        Expr::Var(v) => {
+            out.insert(v.clone());
+        }
+        Expr::List(items) => {
+            for e in items {
+                expr_vars(e, out);
+            }
+        }
+        Expr::Not(inner) | Expr::Neg(inner) => expr_vars(inner, out),
+        Expr::Bin { left, right, .. } => {
+            expr_vars(left, out);
+            expr_vars(right, out);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                expr_vars(a, out);
+            }
+        }
+        Expr::Lit(_) | Expr::Param(_) => {}
+    }
+}
+
+fn item_required_vars(item: &BodyItem) -> FxHashSet<String> {
+    let mut vars = FxHashSet::default();
+    match item {
+        BodyItem::Bind { expr, .. } => expr_vars(expr, &mut vars),
+        BodyItem::Filter(e) => expr_vars(e, &mut vars),
+        BodyItem::Atom { negated: true, args, .. } => match args {
+            AtomArgs::Positional(ts) => {
+                for t in ts {
+                    if let Term::Var(v) = t {
+                        vars.insert(v.clone());
+                    }
+                }
+            }
+            AtomArgs::Named(ps) => {
+                for (_, t) in ps {
+                    if let Term::Var(v) = t {
+                        vars.insert(v.clone());
+                    }
+                }
+            }
+        },
+        BodyItem::NegGroup(inner) => {
+            for sub in inner {
+                vars.extend(item_required_vars(sub));
+            }
+        }
+        BodyItem::Atom { negated: false, .. } => {}
+    }
+    vars
+}
+
+fn eval_rule_body(
+    db: &mut FactDbInner,
+    body: &[BodyItem],
+    relations: &FxHashMap<String, FxHashSet<Vec<DValue>>>,
+    params: &FxHashMap<String, DValue>,
+) -> Result<Vec<FxHashMap<String, DValue>>, String> {
+    // Schedule body items: positive atoms & bindings as soon as their inputs are bound,
+    // filters & negations as soon as all referenced variables are bound.
+    let mut remaining: Vec<usize> = (0..body.len()).collect();
+    let mut bound_vars: FxHashSet<String> = FxHashSet::default();
+    let mut envs: Vec<FxHashMap<String, DValue>> = vec![FxHashMap::default()];
+
+    while !remaining.is_empty() && !envs.is_empty() {
+        // Pick the best ready item:
+        // 1. Filters / negations whose variables are all bound (prune early!)
+        // 2. Bindings whose RHS variables are all bound
+        // 3. Positive derived/inline atoms (in-memory, fast!)
+        // 4. Positive stored atoms with the most bound columns
+        let pick_pos = remaining
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &idx)| {
+                let item = &body[idx];
+                let prio = match item {
+                    BodyItem::Filter(_) => {
+                        let req = item_required_vars(item);
+                        if req.iter().all(|v| bound_vars.contains(v)) {
+                            Some(0usize)
+                        } else {
+                            None
+                        }
+                    }
+                    BodyItem::Bind { expr, .. } => {
+                        let mut req = FxHashSet::default();
+                        expr_vars(expr, &mut req);
+                        if req.iter().all(|v| bound_vars.contains(v)) {
+                            Some(1usize)
+                        } else {
+                            None
+                        }
+                    }
+                    BodyItem::Atom { negated: true, .. } | BodyItem::NegGroup(_) => {
+                        let req = item_required_vars(item);
+                        if req.iter().all(|v| bound_vars.contains(v)) {
+                            Some(2usize)
+                        } else {
+                            None
+                        }
+                    }
+                    BodyItem::Atom {
+                        negated: false,
+                        stored,
+                        args,
+                        ..
+                    } => {
+                        let bound_count = count_bound_terms(args, &bound_vars);
+                        if !stored {
+                            Some(10usize.saturating_sub(bound_count))
+                        } else {
+                            Some(30usize.saturating_sub(bound_count))
+                        }
+                    }
+                };
+                prio.map(|p| (p, pos, idx))
+            })
+            .min_by_key(|&(p, pos, _)| (p, pos))
+            .map(|(_, pos, _)| pos);
+
+        let pos = match pick_pos {
+            Some(p) => p,
+            None => {
+                // Fallback: take the first remaining item (will report unbound var if invalid)
+                0
+            }
+        };
+        let item_idx = remaining.remove(pos);
+        let item = &body[item_idx];
+
+        match item {
+            BodyItem::Filter(expr) => {
+                let mut next_envs = Vec::new();
+                for env in envs {
+                    if as_bool(&eval_expr(expr, &env, params)?) {
+                        next_envs.push(env);
+                    }
+                }
+                envs = next_envs;
+            }
+            BodyItem::Bind { var, expr } => {
+                let mut next_envs = Vec::with_capacity(envs.len());
+                for mut env in envs {
+                    let val = eval_expr(expr, &env, params)?;
+                    if let Some(existing) = env.get(var) {
+                        if existing != &val {
+                            continue;
+                        }
+                    } else {
+                        env.insert(var.clone(), val);
+                    }
+                    next_envs.push(env);
+                }
+                bound_vars.insert(var.clone());
+                envs = next_envs;
+            }
+            BodyItem::NegGroup(inner) => {
+                let mut next_envs = Vec::new();
+                for env in envs {
+                    let matched = eval_group_exists(db, inner, &env, relations, params)?;
+                    if !matched {
+                        next_envs.push(env);
+                    }
+                }
+                envs = next_envs;
+            }
+            BodyItem::Atom {
+                negated: true,
+                stored,
+                name,
+                args,
+            } => {
+                let mut next_envs = Vec::new();
+                for env in envs {
+                    let matched = atom_matches_any(db, *stored, name, args, &env, relations, params)?;
+                    if !matched {
+                        next_envs.push(env);
+                    }
+                }
+                envs = next_envs;
+            }
+            BodyItem::Atom {
+                negated: false,
+                stored,
+                name,
+                args,
+            } => {
+                let mut next_envs = Vec::new();
+                if *stored {
+                    let col_terms = resolve_stored_terms(db, name, args)?;
+                    for env in &envs {
+                        let mut filters: Vec<(usize, DValue)> = Vec::new();
+                        let mut consistent = true;
+                        for (col_idx, term) in &col_terms {
+                            match term {
+                                Term::Lit(v) => filters.push((*col_idx, v.clone())),
+                                Term::Param(p) => {
+                                    let v = params
+                                        .get(p)
+                                        .cloned()
+                                        .ok_or_else(|| format!("missing parameter ${p}"))?;
+                                    filters.push((*col_idx, v));
+                                }
+                                Term::Var(v) => {
+                                    if let Some(val) = env.get(v) {
+                                        filters.push((*col_idx, val.clone()));
+                                    }
+                                }
+                                Term::Wildcard => {}
+                            }
+                        }
+                        if !consistent {
+                            continue;
+                        }
+                        let rows = db.scan_relation(name, &filters)?;
+                        for row in rows {
+                            let mut new_env = env.clone();
+                            consistent = true;
+                            for (col_idx, term) in &col_terms {
+                                let cell = &row[*col_idx];
+                                match term {
+                                    Term::Wildcard => {}
+                                    Term::Lit(v) => {
+                                        if cell != v {
+                                            consistent = false;
+                                            break;
+                                        }
+                                    }
+                                    Term::Param(p) => {
+                                        if cell != &params[p] {
+                                            consistent = false;
+                                            break;
+                                        }
+                                    }
+                                    Term::Var(v) => {
+                                        if let Some(existing) = new_env.get(v) {
+                                            if existing != cell {
+                                                consistent = false;
+                                                break;
+                                            }
+                                        } else {
+                                            new_env.insert(v.clone(), cell.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            if consistent {
+                                next_envs.push(new_env);
+                            }
+                        }
+                    }
+                    for (_, term) in col_terms {
+                        if let Term::Var(v) = term {
+                            bound_vars.insert(v);
+                        }
+                    }
+                } else {
+                    let AtomArgs::Positional(terms) = args else {
+                        return Err(format!("derived relation {name} does not support named args"));
+                    };
+                    let Some(rows) = relations.get(name) else {
+                        return Ok(Vec::new());
+                    };
+                    // Build hash index on shared bound variables for fast join
+                    let join_cols: Vec<(usize, String)> = terms
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| match t {
+                            Term::Var(v) if bound_vars.contains(v) => Some((i, v.clone())),
+                            _ => None,
+                        })
+                        .collect();
+
+                    if !join_cols.is_empty() && rows.len() > 16 {
+                        let mut index: FxHashMap<Vec<DValue>, Vec<&Vec<DValue>>> = FxHashMap::default();
+                        for row in rows {
+                            if row.len() != terms.len() {
+                                continue;
+                            }
+                            let key: Vec<DValue> =
+                                join_cols.iter().map(|(ci, _)| row[*ci].clone()).collect();
+                            index.entry(key).or_default().push(row);
+                        }
+                        for env in &envs {
+                            let key: Vec<DValue> =
+                                join_cols.iter().map(|(_, v)| env[v].clone()).collect();
+                            let Some(cands) = index.get(&key) else {
+                                continue;
+                            };
+                            for row in cands {
+                                if let Some(ne) = unify_positional(env, terms, row, params)? {
+                                    next_envs.push(ne);
+                                }
+                            }
+                        }
+                    } else {
+                        for env in &envs {
+                            for row in rows {
+                                if row.len() != terms.len() {
+                                    continue;
+                                }
+                                if let Some(ne) = unify_positional(env, terms, row, params)? {
+                                    next_envs.push(ne);
+                                }
+                            }
+                        }
+                    }
+                    for term in terms {
+                        if let Term::Var(v) = term {
+                            bound_vars.insert(v.clone());
+                        }
+                    }
+                }
+                envs = next_envs;
+            }
+        }
+    }
+
+    Ok(envs)
+}
+
+fn count_bound_terms(args: &AtomArgs, bound: &FxHashSet<String>) -> usize {
+    let check = |t: &Term| match t {
+        Term::Lit(_) | Term::Param(_) => true,
+        Term::Var(v) => bound.contains(v),
+        Term::Wildcard => false,
+    };
+    match args {
+        AtomArgs::Positional(ts) => ts.iter().filter(|t| check(t)).count(),
+        AtomArgs::Named(ps) => ps.iter().filter(|(_, t)| check(t)).count(),
+    }
+}
+
+fn resolve_stored_terms(
+    db: &FactDbInner,
+    name: &str,
+    args: &AtomArgs,
+) -> Result<Vec<(usize, Term)>, String> {
+    let cols = db
+        .relation_columns(name)
+        .ok_or_else(|| format!("unknown stored relation *{name}"))?;
+    match args {
+        AtomArgs::Positional(terms) => {
+            if terms.len() != cols.len() {
+                return Err(format!(
+                    "relation *{name} has {} columns, got {}",
+                    cols.len(),
+                    terms.len()
+                ));
+            }
+            Ok(terms.iter().cloned().enumerate().collect())
+        }
+        AtomArgs::Named(pairs) => {
+            let mut out = Vec::with_capacity(pairs.len());
+            for (cname, term) in pairs {
+                let idx = cols
+                    .iter()
+                    .position(|c| c == cname)
+                    .ok_or_else(|| format!("relation *{name} has no column {cname:?}"))?;
+                out.push((idx, term.clone()));
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn unify_positional(
+    env: &FxHashMap<String, DValue>,
+    terms: &[Term],
+    row: &[DValue],
+    params: &FxHashMap<String, DValue>,
+) -> Result<Option<FxHashMap<String, DValue>>, String> {
+    let mut new_env = env.clone();
+    for (term, cell) in terms.iter().zip(row) {
+        match term {
+            Term::Wildcard => {}
+            Term::Lit(v) => {
+                if cell != v {
+                    return Ok(None);
+                }
+            }
+            Term::Param(p) => {
+                let pv = params
+                    .get(p)
+                    .ok_or_else(|| format!("missing parameter ${p}"))?;
+                if cell != pv {
+                    return Ok(None);
+                }
+            }
+            Term::Var(v) => {
+                if let Some(existing) = new_env.get(v) {
+                    if existing != cell {
+                        return Ok(None);
+                    }
+                } else {
+                    new_env.insert(v.clone(), cell.clone());
+                }
+            }
+        }
+    }
+    Ok(Some(new_env))
+}
+
+fn atom_matches_any(
+    db: &mut FactDbInner,
+    stored: bool,
+    name: &str,
+    args: &AtomArgs,
+    env: &FxHashMap<String, DValue>,
+    relations: &FxHashMap<String, FxHashSet<Vec<DValue>>>,
+    params: &FxHashMap<String, DValue>,
+) -> Result<bool, String> {
+    if stored {
+        let col_terms = resolve_stored_terms(db, name, args)?;
+        let mut filters = Vec::new();
+        for (ci, term) in &col_terms {
+            match term {
+                Term::Lit(v) => filters.push((*ci, v.clone())),
+                Term::Param(p) => {
+                    let v = params
+                        .get(p)
+                        .cloned()
+                        .ok_or_else(|| format!("missing parameter ${p}"))?;
+                    filters.push((*ci, v));
+                }
+                Term::Var(v) => {
+                    if let Some(val) = env.get(v) {
+                        filters.push((*ci, val.clone()));
+                    }
+                }
+                Term::Wildcard => {}
+            }
+        }
+        let rows = db.scan_relation(name, &filters)?;
+        for row in rows {
+            let mut local = env.clone();
+            let mut ok = true;
+            for (ci, term) in &col_terms {
+                let cell = &row[*ci];
+                match term {
+                    Term::Wildcard => {}
+                    Term::Lit(v) => {
+                        if cell != v {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Term::Param(p) => {
+                        if cell != &params[p] {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Term::Var(v) => {
+                        if let Some(existing) = local.get(v) {
+                            if existing != cell {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            local.insert(v.clone(), cell.clone());
+                        }
+                    }
+                }
+            }
+            if ok {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    } else {
+        let AtomArgs::Positional(terms) = args else {
+            return Err(format!("derived relation {name} does not support named args"));
+        };
+        let Some(rows) = relations.get(name) else {
+            return Ok(false);
+        };
+        for row in rows {
+            if row.len() == terms.len() && unify_positional(env, terms, row, params)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn eval_group_exists(
+    db: &mut FactDbInner,
+    items: &[BodyItem],
+    base_env: &FxHashMap<String, DValue>,
+    relations: &FxHashMap<String, FxHashSet<Vec<DValue>>>,
+    params: &FxHashMap<String, DValue>,
+) -> Result<bool, String> {
+    let mut envs = vec![base_env.clone()];
+    for item in items {
+        let mut next = Vec::new();
+        for env in envs {
+            match item {
+                BodyItem::Filter(e) => {
+                    if as_bool(&eval_expr(e, &env, params)?) {
+                        next.push(env);
+                    }
+                }
+                BodyItem::Bind { var, expr } => {
+                    let val = eval_expr(expr, &env, params)?;
+                    let mut ne = env;
+                    if ne.get(var).map_or(true, |ex| ex == &val) {
+                        ne.insert(var.clone(), val);
+                        next.push(ne);
+                    }
+                }
+                BodyItem::Atom {
+                    negated: false,
+                    stored,
+                    name,
+                    args,
+                } => {
+                    if atom_matches_any(db, *stored, name, args, &env, relations, params)? {
+                        next.push(env);
+                    }
+                }
+                BodyItem::Atom {
+                    negated: true,
+                    stored,
+                    name,
+                    args,
+                } => {
+                    if !atom_matches_any(db, *stored, name, args, &env, relations, params)? {
+                        next.push(env);
+                    }
+                }
+                BodyItem::NegGroup(inner) => {
+                    if !eval_group_exists(db, inner, &env, relations, params)? {
+                        next.push(env);
+                    }
+                }
+            }
+        }
+        envs = next;
+        if envs.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(!envs.is_empty())
+}
+
+fn aggregate_rows(
+    template: &Rule,
+    envs: &[(&Rule, FxHashMap<String, DValue>)],
+) -> Result<Vec<Vec<DValue>>, String> {
+    let key_indices: Vec<usize> = template
+        .head
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| matches!(c, HeadCol::Var(_)).then_some(i))
+        .collect();
+    let agg_indices: Vec<(usize, String)> = template
+        .head
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c {
+            HeadCol::Agg { func, .. } => Some((i, func.clone())),
+            _ => None,
+        })
+        .collect();
+
+    let mut groups: BTreeMap<Vec<DValue>, Vec<Vec<DValue>>> = BTreeMap::new();
+    for (rule, env) in envs {
+        let mut key = Vec::with_capacity(key_indices.len());
+        for &ki in &key_indices {
+            if let HeadCol::Var(ref v) = rule.head[ki] {
+                key.push(
+                    env.get(v)
+                        .cloned()
+                        .ok_or_else(|| format!("unbound group key {v:?}"))?,
+                );
+            }
+        }
+        let mut agg_vals = Vec::with_capacity(agg_indices.len());
+        for &(ai, _) in &agg_indices {
+            if let HeadCol::Agg { ref var, .. } = rule.head[ai] {
+                agg_vals.push(
+                    env.get(var)
+                        .cloned()
+                        .ok_or_else(|| format!("unbound aggregate var {var:?}"))?,
+                );
+            }
+        }
+        groups.entry(key).or_default().push(agg_vals);
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for (key, vals_list) in groups {
+        let mut row = vec![DValue::Null; template.head.len()];
+        for (&ki, kval) in key_indices.iter().zip(key) {
+            row[ki] = kval;
+        }
+        for (pos, (ai, func)) in agg_indices.iter().enumerate() {
+            let col_vals: Vec<DValue> = vals_list.iter().map(|v| v[pos].clone()).collect();
+            row[*ai] = match func.as_str() {
+                "count" => DValue::Int(col_vals.len() as i64),
+                "min" => col_vals.into_iter().min().unwrap_or(DValue::Null),
+                "max" => col_vals.into_iter().max().unwrap_or(DValue::Null),
+                "collect" => {
+                    let uniq: BTreeSet<DValue> = col_vals.into_iter().collect();
+                    DValue::List(uniq.into_iter().collect())
+                }
+                other => return Err(format!("unsupported aggregate {other:?}")),
+            };
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// Helper used by `FactDbInner` to know whether an integer represents an interned ID.
+#[inline]
+pub(crate) fn is_interned_id(v: i64) -> bool {
+    v >= ID_BASE
+}

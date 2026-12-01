@@ -201,26 +201,36 @@ def test_store_recovers_when_its_generation_file_is_removed(tmp_path):
     assert _generations(tmp_path) == []
 
 
-def _storage_objects(db_path: Path) -> list[str]:
+def _storage_tables(db_path: Path) -> dict[str, str]:
     import sqlite3
 
     with sqlite3.connect(f"{Path(db_path).as_uri()}?mode=ro", uri=True) as db:
-        return sorted(name for (name,) in db.execute("SELECT name FROM sqlite_master"))
+        return {
+            name: (sql or "")
+            for name, sql in db.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
+            )
+        }
 
 
 def test_fact_storage_keeps_one_copy_of_each_key(tmp_path):
-    """Cozo's default rowid table adds a full second copy of every key."""
+    """Fact tables use WITHOUT ROWID so primary keys are never duplicated."""
     from emend.fact_graph import FactGraph
 
     source = _project(tmp_path)
     store = AnalysisStore(tmp_path)
     try:
         store.query_facts()
-        assert _storage_objects(store.facts_path) == ["cozo"]
+        tables = _storage_tables(store.facts_path)
+        assert "cozo" not in tables
+        assert {"symbol", "call", "reference", "intern", "facts_meta"} <= set(tables)
+        for name, sql in tables.items():
+            if name != "intern":
+                assert "WITHOUT ROWID" in sql.upper(), f"{name} should be WITHOUT ROWID"
 
         source.write_text("def changed():\n    return 2\n")
         assert _names(store.query_facts()) == ["changed"]
-        assert _storage_objects(store.facts_path) == ["cozo"]
+        assert "cozo" not in _storage_tables(store.facts_path)
     finally:
         store.close()
 
@@ -229,26 +239,27 @@ def test_fact_storage_keeps_one_copy_of_each_key(tmp_path):
     graph.add_symbol(SymbolFact("app.py", "direct", "app.direct", "function", 1, 1))
     assert _names(graph) == ["direct"]
     graph.close()
-    assert _storage_objects(direct) == ["cozo"]
+    tables = _storage_tables(direct)
+    assert "cozo" not in tables
+    assert "WITHOUT ROWID" in tables["symbol"].upper()
 
 
 def test_published_facts_in_the_doubled_key_layout_are_rebuilt(tmp_path):
-    """Cloning an old database forward would keep its second copy of every key."""
+    """Legacy CozoDB fact databases are rebuilt to native SQLite storage."""
     import sqlite3
-
-    from emend.emend_core import PyCozoDb
 
     _project(tmp_path)
     store = AnalysisStore(tmp_path)
     store.ensure_cache_directory()
     with sqlite3.connect(store.facts_path) as db:
         db.execute("CREATE TABLE cozo (k BLOB PRIMARY KEY, v BLOB)")
-    PyCozoDb("sqlite", str(store.facts_path)).run(":create facts_meta {key: String => value: String}")
-    assert _storage_objects(store.facts_path) == ["cozo", "sqlite_autoindex_cozo_1"]
+    assert "cozo" in _storage_tables(store.facts_path)
 
     try:
         assert _names(store.query_facts()) == ["original"]
-        assert _storage_objects(store.facts_path) == ["cozo"]
+        tables = _storage_tables(store.facts_path)
+        assert "cozo" not in tables
+        assert {"symbol", "facts_meta", "intern"} <= set(tables)
     finally:
         store.close()
     assert _generations(tmp_path) == []
@@ -332,25 +343,22 @@ def test_scanning_resolves_each_source_path_once(tmp_path, monkeypatch):
 
 
 def test_bulk_import_puts_rows_and_replaces_by_key():
-    from emend.emend_core import PyCozoDb
+    from emend.emend_core import PyFactDb
 
-    db = PyCozoDb("mem", "")
-    db.run(":create item {name: String, line: Int => kind: String, payload: Bytes}")
-    db.run(":create other {name: String}")
-    columns = ["name", "line", "kind", "payload"]
-    db.import_relations({
-        "item": (columns, [["a", 1, "def", b"\x00\xff"], ["b", 2, "use", b""]]),
-        "other": (["name"], [["x"]]),
+    db = PyFactDb()
+    db.put_relations({
+        "flow_blob": [["a.py", b"\x00\xff"], ["b.py", b""]],
+        "entry_point_name": [["main"]],
     })
-    db.import_relations({"item": (columns, [["a", 1, "call", b"new"]])})
+    db.put_relations({"flow_blob": [["a.py", b"new"]]})
 
-    rows = db.run("?[name, line, kind, payload] := *item[name, line, kind, payload]")["rows"]
-    assert rows == [["a", 1, "call", b"new"], ["b", 2, "use", b""]]
-    assert db.run("?[name] := *other[name]")["rows"] == [["x"]]
+    rows = db.run("?[file_path, payload] := *flow_blob[file_path, payload]")["rows"]
+    assert rows == [["a.py", b"new"], ["b.py", b""]]
+    assert db.run("?[name] := *entry_point_name[name]")["rows"] == [["main"]]
     with pytest.raises(RuntimeError):
-        db.import_relations({"item": (["name", "line"], [["c", 3]])})
+        db.put_relations({"symbol": [["only_two", "cols"]]})
     with pytest.raises(RuntimeError):
-        db.import_relations({"missing": (["name"], [["c"]])})
+        db.put_relations({"missing": [["c"]]})
 
 
 def test_bulk_import_into_an_owned_graph_never_changes_the_published_generation(tmp_path):
@@ -358,10 +366,9 @@ def test_bulk_import_into_an_owned_graph_never_changes_the_published_generation(
     store = AnalysisStore(tmp_path)
     try:
         graph = store.query_facts()
-        graph.client.import_relations({"symbol": (
-            ["qualified_name", "file_path", "name", "kind", "line", "end_line", "parent"],
-            [["app.bulk", "app.py", "bulk", "function", 9, 9, ""]],
-        )}, {"symbol": (0, 1, 6)})
+        graph.client.put_relations({
+            "symbol": [["app.bulk", "app.py", "bulk", "function", 9, 9, ""]],
+        })
         assert _names(graph) == ["bulk", "original"]
         other = AnalysisStore(tmp_path)
         try:

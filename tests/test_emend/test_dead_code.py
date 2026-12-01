@@ -2059,20 +2059,15 @@ def _count_dead_code_queries(monkeypatch):
 
     from emend.fact_graph import FactGraph
 
-    passes, scoped_queries = Counter(), Counter()
-    unified, namespaced = FactGraph.dead_code_unified, FactGraph._run_namespaced
+    passes = Counter()
+    unified = FactGraph.dead_code_unified
 
     def counted_unified(self, **options):
         passes[options["namespace"]] += 1
         return unified(self, **options)
 
-    def counted_namespaced(self, query, params=None, *, namespace=None):
-        scoped_queries[namespace] += 1
-        return namespaced(self, query, params, namespace=namespace)
-
     monkeypatch.setattr(FactGraph, "dead_code_unified", counted_unified)
-    monkeypatch.setattr(FactGraph, "_run_namespaced", counted_namespaced)
-    return passes, scoped_queries
+    return passes
 
 
 def test_dead_code_skips_work_that_cannot_change_the_answer(tmp_path, monkeypatch):
@@ -2095,14 +2090,12 @@ def test_dead_code_skips_work_that_cannot_change_the_answer(tmp_path, monkeypatc
         ),
         "site.css": "body { color: red; }\n",
     })
-    passes, scoped_queries = _count_dead_code_queries(monkeypatch)
+    passes = _count_dead_code_queries(monkeypatch)
 
     names = {item.name for item in find_dead_code(str(project), include_transitive=True)}
 
     # ``kept`` is suppressed, so ``helper`` is used after all.
     assert "unused" in names
     assert not {"helper", "kept"} & names
-    # Python needed the second pass; CSS neither it nor the symbol query.
+    # Python needed the second pass; CSS only ran the initial pass.
     assert passes == {"python": 2, "css": 1}
-    assert scoped_queries["css"] == 1
-    assert scoped_queries["python"] == 4
