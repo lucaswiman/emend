@@ -2,8 +2,8 @@
 //!
 //! Replaces the hot AST-canonicalization, Merkle-hashing, exact-duplicate
 //! clustering, boilerplate heuristics, and suffix-array sibling-sequence
-//! clustering previously implemented in `src/emend/duplicate.py` and
-//! `src/emend/duplicate_heuristics.py`.
+//! clustering previously implemented in Python (`src/emend/duplicate.py` and
+//! the since-removed `duplicate_heuristics.py`).
 //!
 //! Each source file is parsed **once** with tree-sitter in parallel via
 //! `rayon`, reusing the same parse tree for scope resolution, symbol
@@ -870,7 +870,12 @@ pub fn extract_file_duplicate_payload(
 }
 
 // ---------------------------------------------------------------------------
-// Boilerplate heuristics (exact port of duplicate_heuristics.py)
+// Boilerplate heuristics
+//
+// Each returns a penalty subtracted from an exact cluster's score (0.0 = not
+// applicable; >= 500 effectively suppresses the cluster).  They are the only
+// implementation: `TestProductionHeuristics` in tests/test_emend/test_duplicate.py
+// pins each penalty through `cluster_exact_duplicates`.
 // ---------------------------------------------------------------------------
 
 #[inline]

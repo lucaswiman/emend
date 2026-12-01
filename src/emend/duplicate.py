@@ -30,9 +30,6 @@ logger = logging.getLogger(__name__)
 # the cold (fresh-parse) path.
 DUP_CACHE_VERSION = "9"
 
-# Minimum contiguous run; individual shared statements are not duplicates.
-MIN_SEQUENCE_STATEMENTS = 4
-
 
 def _duplicate_cache_key(file_path, content):
     """Content addressing includes the grammar, not the worktree path."""
@@ -318,18 +315,6 @@ def build_statement_seqs_for_cache(
 ) -> list[dict]:
     """Compute production sibling-sequence payloads for *file_path* in Rust."""
     return emend_core.build_duplicate_payload(file_path, content, mode="sequence")["sequences"]
-
-
-def _build_duplicate_payload_for_cache(
-    file_path: str,
-    content: str,
-    scope_resolver=None,
-    *,
-    _prepared=None,
-    mode="all",
-) -> dict[str, list[dict]]:
-    """Build both duplicate views from one native Rust parse."""
-    return emend_core.build_duplicate_payload(file_path, content, mode=mode)
 
 
 # ---------------------------------------------------------------------------

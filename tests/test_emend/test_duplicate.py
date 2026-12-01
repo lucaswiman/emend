@@ -667,21 +667,69 @@ def test_duplicate_cache_public_payloads(duplicate_sample):
         assert all(isinstance(value, str) and len(value) == 32 for value in sequence["hashes"])
 
 
-def test_duplicate_payload_prepares_file_once(duplicate_sample, monkeypatch):
-    """The combined cache path must parse and extract the file in a single native call."""
+def test_duplicate_cache_path_hands_each_file_to_native_code_once(tmp_path, monkeypatch):
+    """Building the payload cache must not parse and project a file twice.
+
+    The parse now happens inside ``emend_core`` (one tree per file, shared by
+    scope resolution, symbol collection and canonicalization) and cannot be
+    counted from Python.  What is observable is the boundary: the cache path
+    makes one batched native call that receives every uncached file exactly
+    once, and touches none of the per-file entry points that would each parse
+    the source again.
+    """
     from unittest.mock import Mock
-    import emend.duplicate as duplicate
 
-    file_path, resolver = duplicate_sample
-    wrapped = Mock(wraps=duplicate.emend_core.build_duplicate_payload)
-    monkeypatch.setattr(duplicate.emend_core, "build_duplicate_payload", wrapped)
+    from emend import emend_core
+    from emend.transform import _init_cache_schema
 
-    payload = duplicate._build_duplicate_payload_for_cache(
-        file_path, _SIMPLE_FUNC, resolver
+    db_path = tmp_path / "parse.db"
+    conn = sqlite3.connect(str(db_path))
+    _init_cache_schema(conn)
+    conn.close()
+    file_contents = []
+    for name, source in (("sample.py", _SIMPLE_FUNC), ("helper.py", _HELPER_FUNC)):
+        (tmp_path / name).write_text(source)
+        file_contents.append((str(tmp_path / name), source))
+
+    per_file_entry_points = (
+        "build_duplicate_payload",
+        "extract_duplicate_payloads_from_paths",
+        "parse_source",
+        "collect_symbols_from_str",
+        "PyScopeResolver",
     )
+    watched = {
+        name: Mock(wraps=getattr(emend_core, name))
+        for name in ("build_duplicate_payloads_batch", *per_file_entry_points)
+    }
+    for name, mock in watched.items():
+        monkeypatch.setattr(emend_core, name, mock)
+    batch = watched["build_duplicate_payloads_batch"]
 
-    assert set(payload) == {"subtrees", "sequences"}
-    assert wrapped.call_count == 1
+    _compute_duplicate_payloads(str(db_path), str(tmp_path), file_contents)
+
+    assert batch.call_count == 1
+    (files,), kwargs = batch.call_args
+    assert sorted(files) == sorted(file_contents)
+    assert kwargs == {"mode": "all"}
+    assert {name: watched[name].call_count for name in per_file_entry_points} == dict.fromkeys(
+        per_file_entry_points, 0
+    )
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(*) FROM dup_cache").fetchone()[0] == 2
+    conn.close()
+
+    # Unchanged files are cache hits: no native work at all the second time,
+    # and only the edited file the third time.
+    _compute_duplicate_payloads(str(db_path), str(tmp_path), file_contents)
+    assert batch.call_count == 1
+    edited = (file_contents[0][0], _SIMPLE_FUNC + "\n\ndef extra():\n    return 1\n")
+    _compute_duplicate_payloads(str(db_path), str(tmp_path), [edited, file_contents[1]])
+    assert batch.call_count == 2
+    assert batch.call_args.args == ([edited],)
+    assert {name: watched[name].call_count for name in per_file_entry_points} == dict.fromkeys(
+        per_file_entry_points, 0
+    )
 
 
 def test_duplicate_module_near_duplicate_detection(tmp_path):
@@ -876,35 +924,118 @@ class TestProductionHeuristics:
         ]
         assert len(cross) == 0
 
-    def test_heuristics_unit_stubs(self):
-        """Suppression helpers return expected penalties."""
-        from emend.duplicate_heuristics import is_abstract_stub, is_property_wrapper
+    # The boilerplate heuristics run inside the native exact clustering
+    # (``rust/src/duplicate.rs``).  They are exercised through
+    # ``emend_core.cluster_exact_duplicates``, the entry point production uses:
+    # two members with a given canonical form are clustered and the penalty is
+    # read off the score, ``node_count * log2(max(unique_non_keywords + 1, 2))``
+    # (+20 across files) minus the penalties; a cluster whose score reaches 0
+    # is dropped.
 
+    @staticmethod
+    def _cluster(kind_seq, token_seq, node_count, *, symbol="", files=("a.py", "b.py")):
+        from emend import emend_core
+
+        subtree = {
+            "start_line": 0, "end_line": 9, "total_lines": 10, "symbol": symbol,
+            "root_kind": kind_seq[0], "node_count": node_count, "canonical_hash": "c" * 32,
+            "score": 0.0, "kind_seq": list(kind_seq), "token_seq": list(token_seq),
+        }
+        by_file: dict[str, list[dict]] = {}
+        for name in files:
+            by_file.setdefault(name, []).append(dict(subtree))
+        clusters = emend_core.cluster_exact_duplicates(list(by_file.items()), min_lines=1)
+        assert len(clusters) <= 1
+        return clusters[0] if clusters else None
+
+    @staticmethod
+    def _base_score(token_seq, node_count, *, cross_file=True):
+        import math
+
+        from emend.duplicate import _duplicate_config
+
+        unique = len(set(token_seq) - _duplicate_config("python")["keywords"])
+        return node_count * math.log2(max(unique + 1, 2)) + (20.0 if cross_file else 0.0)
+
+    def _penalty(self, kind_seq, token_seq, node_count, **kwargs):
+        cluster = self._cluster(kind_seq, token_seq, node_count, **kwargs)
+        assert cluster is not None, "penalty swallowed the whole score; raise node_count"
+        cross_file = len(set(kwargs.get("files", ("a.py", "b.py")))) > 1
+        return self._base_score(token_seq, node_count, cross_file=cross_file) - cluster["score"]
+
+    def test_heuristics_unit_stubs(self):
+        """Abstract stubs and property wrappers are penalised by the native clustering."""
         ks = ("function_definition", "block", "raise_statement", "identifier")
         ts = ("def", "handle", "raise", "NotImplementedError")
-        assert is_abstract_stub(ks, ts) >= 500.0
+        assert self._penalty(ks, ts, 2000) == pytest.approx(1000.0)
+        # At a realistic size the stub cluster is suppressed outright.
+        assert self._cluster(ks, ts, 20) is None
 
         ks2 = ("function_definition", "block", "return_statement", "attribute", "identifier", "identifier")
         ts2 = ("def", "name", "return", "self", ".", "name")
-        assert is_property_wrapper(ks2, ts2) >= 300.0
+        assert self._penalty(ks2, ts2, 2000) == pytest.approx(500.0)
+        assert self._cluster(ks2, ts2, 20) is None
+
+    def test_abstract_stub_with_real_body_not_suppressed(self):
+        """``NotImplementedError`` inside a body that also assigns is not a stub."""
+        ks = ("function_definition", "block", "assignment", "raise_statement", "identifier")
+        ts = ("def", "handle", "value", "=", "compute", "raise", "NotImplementedError")
+        assert self._penalty(ks, ts, 2000) == pytest.approx(0.0)
 
     def test_trivial_validator_isinstance_suppressed(self):
         """isinstance validators (small if-statements) must be suppressed."""
-        from emend.duplicate_heuristics import is_trivial_validator
-
         ks = ("if_statement", "call", "identifier", "raise_statement")
         ts = ("if", "isinstance", "x", "int", "raise", "TypeError")
-        assert is_trivial_validator(8, ks, ts) >= 400.0
+        assert self._base_score(ts, 8) == pytest.approx(8 * 2.321928 + 20.0)
+        assert self._cluster(ks, ts, 8) is None
+        # The penalty only applies below 12 nodes.
+        assert self._penalty(ks, ts, 12) == pytest.approx(0.0)
 
     def test_trivial_validator_non_isinstance_call_not_suppressed(self):
         """A small if-statement with a non-isinstance call must NOT be
         suppressed.  Regression: 'call' in kind_seq matched any function
         call, not just isinstance."""
-        from emend.duplicate_heuristics import is_trivial_validator
-
         ks = ("if_statement", "call", "identifier", "block", "expression_statement")
         ts = ("if", "validate", "data", "process", "data")
-        assert is_trivial_validator(8, ks, ts) == 0.0
+        assert self._penalty(ks, ts, 8) == pytest.approx(0.0)
+        assert self._cluster(ks, ts, 8)["score"] == pytest.approx(8 * 2.0 + 20.0)
+
+    def test_init_self_assignment_penalised(self):
+        """Bodies that are mostly ``self.x = x`` assignments are boilerplate."""
+        ks = ("assignment", "assignment", "assignment", "identifier")
+        ts = ("self", ".", "a", "=", "a", "b", "c")
+        assert self._penalty(ks, ts, 2000) == pytest.approx(500.0)
+        # Branching makes the body interesting again.
+        branching = ks + ("if_statement",)
+        assert self._penalty(branching, ts, 2000) == pytest.approx(0.0)
+        # So does a body where assignments are the minority (2 of 5 kinds).
+        diluted = ("assignment", "assignment", "call", "call", "identifier")
+        assert self._penalty(diluted, ts, 2000) == pytest.approx(0.0)
+
+    def test_dunder_boilerplate_penalised(self):
+        """Small ``__repr__``-style dunders are penalised by symbol name."""
+        ks = ("function_definition", "block", "return_statement", "call")
+        ts = ("def", "__repr__", "return", "repr", "value")
+        assert self._penalty(ks, ts, 2000, symbol="Foo.__repr__") == pytest.approx(400.0)
+        assert self._penalty(ks, ts, 2000, symbol="__eq__") == pytest.approx(400.0)
+        assert self._penalty(ks, ts, 2000, symbol="Foo.render") == pytest.approx(0.0)
+        with_branch = ks + ("if_statement",)
+        assert self._penalty(with_branch, ts, 2000, symbol="Foo.__repr__") == pytest.approx(0.0)
+
+    def test_tiny_same_file_fragment_suppressed(self):
+        """Fragments under 15 nodes that all live in one file are dropped."""
+        ks = ("expression_statement", "call", "identifier", "argument_list")
+        ts = ("log", "(", "alpha", "beta", "gamma", ")")
+        assert self._cluster(ks, ts, 14, files=("a.py", "a.py")) is None
+        assert self._penalty(ks, ts, 15, files=("a.py", "a.py")) == pytest.approx(0.0)
+        assert self._penalty(ks, ts, 14, files=("a.py", "b.py")) == pytest.approx(0.0)
+
+    def test_python_heuristics_do_not_apply_to_other_languages(self):
+        """The suppressions describe Python protocols; other grammars keep the cluster."""
+        ks = ("function_definition", "block", "raise_statement", "identifier")
+        ts = ("def", "handle", "raise", "NotImplementedError")
+        assert self._cluster(ks, ts, 20) is None
+        assert self._cluster(ks, ts, 20, files=("a.ts", "b.ts")) is not None
 
     def test_min_score_filters_low_clusters(self, tmp_path):
         """min_score strictly removes clusters scoring below the threshold."""
