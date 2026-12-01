@@ -1973,44 +1973,9 @@ fn evaluate(
         rules_by_pred.entry(rule.name.clone()).or_default().push(rule);
     }
 
-    // Compute stratum numbers for predicates (Bellman-Ford on dependency graph)
-    let mut stratum: FxHashMap<String, usize> = pred_names.iter().map(|n| (n.clone(), 0)).collect();
-    let max_stratum = pred_names.len().max(1);
-    for _ in 0..=max_stratum {
-        let mut changed = false;
-        for rule in &program.rules {
-            let head_has_agg = rule.head.iter().any(|c| matches!(c, HeadCol::Agg { .. }));
-            let mut deps = Vec::new();
-            collect_deps(&rule.body, false, &mut deps);
-            for (dep_name, is_neg) in deps {
-                if let Some(&dep_s) = stratum.get(&dep_name) {
-                    let req = if is_neg || head_has_agg { dep_s + 1 } else { dep_s };
-                    let cur = stratum[&rule.name];
-                    if req > cur {
-                        if req > max_stratum {
-                            return Err(format!(
-                                "unstratifiable recursion through negation/aggregation on {dep_name}"
-                            ));
-                        }
-                        stratum.insert(rule.name.clone(), req);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // Group predicates by stratum
-    let mut by_stratum: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    for name in &pred_names {
-        by_stratum.entry(stratum[name]).or_default().push(name.clone());
-    }
-
-    // Evaluate each stratum to fixpoint
-    for (_s, preds) in by_stratum {
+    // Evaluate the rules one recursive group at a time, dependencies first.
+    for group in evaluation_groups(&pred_names, &program.rules)? {
+        let preds = group.rules;
         loop {
             let mut any_added = false;
             for pred in &preds {
@@ -2064,7 +2029,8 @@ fn evaluate(
                     }
                 }
             }
-            if !any_added {
+            // A group that does not depend on itself is complete after one pass.
+            if !any_added || !group.recursive {
                 break;
             }
         }
@@ -2130,22 +2096,152 @@ fn evaluate(
     })
 }
 
-fn collect_deps(items: &[BodyItem], in_neg: bool, out: &mut Vec<(String, bool)>) {
-    for item in items {
-        match item {
-            BodyItem::Atom {
-                negated,
-                stored,
-                name,
-                ..
-            } => {
-                if !stored {
-                    out.push((name.clone(), in_neg || *negated));
-                }
+/// Rules that are evaluated together: one rule, or a set of mutually
+/// recursive ones.
+struct EvaluationGroup {
+    rules: Vec<String>,
+    /// Whether a rule of the group depends on a rule of the group.
+    recursive: bool,
+}
+
+/// The strongly connected components of a graph given as successor lists
+/// (Tarjan's algorithm, without recursion: a query can chain any number of
+/// rules).  A component comes after every component it can reach.
+fn strongly_connected(successors: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const UNSEEN: usize = usize::MAX;
+    let count = successors.len();
+    let mut index = vec![UNSEEN; count];
+    let mut lowest = vec![0usize; count];
+    let mut on_stack = vec![false; count];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut next_index = 0usize;
+
+    for root in 0..count {
+        if index[root] != UNSEEN {
+            continue;
+        }
+        // (node, position of the next successor to visit)
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        while let Some(&(node, position)) = work.last() {
+            if position == 0 {
+                index[node] = next_index;
+                lowest[node] = next_index;
+                next_index += 1;
+                stack.push(node);
+                on_stack[node] = true;
             }
-            BodyItem::Bind { .. } | BodyItem::Filter(_) => {}
+            if let Some(&next) = successors[node].get(position) {
+                work.last_mut().expect("frame").1 = position + 1;
+                if index[next] == UNSEEN {
+                    work.push((next, 0));
+                } else if on_stack[next] {
+                    lowest[node] = lowest[node].min(index[next]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                lowest[parent] = lowest[parent].min(lowest[node]);
+            }
+            if lowest[node] == index[node] {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack[member] = false;
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                components.push(component);
+            }
         }
     }
+    components
+}
+
+/// Order the rules for evaluation and reject a query that is not stratified.
+///
+/// Rules are grouped into the strongly connected components of their
+/// dependency graph, dependencies first.  A rule may not depend on its own
+/// group through a negation or an aggregation: the negated or aggregated
+/// relation has to be complete before it is read, and inside a recursive
+/// group it never is.  Deciding that on the components, not by relaxing
+/// stratum numbers a bounded number of times, rejects every such query,
+/// in whatever order its rules are written.
+fn evaluation_groups(
+    pred_names: &[String],
+    rules: &[Rule],
+) -> Result<Vec<EvaluationGroup>, String> {
+    let position: FxHashMap<&str, usize> = pred_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    // (dependent, dependency, why the dependency must be complete first)
+    let mut strict: Vec<(usize, usize, &str)> = Vec::new();
+    let mut successors: Vec<Vec<usize>> = vec![Vec::new(); pred_names.len()];
+    let mut seen: FxHashSet<(usize, usize)> = FxHashSet::default();
+    for rule in rules {
+        let head = position[rule.name.as_str()];
+        let aggregates = rule.head.iter().any(|c| matches!(c, HeadCol::Agg { .. }));
+        for item in &rule.body {
+            let BodyItem::Atom { negated, stored: false, name, .. } = item else {
+                continue;
+            };
+            let Some(&dependency) = position.get(name.as_str()) else {
+                continue; // an inline relation: a constant
+            };
+            if seen.insert((head, dependency)) {
+                successors[head].push(dependency);
+            }
+            if *negated {
+                strict.push((head, dependency, "negation"));
+            } else if aggregates {
+                strict.push((head, dependency, "aggregation"));
+            }
+        }
+    }
+
+    let components = strongly_connected(&successors);
+    let mut component_of = vec![0usize; pred_names.len()];
+    for (number, component) in components.iter().enumerate() {
+        for &member in component {
+            component_of[member] = number;
+        }
+    }
+    for (head, dependency, why) in strict {
+        if component_of[head] == component_of[dependency] {
+            let mut members: Vec<&str> = components[component_of[head]]
+                .iter()
+                .map(|&member| pred_names[member].as_str())
+                .collect();
+            members.sort_unstable();
+            return Err(format!(
+                "Query is unstratifiable: rule {} depends on {} through {why}, and both \
+                 belong to the recursive group [{}]; recursion through negation or \
+                 aggregation is not supported",
+                pred_names[head],
+                pred_names[dependency],
+                members.join(", ")
+            ));
+        }
+    }
+
+    Ok(components
+        .into_iter()
+        .map(|mut component| {
+            component.sort_unstable(); // the order the rules were written in
+            let recursive = component.len() > 1
+                || component
+                    .first()
+                    .is_some_and(|&only| successors[only].contains(&only));
+            EvaluationGroup {
+                rules: component.into_iter().map(|i| pred_names[i].clone()).collect(),
+                recursive,
+            }
+        })
+        .collect())
 }
 
 fn expr_vars(expr: &Expr, out: &mut FxHashSet<String>) {
@@ -2755,5 +2851,38 @@ mod tests {
             assert!(error.contains("conflicting heads"), "{error}");
         }
         assert!(run("v[a] <- [[1]]\nw[a] := v[a]").expect_err("no entry").contains("entry rule"));
+    }
+
+    #[test]
+    fn negative_cycle_is_rejected_in_every_rule_order() {
+        let rules = ["p1[x] := p2[x]", "p2[x] := p3[x]", "p3[x] := n[x], not p1[x]"];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let body: Vec<&str> = order.iter().map(|&i| rules[i]).collect();
+            let query = format!("n[x] <- [[1], [2]]\n{}\n?[x] := p3[x]", body.join("\n"));
+            let error = run(&query).expect_err("unstratifiable");
+            assert!(error.contains("unstratifiable"), "{order:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn stratified_negation_and_recursion_are_evaluated() {
+        let query = "e[a, b] <- [[1, 2], [2, 3], [3, 4], [5, 6]]\nblocked[a] <- [[3]]\n\
+                     open[a, b] := e[a, b], not blocked[a]\n\
+                     r[a, b] := open[a, b]\nr[a, c] := r[a, b], open[b, c]\n\
+                     ?[b] := r[1, b]";
+        assert_eq!(run(query).expect("stratified"), int_rows(&[2, 3]));
+    }
+
+    #[test]
+    fn components_of_a_long_chain_need_no_recursion() {
+        let count = 200_000;
+        let mut successors: Vec<Vec<usize>> = (0..count).map(|i| vec![(i + 1) % count]).collect();
+        assert_eq!(strongly_connected(&successors).len(), 1);
+        successors[count - 1].clear();
+        let components = strongly_connected(&successors);
+        assert_eq!(components.len(), count);
+        // Dependencies first: the end of the chain is emitted before its start.
+        assert_eq!(components[0], vec![count - 1]);
+        assert_eq!(components[count - 1], vec![0]);
     }
 }

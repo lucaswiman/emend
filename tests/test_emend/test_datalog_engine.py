@@ -304,3 +304,54 @@ class TestUnknownFunctions:
 
     def test_unknown_order_column(self, db):
         rejected(db, A123 + "?[x] := a[x] :order y", match="y")
+
+
+class TestStratification:
+    CYCLE = ["p1[x] := p2[x]", "p2[x] := p3[x]", "p3[x] := n[x], not p1[x]"]
+
+    @pytest.mark.parametrize("order", [[0, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0]])
+    def test_negative_cycle_is_rejected_in_any_rule_order(self, db, order):
+        rules = "\n".join(self.CYCLE[i] for i in order)
+        rejected(db, "n[x] <- [[1], [2], [3]]\n" + rules + "\n?[x] := p3[x]",
+                 match="unstratifiable")
+
+    def test_longer_negative_cycle_is_rejected(self, db):
+        rules = "\n".join(f"p{i}[x] := p{i + 1}[x]" for i in range(1, 9))
+        rejected(db, "n[x] <- [[1]]\n" + rules + "\np9[x] := n[x], not p1[x]\n?[x] := p1[x]",
+                 match="unstratifiable")
+
+    def test_self_negation_is_rejected(self, db):
+        rejected(db, "n[x] <- [[1]]\np[x] := n[x], not p[x]\n?[x] := p[x]", match="unstratifiable")
+
+    def test_aggregation_cycle_is_rejected(self, db):
+        query = ("v[a] <- [[1], [2]]\nn[a] := v[a]\nm[count(a)] := n[a]\n"
+                 "n[a] := m[a]\n?[a] := n[a]")
+        rejected(db, query, match="unstratifiable")
+
+    def test_negation_below_recursion_is_evaluated(self, db):
+        query = ("e[a, b] <- [[1, 2], [2, 3], [3, 4], [4, 1], [5, 6]]\nblocked[a] <- [[3]]\n"
+                 "open[a, b] := e[a, b], not blocked[a]\n"
+                 "r[a, b] := open[a, b]\nr[a, c] := r[a, b], open[b, c]\n"
+                 "?[b] := r[1, b]")
+        assert rows(db, query) == [[2], [3]]
+
+    def test_mutual_and_nonlinear_recursion(self, db):
+        query = ("e[a, b] <- [[1, 2], [2, 3], [3, 4]]\n"
+                 "ev[x] := e[x, _], x == 1\nev[x] := od[y], e[y, x]\nod[x] := ev[y], e[y, x]\n"
+                 "?[x] := ev[x]")
+        assert rows(db, query) == [[1], [3]]
+        query = ("e[a, b] <- [[1, 2], [2, 3], [3, 4], [4, 1], [5, 5]]\n"
+                 "r[a, b] := e[a, b]\nr[a, c] := r[a, b], r[b, c]\n?[b] := r[1, b]")
+        assert rows(db, query) == [[1], [2], [3], [4]]
+
+    def test_aggregate_over_a_recursive_relation(self, db):
+        query = ("v[a] <- [[1], [2]]\nn[a] := v[a]\nn[a] := n[b], a = b + 1, a < 6\n"
+                 "?[count(a)] := n[a]")
+        assert rows(db, query) == [[5]]
+
+    def test_long_alternating_negation_chain(self, db):
+        depth = 3_000
+        rules = "\n".join(f"p{i}[x] := n[x], not p{i - 1}[x]" for i in range(1, depth + 1))
+        program = "n[x] <- [[1]]\np0[x] := n[x], x > 5\n" + rules
+        assert rows(db, program + f"\n?[x] := p{depth}[x]") == []
+        assert rows(db, program + f"\n?[x] := p{depth - 1}[x]") == [[1]]
