@@ -16,7 +16,8 @@ use crate::matcher::{
 };
 use crate::pattern::parse_by_extension;
 use crate::scope::{config_for_ext, LanguageConfig, ScopeResolver};
-use crate::syntax::{replace_pattern_metavars_rs, ParsedMetaVar};
+use crate::symbols::{collect_symbols_from_source, get_symbol_component_range_rs, RustSymbol};
+use crate::syntax::{replace_pattern_metavars_rs, ParsedMetaVar, ParsedSelector};
 use crate::transform::FileTransform;
 
 // ---------------------------------------------------------------------------
@@ -1228,6 +1229,188 @@ pub fn rename_symbol_in_project_rs(
     }
 
     Ok(diffs)
+}
+
+// ---------------------------------------------------------------------------
+// Exact selector resolution (`file.py::Class.method[component][accessor]`)
+// ---------------------------------------------------------------------------
+
+/// Resolve `symbol_path` to exactly the definition it names.
+///
+/// The path is rooted at module level and every segment must match, so
+/// `["K", "p"]` is the `p` defined directly in `K`, never `K` itself and never
+/// another `p`. Returns `None` when no such definition exists.
+pub fn resolve_symbol_rs(source: &str, symbol_path: &[String], ext: &str) -> Option<RustSymbol> {
+    let mut level = collect_symbols_from_source(source, usize::MAX, &None, ext);
+    let mut found = None;
+    for name in symbol_path {
+        let next = level
+            .into_iter()
+            .find(|s| s.kind != "reference" && s.name == *name)?;
+        level = next.children.clone();
+        found = Some(next);
+    }
+    found
+}
+
+fn symbol_not_found(symbol_path: &[String], file_path: &str) -> String {
+    format!("Symbol {} not found in {file_path}", symbol_path.join("."))
+}
+
+/// Resolve a selector's symbol or explain that it does not exist.
+pub fn require_symbol_rs(
+    source: &str,
+    symbol_path: &[String],
+    ext: &str,
+    file_path: &str,
+) -> Result<RustSymbol, String> {
+    resolve_symbol_rs(source, symbol_path, ext)
+        .ok_or_else(|| symbol_not_found(symbol_path, file_path))
+}
+
+fn symbol_byte_range(sym: &RustSymbol) -> Result<(usize, usize), String> {
+    match (sym.start_byte, sym.end_byte) {
+        (Some(s), Some(e)) if s <= e => Ok((s, e)),
+        _ => Err(format!("Symbol {} has no source range", sym.name)),
+    }
+}
+
+/// Byte ranges of string literals in `source`, whose contents must not be re-indented.
+fn string_literal_ranges(source: &str, ext: &str) -> Vec<(usize, usize)> {
+    let Some(tree) = parse_by_extension(source, ext) else {
+        return Vec::new();
+    };
+    let string_kind = config_for_ext(ext).pattern_matching.string.as_str();
+    let mut ranges = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == string_kind {
+            ranges.push((node.start_byte(), node.end_byte()));
+            continue;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    ranges
+}
+
+/// The source of a symbol (decorators included) with its own indentation
+/// removed from every line, as `emend find file.py::Sym --output code` prints
+/// it. Lines inside string literals keep their text.
+pub fn symbol_source_rs(source: &str, sym: &RustSymbol, ext: &str) -> Result<String, String> {
+    let (start, end) = symbol_byte_range(sym)?;
+    let bytes = source.as_bytes();
+    let line_start = bytes[..start]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let prefix = &source[line_start..start];
+    let mut code = String::with_capacity(end - start + 1);
+    if prefix.trim().is_empty() && !prefix.is_empty() {
+        let protected = string_literal_ranges(source, ext);
+        let mut pos = start;
+        while pos < end {
+            let line_end = bytes[pos..end]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(end, |i| pos + i + 1);
+            let inside_string = protected.iter().any(|&(s, e)| s < pos && pos < e);
+            let line = &source[pos..line_end];
+            if pos != start && !inside_string {
+                code.push_str(line.strip_prefix(prefix).unwrap_or(line));
+            } else {
+                code.push_str(line);
+            }
+            pos = line_end;
+        }
+    } else {
+        code.push_str(&source[start..end]);
+    }
+    if !code.ends_with('\n') {
+        code.push('\n');
+    }
+    Ok(code)
+}
+
+/// The range to delete when removing a symbol: the symbol itself, widened to
+/// whole lines when nothing else shares its first and last line.
+pub fn symbol_removal_range_rs(source: &str, sym: &RustSymbol) -> Result<(usize, usize), String> {
+    let (start, end) = symbol_byte_range(sym)?;
+    let bytes = source.as_bytes();
+    let line_start = bytes[..start]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line_end = bytes[end..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |i| end + i + 1);
+    if source[line_start..start].trim().is_empty() && source[end..line_end].trim().is_empty() {
+        Ok((line_start, line_end))
+    } else {
+        Ok((start, end))
+    }
+}
+
+/// Explain why a component could not be located (mirrors the Python CLI).
+fn component_not_found(source: &str, sel: &ParsedSelector, ext: &str) -> String {
+    let component = sel.component.as_deref().unwrap_or("");
+    let Some(sym) = resolve_symbol_rs(source, &sel.symbol_path, ext) else {
+        return symbol_not_found(&sel.symbol_path, &sel.file_path);
+    };
+    let is_function = matches!(
+        sym.kind.as_str(),
+        "function" | "async_function" | "method" | "async_method"
+    );
+    if sym.kind == "class" && matches!(component, "params" | "returns") {
+        return format!("Component '{component}' not valid for ClassDef");
+    }
+    if is_function && component == "bases" {
+        return format!("Component '{component}' not valid for FunctionDef");
+    }
+    format!(
+        "Component '{component}' not found or not valid for symbol {}",
+        sel.symbol_path.join(".")
+    )
+}
+
+/// Byte range of the selector's component, or an error naming what is missing.
+pub fn require_component_range_rs(
+    source: &str,
+    sel: &ParsedSelector,
+    ext: &str,
+) -> Result<(usize, usize), String> {
+    let component = sel
+        .component
+        .as_deref()
+        .ok_or_else(|| "selector has no [component]".to_string())?;
+    if sel.symbol_path.is_empty() {
+        return Err(format!("Component '{component}' requires a symbol path"));
+    }
+    // The range lookup walks definitions only; make sure the path names one.
+    require_symbol_rs(source, &sel.symbol_path, ext, &sel.file_path)?;
+    get_symbol_component_range_rs(source, &sel.symbol_path, component, sel.accessor.as_ref(), ext)?
+        .ok_or_else(|| component_not_found(source, sel, ext))
+}
+
+/// The text of a selector's component, as `emend find file.py::Sym[comp]` prints it.
+pub fn component_text_rs(source: &str, sel: &ParsedSelector, ext: &str) -> Result<String, String> {
+    let (start, end) = require_component_range_rs(source, sel, ext)?;
+    let component = sel.component.as_deref().unwrap_or("");
+    if component == "returns" && start == end {
+        return Err(format!(
+            "Function {} has no return annotation",
+            sel.symbol_path.join(".")
+        ));
+    }
+    let raw = source
+        .get(start..end)
+        .ok_or_else(|| "component range is not on a character boundary".to_string())?;
+    Ok(match component {
+        "returns" => raw.trim().trim_start_matches("->").trim().to_string(),
+        "body" => raw.trim_matches('\n').trim_end().to_string(),
+        _ => raw.trim().to_string(),
+    })
 }
 
 #[cfg(test)]

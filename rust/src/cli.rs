@@ -16,8 +16,9 @@ use crate::editor_server::{run_editor_server_rs, NativeEditorEngine};
 use crate::fact_db::NativeFactDb;
 use crate::mcp::{mcp_tools_schema, run_mcp_server_rs};
 use crate::refactor::{
-    find_pattern_in_files_rs, rename_symbol_in_project_rs, replace_pattern_in_files_rs,
-    unified_diff_rs,
+    component_text_rs, find_pattern_in_files_rs, rename_symbol_in_project_rs,
+    replace_pattern_in_files_rs, require_component_range_rs, require_symbol_rs,
+    symbol_removal_range_rs, symbol_source_rs, unified_diff_rs,
 };
 use crate::rules_config::{
     load_rules_doc_rs, path_matches_glob_rs, IdentifierMappingRs, MappingsFileRs, ModuleMappingRs,
@@ -26,7 +27,7 @@ use crate::store::{
     cache_dir_for, collect_source_files_rs, collect_target_files_rs, find_project_root_rs,
     index_symbols_to_parse_db,
 };
-use crate::symbols::{collect_symbols_from_source, get_symbol_component_range_rs, RustSymbol};
+use crate::symbols::{collect_symbols_from_source, RustSymbol};
 use crate::syntax::parse_extended_selector_rs;
 use crate::type_oracle::{detect_type_engine_rs, infer_file_types_rs};
 
@@ -517,16 +518,7 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
             .and_then(|e| e.to_str())
             .unwrap_or("py");
         if let Some(ref comp) = sel.component {
-            let range = get_symbol_component_range_rs(
-                &content,
-                &sel.symbol_path,
-                comp,
-                sel.accessor.as_ref(),
-                ext,
-            )?;
-            let text = range
-                .map(|(s, e)| content.get(s..e).unwrap_or("").to_string())
-                .unwrap_or_default();
+            let text = component_text_rs(&content, &sel, ext)?;
             if is_json {
                 println!(
                     "{}",
@@ -543,16 +535,17 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
             }
             return Ok(0);
         }
-        let syms = collect_symbols_from_source(&content, usize::MAX, &Some(sel.symbol_path.clone()), ext);
+        // `file.py::` (no symbol) lists the file; otherwise exactly one symbol.
+        let syms = if sel.symbol_path.is_empty() {
+            collect_symbols_from_source(&content, usize::MAX, &None, ext)
+        } else {
+            vec![require_symbol_rs(&content, &sel.symbol_path, ext, &sel.file_path)?]
+        };
         if is_json {
             println!("{}", serde_json::to_string_pretty(&syms).unwrap_or_default());
         } else if args.output == "code" {
             for s in &syms {
-                if let (Some(sb), Some(eb)) = (s.start_byte, s.end_byte) {
-                    if let Some(snippet) = content.get(sb..eb) {
-                        println!("{snippet}");
-                    }
-                }
+                print!("{}", symbol_source_rs(&content, s, ext)?);
             }
         } else {
             print_symbols_tree(&sel.file_path, &syms, 0, args.depth.unwrap_or(usize::MAX));
@@ -657,23 +650,20 @@ fn run_selector_edit(
         .and_then(|e| e.to_str())
         .unwrap_or("py");
 
-    let (sb, eb) = if let Some(ref comp) = sel.component {
-        get_symbol_component_range_rs(
-            &content,
-            &sel.symbol_path,
-            comp,
-            sel.accessor.as_ref(),
-            ext,
-        )?
-        .ok_or_else(|| format!("component '{comp}' not found for selector '{selector}'"))?
+    let (sb, eb) = if sel.component.is_some() {
+        require_component_range_rs(&content, &sel, ext)?
     } else {
-        let syms = collect_symbols_from_source(&content, usize::MAX, &Some(sel.symbol_path.clone()), ext);
-        let first = syms
-            .first()
-            .ok_or_else(|| format!("symbol not found for selector '{selector}'"))?;
-        match (first.start_byte, first.end_byte) {
-            (Some(s), Some(e)) => (s, e),
-            _ => return Err(format!("missing byte range for selector '{selector}'")),
+        if sel.symbol_path.is_empty() {
+            return Err(format!("selector '{selector}' must name a symbol (file.py::Symbol)"));
+        }
+        let sym = require_symbol_rs(&content, &sel.symbol_path, ext, &sel.file_path)?;
+        if new_value.is_none() {
+            symbol_removal_range_rs(&content, &sym)?
+        } else {
+            match (sym.start_byte, sym.end_byte) {
+                (Some(s), Some(e)) => (s, e),
+                _ => return Err(format!("missing byte range for selector '{selector}'")),
+            }
         }
     };
 

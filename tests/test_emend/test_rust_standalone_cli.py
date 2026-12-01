@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -41,6 +43,66 @@ def _run(args: list[str], cwd: Path, input_text: str | None = None) -> subproces
         text=True,
         timeout=30,
     )
+
+
+def _py(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run the Python CLI (the reference implementation) with the same arguments."""
+    return subprocess.run(
+        [sys.executable, "-c", "from emend.cli import main; main()", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def _project(root: Path, files: dict[str, str]) -> Path:
+    """Create a project with a real project marker (pyproject.toml) and `files`."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text('[project]\nname = "fixture"\n', encoding="utf-8")
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+def _apply_both(
+    tmp_path: Path,
+    files: dict[str, str],
+    rust_args: list[str],
+    py_args: list[str] | None = None,
+) -> tuple[Path, Path, subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
+    """Run one command through both CLIs on identical copies of a project."""
+    rust_root = _project(tmp_path / "rust" / "proj", files)
+    py_root = _project(tmp_path / "python" / "proj", files)
+    rust = _run(rust_args, rust_root)
+    py = _py(py_args if py_args is not None else rust_args, py_root)
+    return rust_root, py_root, rust, py
+
+
+NESTED = '''import functools
+
+
+@functools.lru_cache(maxsize=None)
+def cached(a, b=2):
+    """Doc."""
+    return a + b
+
+
+class K(Base):
+    @property
+    def p(self):
+        return 1
+
+    def q(self, x):
+        y = x
+        return y
+
+
+def tail():
+    return 0
+'''
 
 
 @pytest.fixture
@@ -336,3 +398,57 @@ def test_editor_server_and_mcp_stdio(sample_project: Path) -> None:
     assert search_payload["count"] == 1
     facts_payload = json.loads(mcp_lines[3]["result"]["content"][0]["text"])
     assert any(r[0] == "helper" for r in facts_payload["rows"])
+
+
+# ---------------------------------------------------------------------------
+# Selector resolution: a nested selector names exactly that symbol
+# ---------------------------------------------------------------------------
+
+
+def test_edit_rm_nested_symbol_removes_only_that_symbol(tmp_path: Path) -> None:
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, {"m.py": NESTED}, ["edit", "rm", "m.py::K.p", "--apply"],
+    )
+    assert rust.returncode == 0, rust.stderr
+    assert py.returncode == 0, py.stderr
+    after = (rust_root / "m.py").read_text(encoding="utf-8")
+    assert "class K(Base):" in after
+    assert "def q(self, x):" in after
+    assert "def p(self):" not in after
+    assert after == (py_root / "m.py").read_text(encoding="utf-8")
+
+
+def test_find_nested_symbol_prints_that_symbol(tmp_path: Path) -> None:
+    rust_root, _py_root, rust, py = _apply_both(
+        tmp_path,
+        {"m.py": NESTED},
+        ["find", "m.py::K.q", "--output", "code"],
+    )
+    assert rust.returncode == 0, rust.stderr
+    assert rust.stdout == py.stdout == "def q(self, x):\n    y = x\n    return y\n"
+
+    res = _run(["find", "m.py::K.q", "--json"], rust_root)
+    assert res.returncode == 0, res.stderr
+    assert [s["name"] for s in json.loads(res.stdout)] == ["q"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["find", "m.py::nosuch"],
+        ["find", "m.py::K.nosuch"],
+        ["find", "m.py::nosuch[body]"],
+        ["find", "m.py::tail[returns]"],
+        ["edit", "rm", "m.py::nosuch", "--apply"],
+        ["edit", "rm", "m.py::K.nosuch", "--apply"],
+        ["edit", "set", "m.py::nosuch[body]", "pass", "--apply"],
+        ["edit", "add", "m.py::nosuch[params]", "z", "--apply"],
+    ],
+)
+def test_unknown_symbol_is_an_error_not_an_empty_success(tmp_path: Path, args: list[str]) -> None:
+    root = _project(tmp_path, {"m.py": NESTED})
+    res = _run(args, root)
+    assert res.returncode != 0, res.stdout
+    assert res.stdout == ""
+    assert "error" in res.stderr.lower()
+    assert (root / "m.py").read_text(encoding="utf-8") == NESTED
