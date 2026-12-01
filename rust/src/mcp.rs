@@ -372,11 +372,12 @@ fn dispatch_tool_call(
         "mappings" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("search");
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let store = MappingsFileRs::load(&root);
+            let store = MappingsFileRs::load(&root)?;
             match action {
                 "lookup" => Ok(json!({ "items": store.lookup(query) })),
-                "list_modules" => Ok(json!({ "modules": store.module_mappings })),
-                _ => Ok(json!({ "items": store.search(query) })),
+                "list_modules" => Ok(json!({ "modules": store.module_mappings() })),
+                "search" => Ok(json!({ "items": store.search(query) })),
+                other => Err(format!("unknown mappings action: {other}")),
             }
         }
         other => Err(format!("unknown MCP tool: {other}")),

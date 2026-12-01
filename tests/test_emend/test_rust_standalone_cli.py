@@ -763,3 +763,111 @@ def test_component_edit_refuses_instead_of_damaging(tmp_path: Path, edit: list[s
     assert res.stdout == ""
     assert "error" in res.stderr.lower()
     assert (root / "m.py").read_text(encoding="utf-8") == COMPONENTS
+
+
+# ---------------------------------------------------------------------------
+# .emend/mappings.yaml is shared with the Python CLI
+# ---------------------------------------------------------------------------
+
+
+def _python_written_mappings(root: Path) -> Path:
+    for args in (
+        ["map", "add", "svc-a", "users.create", "svc-b", "POST /users", "--evidence", "seen in logs"],
+        ["map", "add", "svc-a", "users.delete", "svc-b", "DELETE /users"],
+        ["map", "add-module", "payments", "--repo", "org/payments", "--path", "../payments"],
+    ):
+        res = _py(args, root)
+        assert res.returncode == 0, res.stderr
+    path = root / ".emend" / "mappings.yaml"
+    # Content this tool does not know about must survive a rewrite.
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + "team_notes:\n  owner: platform\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_map_add_keeps_python_written_mappings(tmp_path: Path) -> None:
+    import yaml
+
+    root = _project(tmp_path, {"a.py": "x = 1\n"})
+    path = _python_written_mappings(root)
+
+    res = _run(["map", "lookup", "users.create", "--json"], root)
+    assert res.returncode == 0, res.stderr
+    hits = json.loads(res.stdout)
+    assert [(h["target_identifier"], h["evidence"]) for h in hits] == [("POST /users", "seen in logs")]
+
+    res = _run(["map", "add", "orders.place", "POST /orders", "--relationship", "calls"], root)
+    assert res.returncode == 0, res.stderr
+    res = _run(["map", "add-module", "billing", "org/billing", "src"], root)
+    assert res.returncode == 0, res.stderr
+
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert list(data) == ["identifier_mappings", "module_mappings", "team_notes"]
+    assert [m["source_identifier"] for m in data["identifier_mappings"]] == [
+        "users.create", "users.delete", "orders.place",
+    ]
+    assert data["identifier_mappings"][0]["evidence"] == "seen in logs"
+    assert data["identifier_mappings"][2]["relationship"] == "calls"
+    assert data["module_mappings"] == [
+        {"module_prefix": "payments", "repo": "org/payments", "path": "../payments"},
+        {"module_prefix": "billing", "repo": "org/billing", "subpath": "src"},
+    ]
+    assert data["team_notes"] == {"owner": "platform"}
+
+    # Each CLI sees what the other wrote.
+    for identifier, target in (("users.create", "POST /users"), ("orders.place", "POST /orders")):
+        py = _py(["map", "lookup", identifier], root)
+        assert py.returncode == 0, py.stderr
+        assert target in py.stdout
+    res = _run(["map", "list-modules", "--json"], root)
+    assert [(m["module_prefix"], m["local_path"]) for m in json.loads(res.stdout)] == [
+        ("payments", "../payments"), ("billing", ""),
+    ]
+
+
+def test_map_rm_removes_only_the_match_and_never_rewrites_without_one(tmp_path: Path) -> None:
+    import yaml
+
+    root = _project(tmp_path, {"a.py": "x = 1\n"})
+    path = _python_written_mappings(root)
+    before = path.read_bytes()
+
+    for args in (["map", "rm", "no.such.identifier"], ["map", "rm-module", "nosuch"]):
+        res = _run(args, root)
+        assert res.returncode == 1
+        assert path.read_bytes() == before
+
+    res = _run(["map", "rm", "users.create"], root)
+    assert res.returncode == 0, res.stderr
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert [m["source_identifier"] for m in data["identifier_mappings"]] == ["users.delete"]
+    assert data["module_mappings"][0]["module_prefix"] == "payments"
+    assert data["team_notes"] == {"owner": "platform"}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "identifier_mappings: [unclosed\n",
+        "- a\n- list\n",
+        "identifier_mappings: not-a-list\n",
+    ],
+)
+def test_map_never_rewrites_a_file_it_could_not_load(tmp_path: Path, content: str) -> None:
+    root = _project(tmp_path, {"a.py": "x = 1\n"})
+    path = root / ".emend" / "mappings.yaml"
+    path.parent.mkdir()
+    path.write_text(content, encoding="utf-8")
+    for args in (
+        ["map", "add", "a.b", "c.d"],
+        ["map", "add-module", "pkg", "org/repo", "src"],
+        ["map", "rm", "a.b"],
+        ["map", "lookup", "a.b"],
+    ):
+        res = _run(args, root)
+        assert res.returncode != 0, args
+        assert "error" in res.stderr.lower()
+        assert path.read_text(encoding="utf-8") == content

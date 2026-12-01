@@ -1393,6 +1393,19 @@ fn run_check(args: CheckArgs) -> Result<i32, String> {
     Ok(if violations.is_empty() { 0 } else { 1 })
 }
 
+fn print_mappings(hits: &[IdentifierMappingRs], as_json: bool) {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(hits).unwrap_or_default());
+    } else {
+        for m in hits {
+            println!(
+                "{} -> {} [{}]",
+                m.source_identifier, m.target_identifier, m.relationship
+            );
+        }
+    }
+}
+
 fn run_map(sub: MapSub) -> Result<i32, String> {
     match sub {
         MapSub::Add {
@@ -1403,8 +1416,8 @@ fn run_map(sub: MapSub) -> Result<i32, String> {
             project,
         } => {
             let root = project_root_from(project.as_deref());
-            let mut store = MappingsFileRs::load(&root);
-            store.mappings.push(IdentifierMappingRs {
+            let mut store = MappingsFileRs::load(&root)?;
+            store.add_mapping(&IdentifierMappingRs {
                 source_project: root
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -1414,11 +1427,9 @@ fn run_map(sub: MapSub) -> Result<i32, String> {
                 target_project: target_repo.unwrap_or_default(),
                 target_identifier: target,
                 relationship,
-                confidence: 1.0,
-                provenance: "manual".to_string(),
                 ..Default::default()
             });
-            store.save(&root)?;
+            store.save()?;
             Ok(0)
         }
         MapSub::AddModule {
@@ -1428,15 +1439,14 @@ fn run_map(sub: MapSub) -> Result<i32, String> {
             project,
         } => {
             let root = project_root_from(project.as_deref());
-            let mut store = MappingsFileRs::load(&root);
-            store.module_mappings.push(ModuleMappingRs {
+            let mut store = MappingsFileRs::load(&root)?;
+            store.add_module_mapping(&ModuleMappingRs {
                 module_prefix: source_prefix,
                 repo: target_repo,
                 subpath: target_prefix,
-                provenance: "manual".to_string(),
                 ..Default::default()
             });
-            store.save(&root)?;
+            store.save()?;
             Ok(0)
         }
         MapSub::Lookup {
@@ -1445,18 +1455,8 @@ fn run_map(sub: MapSub) -> Result<i32, String> {
             json: as_json,
         } => {
             let root = project_root_from(project.as_deref());
-            let store = MappingsFileRs::load(&root);
-            let hits = store.lookup(&query);
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&hits).unwrap_or_default());
-            } else {
-                for m in hits {
-                    println!(
-                        "{} -> {} [{}]",
-                        m.source_identifier, m.target_identifier, m.relationship
-                    );
-                }
-            }
+            let store = MappingsFileRs::load(&root)?;
+            print_mappings(&store.lookup(&query), as_json);
             Ok(0)
         }
         MapSub::Search {
@@ -1465,18 +1465,8 @@ fn run_map(sub: MapSub) -> Result<i32, String> {
             json: as_json,
         } => {
             let root = project_root_from(project.as_deref());
-            let store = MappingsFileRs::load(&root);
-            let hits = store.search(&query);
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&hits).unwrap_or_default());
-            } else {
-                for m in hits {
-                    println!(
-                        "{} -> {} [{}]",
-                        m.source_identifier, m.target_identifier, m.relationship
-                    );
-                }
-            }
+            let store = MappingsFileRs::load(&root)?;
+            print_mappings(&store.search(&query), as_json);
             Ok(0)
         }
         MapSub::Rm {
@@ -1485,17 +1475,13 @@ fn run_map(sub: MapSub) -> Result<i32, String> {
             project,
         } => {
             let root = project_root_from(project.as_deref());
-            let mut store = MappingsFileRs::load(&root);
-            store.mappings.retain(|m| {
-                if m.source_identifier != source {
-                    return true;
-                }
-                if let Some(ref t) = target {
-                    return m.target_identifier != *t;
-                }
-                false
-            });
-            store.save(&root)?;
+            let mut store = MappingsFileRs::load(&root)?;
+            if store.remove_mappings(&source, target.as_deref()) == 0 {
+                // Nothing matched: leave the file exactly as it is.
+                eprintln!("No mappings found for '{source}'.");
+                return Ok(1);
+            }
+            store.save()?;
             Ok(0)
         }
         MapSub::RmModule {
@@ -1504,17 +1490,12 @@ fn run_map(sub: MapSub) -> Result<i32, String> {
             project,
         } => {
             let root = project_root_from(project.as_deref());
-            let mut store = MappingsFileRs::load(&root);
-            store.module_mappings.retain(|m| {
-                if m.module_prefix != source_prefix {
-                    return true;
-                }
-                if let Some(ref r) = target_repo {
-                    return m.repo != *r;
-                }
-                false
-            });
-            store.save(&root)?;
+            let mut store = MappingsFileRs::load(&root)?;
+            if store.remove_module_mappings(&source_prefix, target_repo.as_deref()) == 0 {
+                eprintln!("Module mapping '{source_prefix}' not found.");
+                return Ok(1);
+            }
+            store.save()?;
             Ok(0)
         }
         MapSub::ListModules {
@@ -1522,14 +1503,11 @@ fn run_map(sub: MapSub) -> Result<i32, String> {
             json: as_json,
         } => {
             let root = project_root_from(project.as_deref());
-            let store = MappingsFileRs::load(&root);
+            let modules = MappingsFileRs::load(&root)?.module_mappings();
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&store.module_mappings).unwrap_or_default()
-                );
+                println!("{}", serde_json::to_string_pretty(&modules).unwrap_or_default());
             } else {
-                for m in &store.module_mappings {
+                for m in &modules {
                     println!("{} -> {}:{}", m.module_prefix, m.repo, m.subpath);
                 }
             }

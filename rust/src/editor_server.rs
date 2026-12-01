@@ -463,13 +463,13 @@ impl NativeEditorEngine {
             }
             "mapping_lookup" => {
                 let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let store = MappingsFileRs::load(&self.project_root);
+                let store = MappingsFileRs::load(&self.project_root)?;
                 let items = store.lookup(query);
                 Ok(json!({ "items": items }))
             }
             "mapping_search" => {
                 let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let store = MappingsFileRs::load(&self.project_root);
+                let store = MappingsFileRs::load(&self.project_root)?;
                 let items = store.search(query);
                 Ok(json!({ "items": items }))
             }

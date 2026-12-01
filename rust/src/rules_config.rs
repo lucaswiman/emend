@@ -380,60 +380,190 @@ pub fn load_rules_doc_rs(path: &Path) -> Result<CompiledRulesDocRs, String> {
 // ---------------------------------------------------------------------------
 // MappingStore (`.emend/mappings.yaml`) for standalone CLI
 // ---------------------------------------------------------------------------
+//
+// The file belongs to the user and is shared with the Python CLI
+// (`knowledge.py::MappingStore`), so this store keeps the parsed document and
+// edits only the two lists it understands: `identifier_mappings` and
+// `module_mappings`. Other keys, unknown fields of an entry and the order of
+// everything survive a rewrite. A file that cannot be read or parsed is never
+// rewritten.
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+const IDENTIFIER_MAPPINGS_KEY: &str = "identifier_mappings";
+const MODULE_MAPPINGS_KEY: &str = "module_mappings";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentifierMappingRs {
     pub source_project: String,
     pub source_identifier: String,
-    #[serde(default)]
     pub source_kind: String,
-    #[serde(default)]
     pub target_project: String,
-    #[serde(default)]
     pub target_identifier: String,
-    #[serde(default)]
     pub target_kind: String,
-    #[serde(default = "default_relationship")]
     pub relationship: String,
-    #[serde(default = "default_confidence")]
     pub confidence: f64,
-    #[serde(default = "default_provenance")]
     pub provenance: String,
-    #[serde(default)]
     pub evidence: String,
+    pub metadata: serde_json::Value,
 }
 
-fn default_relationship() -> String {
-    "equivalent".to_string()
-}
-fn default_confidence() -> f64 {
-    1.0
-}
-fn default_provenance() -> String {
-    "manual".to_string()
+impl Default for IdentifierMappingRs {
+    fn default() -> Self {
+        Self {
+            source_project: String::new(),
+            source_identifier: String::new(),
+            source_kind: String::new(),
+            target_project: String::new(),
+            target_identifier: String::new(),
+            target_kind: String::new(),
+            relationship: "equivalent".to_string(),
+            confidence: 1.0,
+            provenance: "manual".to_string(),
+            evidence: String::new(),
+            metadata: serde_json::Value::Object(serde_json::Map::new()),
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleMappingRs {
     pub module_prefix: String,
-    #[serde(default)]
     pub repo: String,
-    #[serde(default)]
     pub local_path: String,
-    #[serde(default)]
     pub branch: String,
-    #[serde(default)]
     pub subpath: String,
-    #[serde(default = "default_provenance")]
     pub provenance: String,
+    pub metadata: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl Default for ModuleMappingRs {
+    fn default() -> Self {
+        Self {
+            module_prefix: String::new(),
+            repo: String::new(),
+            local_path: String::new(),
+            branch: String::new(),
+            subpath: String::new(),
+            provenance: "manual".to_string(),
+            metadata: serde_json::Value::Object(serde_json::Map::new()),
+        }
+    }
+}
+
+fn ykey(name: &str) -> Yaml {
+    Yaml::String(name.to_string())
+}
+
+fn ystr(entry: &yaml_rust2::yaml::Hash, name: &str) -> Option<String> {
+    match entry.get(&ykey(name))? {
+        Yaml::String(s) => Some(s.clone()),
+        Yaml::Integer(i) => Some(i.to_string()),
+        Yaml::Real(r) => Some(r.clone()),
+        Yaml::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn yaml_metadata(entry: &yaml_rust2::yaml::Hash) -> serde_json::Value {
+    match entry.get(&ykey("metadata")) {
+        Some(value @ Yaml::Hash(_)) => yaml_to_json(value),
+        _ => serde_json::Value::Object(serde_json::Map::new()),
+    }
+}
+
+fn identifier_mapping_from_yaml(entry: &yaml_rust2::yaml::Hash) -> IdentifierMappingRs {
+    let defaults = IdentifierMappingRs::default();
+    IdentifierMappingRs {
+        source_project: ystr(entry, "source_project").unwrap_or_default(),
+        source_identifier: ystr(entry, "source_identifier").unwrap_or_default(),
+        source_kind: ystr(entry, "source_kind").unwrap_or_default(),
+        target_project: ystr(entry, "target_project").unwrap_or_default(),
+        target_identifier: ystr(entry, "target_identifier").unwrap_or_default(),
+        target_kind: ystr(entry, "target_kind").unwrap_or_default(),
+        relationship: ystr(entry, "relationship").unwrap_or(defaults.relationship),
+        confidence: match entry.get(&ykey("confidence")) {
+            Some(Yaml::Real(r)) => r.parse().unwrap_or(defaults.confidence),
+            Some(Yaml::Integer(i)) => *i as f64,
+            _ => defaults.confidence,
+        },
+        provenance: ystr(entry, "provenance").unwrap_or(defaults.provenance),
+        evidence: ystr(entry, "evidence").unwrap_or_default(),
+        metadata: yaml_metadata(entry),
+    }
+}
+
+fn module_mapping_from_yaml(entry: &yaml_rust2::yaml::Hash) -> ModuleMappingRs {
+    ModuleMappingRs {
+        module_prefix: ystr(entry, "module_prefix").unwrap_or_default(),
+        repo: ystr(entry, "repo").unwrap_or_default(),
+        local_path: ystr(entry, "path")
+            .or_else(|| ystr(entry, "local_path"))
+            .unwrap_or_default(),
+        branch: ystr(entry, "branch").unwrap_or_default(),
+        subpath: ystr(entry, "subpath").unwrap_or_default(),
+        provenance: ystr(entry, "provenance").unwrap_or_else(|| "manual".to_string()),
+        metadata: yaml_metadata(entry),
+    }
+}
+
+/// Serialize like `knowledge.py::_identifier_mapping_to_yaml`: defaults are omitted.
+fn identifier_mapping_to_yaml(m: &IdentifierMappingRs) -> Yaml {
+    let mut entry = yaml_rust2::yaml::Hash::new();
+    let mut put = |key: &str, value: &str| {
+        entry.insert(ykey(key), Yaml::String(value.to_string()));
+    };
+    put("source_project", &m.source_project);
+    put("source_identifier", &m.source_identifier);
+    if !m.source_kind.is_empty() {
+        put("source_kind", &m.source_kind);
+    }
+    put("target_project", &m.target_project);
+    put("target_identifier", &m.target_identifier);
+    if !m.target_kind.is_empty() {
+        put("target_kind", &m.target_kind);
+    }
+    if m.relationship != "equivalent" {
+        put("relationship", &m.relationship);
+    }
+    if m.provenance != "manual" {
+        put("provenance", &m.provenance);
+    }
+    if !m.evidence.is_empty() {
+        put("evidence", &m.evidence);
+    }
+    if (m.confidence - 1.0).abs() > f64::EPSILON {
+        entry.insert(ykey("confidence"), Yaml::Real(m.confidence.to_string()));
+    }
+    Yaml::Hash(entry)
+}
+
+/// Serialize like `knowledge.py::_module_mapping_to_yaml` (the directory key is `path`).
+fn module_mapping_to_yaml(m: &ModuleMappingRs) -> Yaml {
+    let mut entry = yaml_rust2::yaml::Hash::new();
+    let mut put = |key: &str, value: &str| {
+        entry.insert(ykey(key), Yaml::String(value.to_string()));
+    };
+    put("module_prefix", &m.module_prefix);
+    for (key, value) in [
+        ("repo", &m.repo),
+        ("path", &m.local_path),
+        ("branch", &m.branch),
+        ("subpath", &m.subpath),
+    ] {
+        if !value.is_empty() {
+            put(key, value);
+        }
+    }
+    if m.provenance != "manual" {
+        put("provenance", &m.provenance);
+    }
+    Yaml::Hash(entry)
+}
+
+/// The parsed `.emend/mappings.yaml` document.
+#[derive(Debug, Clone)]
 pub struct MappingsFileRs {
-    #[serde(default)]
-    pub mappings: Vec<IdentifierMappingRs>,
-    #[serde(default)]
-    pub module_mappings: Vec<ModuleMappingRs>,
+    path: PathBuf,
+    doc: yaml_rust2::yaml::Hash,
 }
 
 impl MappingsFileRs {
@@ -443,98 +573,153 @@ impl MappingsFileRs {
             .join("mappings.yaml")
     }
 
-    pub fn load(project_root: &Path) -> Self {
+    /// Load the store. A missing or empty file is an empty store; a file that
+    /// cannot be read, parsed, or is not a mapping is an error, so that a
+    /// later save cannot replace content this code failed to understand.
+    pub fn load(project_root: &Path) -> Result<Self, String> {
         let path = Self::yaml_path(project_root);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Self::default();
+        if !path.exists() {
+            return Ok(Self { path, doc: yaml_rust2::yaml::Hash::new() });
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut docs = YamlLoader::load_from_str(&text)
+            .map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+        if docs.len() > 1 {
+            return Err(format!("{} holds more than one YAML document", path.display()));
+        }
+        let doc = match docs.pop() {
+            None | Some(Yaml::Null) => yaml_rust2::yaml::Hash::new(),
+            Some(Yaml::Hash(h)) => h,
+            Some(_) => return Err(format!("{} is not a YAML mapping", path.display())),
         };
-        let Ok(val) = parse_yaml_to_json(&text) else {
-            return Self::default();
-        };
-        serde_json::from_value(val).unwrap_or_default()
+        for key in [IDENTIFIER_MAPPINGS_KEY, MODULE_MAPPINGS_KEY] {
+            if !matches!(doc.get(&ykey(key)), None | Some(Yaml::Array(_)) | Some(Yaml::Null)) {
+                return Err(format!("`{key}` in {} is not a list", path.display()));
+            }
+        }
+        Ok(Self { path, doc })
     }
 
-    pub fn save(&self, project_root: &Path) -> Result<(), String> {
-        let path = Self::yaml_path(project_root);
-        if let Some(parent) = path.parent() {
+    fn entries(&self, key: &str) -> impl Iterator<Item = &yaml_rust2::yaml::Hash> {
+        let items = match self.doc.get(&ykey(key)) {
+            Some(Yaml::Array(items)) => items.as_slice(),
+            _ => &[],
+        };
+        items.iter().filter_map(|item| match item {
+            Yaml::Hash(entry) => Some(entry),
+            _ => None,
+        })
+    }
+
+    fn list_mut(&mut self, key: &str) -> &mut Vec<Yaml> {
+        // Not `entry().or_insert_with()`: on this map that moves an existing
+        // key to the end, reordering the user's file.
+        let key = ykey(key);
+        if !matches!(self.doc.get(&key), Some(Yaml::Array(_))) {
+            // `load` only admits a list or null here; null becomes a list in place.
+            match self.doc.get_mut(&key) {
+                Some(slot) => *slot = Yaml::Array(Vec::new()),
+                None => {
+                    self.doc.insert(key.clone(), Yaml::Array(Vec::new()));
+                }
+            }
+        }
+        match self.doc.get_mut(&key) {
+            Some(Yaml::Array(items)) => items,
+            _ => unreachable!("the key was just made a list"),
+        }
+    }
+
+    pub fn identifier_mappings(&self) -> Vec<IdentifierMappingRs> {
+        self.entries(IDENTIFIER_MAPPINGS_KEY)
+            .map(identifier_mapping_from_yaml)
+            .collect()
+    }
+
+    pub fn module_mappings(&self) -> Vec<ModuleMappingRs> {
+        self.entries(MODULE_MAPPINGS_KEY)
+            .map(module_mapping_from_yaml)
+            .collect()
+    }
+
+    pub fn add_mapping(&mut self, mapping: &IdentifierMappingRs) {
+        self.list_mut(IDENTIFIER_MAPPINGS_KEY)
+            .push(identifier_mapping_to_yaml(mapping));
+    }
+
+    /// Add a module mapping, replacing an existing one with the same prefix.
+    pub fn add_module_mapping(&mut self, mapping: &ModuleMappingRs) {
+        let new_entry = module_mapping_to_yaml(mapping);
+        let list = self.list_mut(MODULE_MAPPINGS_KEY);
+        let existing = list.iter_mut().find(|item| {
+            matches!(item, Yaml::Hash(entry)
+                if ystr(entry, "module_prefix").as_deref() == Some(mapping.module_prefix.as_str()))
+        });
+        match existing {
+            Some(slot) => *slot = new_entry,
+            None => list.push(new_entry),
+        }
+    }
+
+    /// Remove identifier mappings for `source` (and `target`, when given).
+    /// Returns how many were removed.
+    pub fn remove_mappings(&mut self, source: &str, target: Option<&str>) -> usize {
+        let list = self.list_mut(IDENTIFIER_MAPPINGS_KEY);
+        let before = list.len();
+        list.retain(|item| {
+            let Yaml::Hash(entry) = item else { return true };
+            ystr(entry, "source_identifier").as_deref() != Some(source)
+                || target.is_some_and(|t| ystr(entry, "target_identifier").as_deref() != Some(t))
+        });
+        before - list.len()
+    }
+
+    /// Remove module mappings for `prefix` (and `repo`, when given).
+    pub fn remove_module_mappings(&mut self, prefix: &str, repo: Option<&str>) -> usize {
+        let list = self.list_mut(MODULE_MAPPINGS_KEY);
+        let before = list.len();
+        list.retain(|item| {
+            let Yaml::Hash(entry) = item else { return true };
+            ystr(entry, "module_prefix").as_deref() != Some(prefix)
+                || repo.is_some_and(|r| ystr(entry, "repo").as_deref() != Some(r))
+        });
+        before - list.len()
+    }
+
+    /// Write the document back through a temporary file and a rename.
+    pub fn save(&self) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        // Emit clean human-readable YAML
         let mut out = String::new();
-        if !self.mappings.is_empty() {
-            out.push_str("mappings:\n");
-            for m in &self.mappings {
-                out.push_str(&format!(
-                    "- source_project: {}\n  source_identifier: {}\n",
-                    yaml_quote(&m.source_project),
-                    yaml_quote(&m.source_identifier)
-                ));
-                if !m.source_kind.is_empty() {
-                    out.push_str(&format!("  source_kind: {}\n", yaml_quote(&m.source_kind)));
-                }
-                out.push_str(&format!(
-                    "  target_project: {}\n  target_identifier: {}\n",
-                    yaml_quote(&m.target_project),
-                    yaml_quote(&m.target_identifier)
-                ));
-                if !m.target_kind.is_empty() {
-                    out.push_str(&format!("  target_kind: {}\n", yaml_quote(&m.target_kind)));
-                }
-                if m.relationship != "equivalent" {
-                    out.push_str(&format!("  relationship: {}\n", yaml_quote(&m.relationship)));
-                }
-                if (m.confidence - 1.0).abs() > f64::EPSILON {
-                    out.push_str(&format!("  confidence: {}\n", m.confidence));
-                }
-                if m.provenance != "manual" {
-                    out.push_str(&format!("  provenance: {}\n", yaml_quote(&m.provenance)));
-                }
-                if !m.evidence.is_empty() {
-                    out.push_str(&format!("  evidence: {}\n", yaml_quote(&m.evidence)));
-                }
-            }
+        if self.doc.is_empty() {
+            out.push_str("{}");
+        } else {
+            let mut emitter = yaml_rust2::YamlEmitter::new(&mut out);
+            emitter
+                .dump(&Yaml::Hash(self.doc.clone()))
+                .map_err(|e| format!("cannot serialise mappings: {e:?}"))?;
         }
-        if !self.module_mappings.is_empty() {
-            out.push_str("module_mappings:\n");
-            for mm in &self.module_mappings {
-                out.push_str(&format!(
-                    "- module_prefix: {}\n",
-                    yaml_quote(&mm.module_prefix)
-                ));
-                if !mm.repo.is_empty() {
-                    out.push_str(&format!("  repo: {}\n", yaml_quote(&mm.repo)));
-                }
-                if !mm.local_path.is_empty() {
-                    out.push_str(&format!("  local_path: {}\n", yaml_quote(&mm.local_path)));
-                }
-                if !mm.branch.is_empty() {
-                    out.push_str(&format!("  branch: {}\n", yaml_quote(&mm.branch)));
-                }
-                if !mm.subpath.is_empty() {
-                    out.push_str(&format!("  subpath: {}\n", yaml_quote(&mm.subpath)));
-                }
-                if mm.provenance != "manual" {
-                    out.push_str(&format!("  provenance: {}\n", yaml_quote(&mm.provenance)));
-                }
-            }
+        let body = out.strip_prefix("---\n").unwrap_or(&out);
+        let mut text = body.to_string();
+        if !text.ends_with('\n') {
+            text.push('\n');
         }
-        if out.is_empty() {
-            out.push_str("{}\n");
-        }
-        std::fs::write(&path, out).map_err(|e| e.to_string())
+        crate::refactor::write_file_atomic_rs(&self.path, &text)
     }
 
-    pub fn lookup(&self, query: &str) -> Vec<&IdentifierMappingRs> {
-        self.mappings
-            .iter()
+    pub fn lookup(&self, query: &str) -> Vec<IdentifierMappingRs> {
+        self.identifier_mappings()
+            .into_iter()
             .filter(|m| m.source_identifier == query || m.target_identifier == query)
             .collect()
     }
 
-    pub fn search(&self, query: &str) -> Vec<&IdentifierMappingRs> {
+    pub fn search(&self, query: &str) -> Vec<IdentifierMappingRs> {
         let q = query.to_lowercase();
-        self.mappings
-            .iter()
+        self.identifier_mappings()
+            .into_iter()
             .filter(|m| {
                 m.source_identifier.to_lowercase().contains(&q)
                     || m.target_identifier.to_lowercase().contains(&q)
@@ -542,10 +727,6 @@ impl MappingsFileRs {
             })
             .collect()
     }
-}
-
-fn yaml_quote(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
 }
 
 // ---------------------------------------------------------------------------
