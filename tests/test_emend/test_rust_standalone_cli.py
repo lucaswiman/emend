@@ -1235,3 +1235,104 @@ def test_fix_exists_only_on_lint(tmp_path: Path, command: str) -> None:
     assert res.returncode == 2
     assert "--fix" in res.stderr
     assert (root / "src/app.py").read_text(encoding="utf-8") == LINT_APP
+
+
+# ---------------------------------------------------------------------------
+# facts.db: checked against the sources, rebuilt beside and renamed into place
+# ---------------------------------------------------------------------------
+
+
+def _callers_of_c_foo(root: Path) -> list[str]:
+    res = _run(["analyze", "refs", "pkg/c.py::foo", "--callers", "--json"], root)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def test_facts_follow_source_edits(tmp_path: Path) -> None:
+    root = _project(tmp_path, RENAME_FILES)
+    assert _callers_of_c_foo(root) == ["pkg.c.call"]
+
+    # An edited file.
+    (root / "pkg/c.py").write_text(RENAME_C + "\n\ndef newcaller():\n    return foo()\n", encoding="utf-8")
+    assert _callers_of_c_foo(root) == ["pkg.c.call", "pkg.c.newcaller"]
+
+    # A new file, then its removal.
+    (root / "pkg/d.py").write_text("from pkg.c import foo\n\n\ndef from_d():\n    return foo()\n", encoding="utf-8")
+    assert _callers_of_c_foo(root) == ["pkg.c.call", "pkg.c.newcaller", "pkg.d.from_d"]
+    (root / "pkg/d.py").unlink()
+    assert _callers_of_c_foo(root) == ["pkg.c.call", "pkg.c.newcaller"]
+
+    # A renamed function is not reported under its old name.
+    (root / "pkg/c.py").write_text(RENAME_C.replace("def call()", "def call_renamed()"), encoding="utf-8")
+    res = _run(["analyze", "deadcode", ".", "--json"], root)
+    names = {s["name"] for s in json.loads(res.stdout)["dead_symbols"]}
+    assert "call_renamed" in names and "call" not in names
+
+
+def test_facts_rebuild_never_writes_the_published_file_in_place(tmp_path: Path) -> None:
+    import sqlite3
+
+    root = _project(tmp_path, RENAME_FILES)
+    assert _callers_of_c_foo(root) == ["pkg.c.call"]
+    cache = root / ".emend" / "cache"
+    facts = cache / "facts.db"
+    first_inode = facts.stat().st_ino
+
+    # Unchanged sources: the published file is reused, not rebuilt.
+    assert _callers_of_c_foo(root) == ["pkg.c.call"]
+    assert facts.stat().st_ino == first_inode
+
+    # A reader (as the Python package would be) holding the published file.
+    reader = sqlite3.connect(f"file:{facts}?mode=ro", uri=True)
+    try:
+        reader.execute("BEGIN")
+        before = reader.execute("SELECT COUNT(*) FROM symbol").fetchone()[0]
+
+        (root / "pkg/c.py").write_text(RENAME_C + "\n\ndef newcaller():\n    return foo()\n", encoding="utf-8")
+        assert _callers_of_c_foo(root) == ["pkg.c.call", "pkg.c.newcaller"]
+
+        # The stale file was replaced by a new one; the reader's file is intact.
+        assert facts.stat().st_ino != first_inode
+        assert reader.execute("SELECT COUNT(*) FROM symbol").fetchone()[0] == before
+        assert reader.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        reader.close()
+    with sqlite3.connect(f"file:{facts}?mode=ro", uri=True) as fresh:
+        assert fresh.execute("SELECT COUNT(*) FROM symbol").fetchone()[0] == before + 1
+        assert fresh.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    leftovers = sorted(p.name for p in cache.iterdir() if p.name.startswith("native-build-"))
+    assert leftovers == []
+    assert not (cache / "facts.db-wal").exists()
+
+    # `tool index` rebuilds the same way.
+    inode = facts.stat().st_ino
+    assert _run(["tool", "index", str(root)], root).returncode == 0
+    assert facts.stat().st_ino != inode
+    assert sorted(p.name for p in cache.iterdir() if p.name.startswith("native-build-")) == []
+
+
+def test_facts_published_by_python_are_rebuilt_not_trusted(tmp_path: Path) -> None:
+    root = _project(tmp_path, RENAME_FILES)
+    py = _py(["analyze", "refs", "pkg/c.py::foo"], root)
+    assert py.returncode == 0, py.stderr
+    assert (root / ".emend" / "cache" / "facts.db").exists()
+
+    (root / "pkg/c.py").write_text(RENAME_C + "\n\ndef newcaller():\n    return foo()\n", encoding="utf-8")
+    assert _callers_of_c_foo(root) == ["pkg.c.call", "pkg.c.newcaller"]
+
+    # The Python CLI keeps working on a project whose facts the binary rebuilt.
+    py = _py(["analyze", "refs", "pkg/c.py::foo", "--json"], root)
+    assert py.returncode == 0, py.stderr
+    assert _ref_sites(json.loads(py.stdout)) == {("c.py", 1), ("c.py", 6), ("c.py", 10)}
+
+
+def test_facts_imports_query(tmp_path: Path) -> None:
+    root = _project(tmp_path, RENAME_FILES)
+    res = _run(["analyze", "facts", "--type", "imports", "--project", str(root), "--json"], root)
+    assert res.returncode == 0, res.stderr
+    assert [row[:3] for row in json.loads(res.stdout)] == [["pkg/b.py", "pkg.a", "foo"]]
+    res = _run(
+        ["analyze", "facts", "--type", "imports", "--file", "pkg/c.py", "--project", str(root), "--json"], root,
+    )
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout) == []

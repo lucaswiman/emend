@@ -4828,6 +4828,62 @@ fn config_lang_for_ext(ext: &str) -> &'static str {
     }
 }
 
+/// Identifies a database built by this binary and the form of its revision
+/// records (`file_revision` rows with origin `native`). Change the suffix when
+/// that form changes.
+const NATIVE_BUILDER: &str = concat!("emend-native-", env!("CARGO_PKG_VERSION"), "-r1");
+
+/// `(size, modification time in nanoseconds)` of a file.
+fn file_stat(path: &Path) -> Option<(u64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), i64::try_from(mtime).ok()?))
+}
+
+/// `"<size>:<hash>"` of a file's bytes, for deciding whether a cached
+/// database still matches it. Not a cryptographic digest and not comparable
+/// with the Python store's hashes.
+fn native_content_hash(bytes: &[u8]) -> String {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(bytes);
+    format!("{}:{:016x}", bytes.len(), hasher.finish())
+}
+
+/// Remove a SQLite database file and the logs SQLite keeps beside it.
+fn remove_sqlite_files(db: &Path) {
+    let _ = std::fs::remove_file(db);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+}
+
+/// Make the finished, self-contained database `built` the published one.
+///
+/// Publication is serialised with the Python store through the same
+/// `facts.lock` it uses (an immediate transaction on that SQLite file).
+fn publish_facts_file(built: &Path, published: &Path) -> Result<(), String> {
+    let lock_path = published.with_file_name("facts.lock");
+    let lock = Connection::open(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    lock.execute("PRAGMA busy_timeout = 120000; BEGIN IMMEDIATE;")
+        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+    // Logs left beside the published name belong to the file being replaced.
+    // Remove them first: a log that outlives its database would be applied
+    // to the new one.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", published.display()));
+    }
+    let renamed = std::fs::rename(built, published)
+        .map_err(|e| format!("cannot publish {}: {e}", published.display()));
+    let _ = lock.execute("ROLLBACK");
+    renamed
+}
+
 /// Pure-Rust handle to emend's SQLite fact graph (`facts.db` or `:memory:`).
 pub struct NativeFactDb {
     inner: FactDbInner,
@@ -4841,34 +4897,123 @@ impl NativeFactDb {
         Ok(Self { inner })
     }
 
-    /// Build or rebuild a fact database for `project_root` from all source files.
-    /// Returns the number of files indexed.
+    /// Build a fact database for `project_root` from `files` and return it
+    /// with the number of files indexed.
+    ///
+    /// With a `db_path` the database is built in a temporary sibling and
+    /// renamed into place, so `db_path` is never written while another
+    /// process may be reading it: readers keep the complete previous file
+    /// until the complete new one replaces it. The returned handle is
+    /// read-only. Without a path the database is in memory.
     pub fn build_from_project(
         db_path: Option<&str>,
         project_root: &Path,
         files: &[String],
     ) -> Result<(Self, usize), String> {
-        let mut db = Self::open(db_path, false)?;
-        let indexed = db.rebuild_files(project_root, files)?;
-        Ok((db, indexed))
+        let Some(final_path) = db_path.filter(|p| !p.is_empty()).map(Path::new) else {
+            let mut db = Self::open(None, false)?;
+            let indexed = db.rebuild_files(project_root, files)?;
+            return Ok((db, indexed));
+        };
+        let dir = final_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let tmp = dir.join(format!("native-build-{}.facts.db", std::process::id()));
+        remove_sqlite_files(&tmp);
+        let built = (|| -> Result<usize, String> {
+            let mut db = Self::open(tmp.to_str(), false)?;
+            let indexed = db.rebuild_files(project_root, files)?;
+            // Fold the log into the file: after the rename the file alone
+            // must be the whole database.
+            db.inner
+                .conn()?
+                .execute("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .map_err(|e| e.to_string())?;
+            drop(db);
+            publish_facts_file(&tmp, final_path)?;
+            Ok(indexed)
+        })();
+        remove_sqlite_files(&tmp);
+        let indexed = built?;
+        Ok((Self::open(final_path.to_str(), true)?, indexed))
     }
 
-    /// Open an existing `facts.db` under `.emend/cache/` for `project_root` if
-    /// present and non-empty; otherwise build it on demand.
+    /// The fact database for `project_root`, guaranteed to describe the
+    /// source files as they are now: the published `facts.db` is used only if
+    /// its recorded revisions match the files on disk, and is rebuilt (to a
+    /// temporary file, then renamed into place) otherwise.
     pub fn open_or_build(project_root: &Path) -> Result<Self, String> {
         let cache_dir = crate::store::cache_dir_for(project_root);
         let facts_path = cache_dir.join("facts.db");
+        let files = crate::store::collect_source_files_rs(project_root);
         if facts_path.exists() {
             if let Ok(mut db) = Self::open(facts_path.to_str(), true) {
-                if db.symbol_count().unwrap_or(0) > 0 {
+                if db.is_fresh_for(&files).unwrap_or(false) {
                     return Ok(db);
                 }
             }
         }
-        let _ = std::fs::create_dir_all(&cache_dir);
-        let files = crate::store::collect_source_files_rs(project_root);
         let (db, _) = Self::build_from_project(facts_path.to_str(), project_root, &files)?;
         Ok(db)
+    }
+
+    /// Whether this database was built by this binary from exactly `files`
+    /// as they are on disk now.
+    ///
+    /// A database published by the Python package records its revisions in
+    /// another form and is not recognised here; it is rebuilt rather than
+    /// trusted.
+    fn is_fresh_for(&mut self, files: &[String]) -> Result<bool, String> {
+        let conn = self.inner.conn()?;
+        let mut builder = None;
+        {
+            let mut stmt = conn
+                .prepare("SELECT value FROM facts_meta WHERE key = 'native_builder'")
+                .map_err(|e| e.to_string())?;
+            if let State::Row = stmt.next().map_err(|e| e.to_string())? {
+                builder = Some(stmt.read::<String, _>(0).map_err(|e| e.to_string())?);
+            }
+        }
+        if builder.as_deref() != Some(NATIVE_BUILDER) {
+            return Ok(false);
+        }
+        let mut recorded: FxHashMap<String, (String, i64)> = FxHashMap::default();
+        {
+            let mut stmt = conn
+                .prepare("SELECT file_path, content_hash, version FROM file_revision")
+                .map_err(|e| e.to_string())?;
+            while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+                recorded.insert(
+                    stmt.read::<String, _>(0).map_err(|e| e.to_string())?,
+                    (
+                        stmt.read::<String, _>(1).map_err(|e| e.to_string())?,
+                        stmt.read::<i64, _>(2).map_err(|e| e.to_string())?,
+                    ),
+                );
+            }
+        }
+        if recorded.len() != files.len() {
+            return Ok(false);
+        }
+        for file in files {
+            let Some((hash, mtime)) = recorded.get(file) else {
+                return Ok(false);
+            };
+            // Same size and modification time: taken as unchanged. Otherwise
+            // the content decides.
+            if let Some((size, now)) = file_stat(Path::new(file)) {
+                if now == *mtime && hash.starts_with(&format!("{size}:")) {
+                    continue;
+                }
+            }
+            match std::fs::read(file) {
+                Ok(bytes) if native_content_hash(&bytes) == *hash => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// Parallel Rust extraction + linking + bulk SQLite insertion of `files`.
@@ -4901,6 +5046,21 @@ impl NativeFactDb {
         }
 
         let catalog = ModuleCatalog::from_inventory(&inventory);
+
+        // What the facts will be built from, recorded before extraction: a
+        // file edited while this runs then differs from its record, and the
+        // next `open_or_build` rebuilds.
+        let revisions: Vec<(String, String, i64)> = files
+            .par_iter()
+            .map(|f| {
+                let path = Path::new(f);
+                let mtime = file_stat(path).map_or(-1, |(_, mtime)| mtime);
+                let hash = std::fs::read(path)
+                    .map(|bytes| native_content_hash(&bytes))
+                    .unwrap_or_default();
+                (f.clone(), hash, mtime)
+            })
+            .collect();
 
         self.inner
             .conn()?
@@ -4984,6 +5144,39 @@ impl NativeFactDb {
                 }
             }
             self.inner.flush_intern(&new_interns)?;
+            {
+                let conn = self.inner.conn()?;
+                conn.execute("DELETE FROM file_revision; DELETE FROM facts_meta;")
+                    .map_err(|e| e.to_string())?;
+                let mut stmt = conn
+                    .prepare(
+                        "INSERT INTO file_revision \
+                         (file_path, content_hash, language, module_name, origin, version) \
+                         VALUES (?, ?, ?, ?, 'native', ?)",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for ((path, hash, mtime), (_, lang, module)) in revisions.iter().zip(&inventory) {
+                    stmt.reset().map_err(|e| e.to_string())?;
+                    stmt.bind((1, path.as_str())).map_err(|e| e.to_string())?;
+                    stmt.bind((2, hash.as_str())).map_err(|e| e.to_string())?;
+                    stmt.bind((3, lang.as_str())).map_err(|e| e.to_string())?;
+                    stmt.bind((4, module.as_str())).map_err(|e| e.to_string())?;
+                    stmt.bind((5, *mtime)).map_err(|e| e.to_string())?;
+                    while let State::Row = stmt.next().map_err(|e| e.to_string())? {}
+                }
+                // Only `native_builder` and `project_root`: without the
+                // Python store's `schema_version` / `snapshot_id` that store
+                // does not mistake this file for one of its own snapshots.
+                let mut meta = conn
+                    .prepare("INSERT INTO facts_meta (key, value) VALUES (?, ?)")
+                    .map_err(|e| e.to_string())?;
+                for (key, value) in [("native_builder", NATIVE_BUILDER), ("project_root", root_str.as_str())] {
+                    meta.reset().map_err(|e| e.to_string())?;
+                    meta.bind((1, key)).map_err(|e| e.to_string())?;
+                    meta.bind((2, value)).map_err(|e| e.to_string())?;
+                    while let State::Row = meta.next().map_err(|e| e.to_string())? {}
+                }
+            }
             Ok(())
         })();
 
@@ -5299,10 +5492,11 @@ impl NativeFactDb {
             }
             None => None,
         };
+        // The table's file column is `importing_file`.
         let sql = if fid.is_some() {
-            "SELECT file_path, imported_module, imported_name, alias, line FROM import WHERE file_path = ?"
+            "SELECT importing_file, imported_module, imported_name, alias, line FROM import WHERE importing_file = ?"
         } else {
-            "SELECT file_path, imported_module, imported_name, alias, line FROM import"
+            "SELECT importing_file, imported_module, imported_name, alias, line FROM import"
         };
         let conn = self.inner.conn()?;
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;

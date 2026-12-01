@@ -53,12 +53,12 @@ impl NativeEditorEngine {
         Ok(())
     }
 
+    /// The fact database for the sources as they are now. A long-running
+    /// server sees files change between requests, so freshness is checked on
+    /// every request rather than once.
     fn ensure_facts(&mut self) -> Result<&mut NativeFactDb, String> {
-        if self.facts_db.is_none() {
-            let db = NativeFactDb::open_or_build(&self.project_root)?;
-            self.facts_db = Some(db);
-        }
-        Ok(self.facts_db.as_mut().unwrap())
+        let db = NativeFactDb::open_or_build(&self.project_root)?;
+        Ok(self.facts_db.insert(db))
     }
 
     pub fn reindex(&mut self) -> Result<Value, String> {
