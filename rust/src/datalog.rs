@@ -1146,9 +1146,18 @@ impl Parser {
                 } else {
                     false
                 };
-                let Tok::Ident(col) = self.next() else {
+                let Tok::Ident(mut col) = self.next() else {
                     return Err("expected column name in :order".into());
                 };
+                if matches!(self.peek(), Tok::LParen) {
+                    // An aggregate column is named as its head writes it: `count(x)`.
+                    self.next();
+                    let Tok::Ident(var) = self.next() else {
+                        return Err(format!("expected variable inside {col}(...) in :order"));
+                    };
+                    self.expect(&Tok::RParen)?;
+                    col = format!("{col}({var})");
+                }
                 order_by.push((col, desc));
                 if matches!(self.peek(), Tok::Comma) {
                     self.next();
@@ -1197,6 +1206,12 @@ impl Parser {
                 let Tok::Ident(var) = self.next() else {
                     return Err(format!("expected variable inside aggregate {name}(...)"));
                 };
+                if matches!(self.peek(), Tok::Comma) {
+                    return Err(format!(
+                        "aggregation arguments, as in {name}({var}, ...), are not supported; \
+                         write {name}({var})"
+                    ));
+                }
                 self.expect(&Tok::RParen)?;
                 cols.push(HeadCol::Agg { func: name, var });
             } else {
@@ -2023,7 +2038,16 @@ fn function_arity(name: &str) -> Option<(usize, usize)> {
 }
 
 /// The aggregations a rule head may apply.
-const AGGREGATES: &[&str] = &["count", "min", "max", "collect"];
+const AGGREGATES: &[&str] = &[
+    "count",
+    "count_unique",
+    "sum",
+    "mean",
+    "min",
+    "max",
+    "collect",
+    "unique",
+];
 
 fn check_param(name: &str, params: &FxHashMap<String, DValue>) -> Result<(), String> {
     if params.contains_key(name) {
@@ -3117,6 +3141,12 @@ fn aggregate_rows(
         groups.entry(key).or_default().push(agg_vals);
     }
 
+    // Without grouping keys an aggregation over nothing is still one row:
+    // a count of 0, an empty list, no minimum.  With keys there is no group.
+    if key_indices.is_empty() && groups.is_empty() {
+        groups.insert(Vec::new(), Vec::new());
+    }
+
     let mut out = Vec::with_capacity(groups.len());
     for (key, vals_list) in groups {
         let mut row = vec![DValue::Null; template.head.len()];
@@ -3125,20 +3155,60 @@ fn aggregate_rows(
         }
         for (pos, (ai, func)) in agg_indices.iter().enumerate() {
             let col_vals: Vec<DValue> = vals_list.iter().map(|v| v[pos].clone()).collect();
-            row[*ai] = match func.as_str() {
-                "count" => DValue::Int(col_vals.len() as i64),
-                "min" => col_vals.into_iter().min().unwrap_or(DValue::Null),
-                "max" => col_vals.into_iter().max().unwrap_or(DValue::Null),
-                "collect" => {
-                    let uniq: BTreeSet<DValue> = col_vals.into_iter().collect();
-                    checked_list(uniq.into_iter().collect())?
-                }
-                other => return Err(format!("unsupported aggregate {other:?}")),
-            };
+            row[*ai] = aggregate(func, col_vals)?;
         }
         out.push(row);
     }
     Ok(out)
+}
+
+/// One aggregation over the values a group produced.  The values are a bag:
+/// a value bound by two rows counts twice, as in CozoDB.
+fn aggregate(func: &str, mut values: Vec<DValue>) -> Result<DValue, String> {
+    let numbers = |values: &[DValue]| -> Result<Vec<f64>, String> {
+        values
+            .iter()
+            .map(|value| {
+                as_number(value).ok_or_else(|| {
+                    format!("cannot compute '{func}': encountered {}", describe(value))
+                })
+            })
+            .collect()
+    };
+    Ok(match func {
+        "count" => DValue::Int(values.len() as i64),
+        "count_unique" => {
+            let unique: BTreeSet<DValue> = values.into_iter().collect();
+            DValue::Int(unique.len() as i64)
+        }
+        "sum" => DValue::Float(numbers(&values)?.into_iter().sum()),
+        "mean" => {
+            let numbers = numbers(&values)?;
+            DValue::Float(numbers.iter().sum::<f64>() / numbers.len() as f64)
+        }
+        "min" | "max" => {
+            if values.iter().any(|value| as_number(value).is_none()) {
+                return Err(format!("'{func}' applied to non-numerical values"));
+            }
+            let picked = if func == "min" {
+                values.into_iter().min()
+            } else {
+                values.into_iter().max()
+            };
+            picked.unwrap_or(DValue::Null)
+        }
+        // Every value, repeats included.  CozoDB lists them in the order its
+        // plan produced them; here they are sorted, so the result is stable.
+        "collect" => {
+            values.sort();
+            checked_list(values)?
+        }
+        "unique" => {
+            let unique: BTreeSet<DValue> = values.into_iter().collect();
+            checked_list(unique.into_iter().collect())?
+        }
+        other => return Err(format!("Aggregation '{other}' not found")),
+    })
 }
 
 /// Helper used by `FactDbInner` to know whether an integer represents an interned ID.

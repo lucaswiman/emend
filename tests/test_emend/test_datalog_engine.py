@@ -578,6 +578,64 @@ class TestStringFunctions:
         rejected(db, "?[a] := a = max(1, 'a')")
 
 
+class TestAggregates:
+    Y = "y[a, b] <- [['k', 'b'], ['k', 'a'], ['j', 'a']]\n"
+
+    def test_collect_keeps_duplicates(self, db):
+        assert rows(db, self.Y + "?[collect(b)] := y[a, b]") == [[["a", "a", "b"]]]
+        assert rows(db, self.Y + "?[unique(b)] := y[a, b]") == [[["a", "b"]]]
+
+    def test_count_is_a_bag_count(self, db):
+        assert rows(db, self.Y + "?[count(b)] := y[a, b]") == [[3]]
+        assert rows(db, self.Y + "?[count_unique(b)] := y[a, b]") == [[2]]
+        assert rows(db, "v[a] <- [[1], [2]]\n?[count(a)] := v[a]\n?[count(a)] := v[a]") == [[4]]
+
+    def test_numeric_aggregates(self, db):
+        row, = rows(db, "v[a] <- [[1], [2], [3]]\n?[sum(a), mean(a), min(a), max(a)] := v[a]")
+        assert row == [6.0, 2.0, 1, 3]
+        assert [type(cell) for cell in row] == [float, float, int, int]
+        assert rows(db, "v[a] <- [[1], [2.5]]\n?[sum(a), mean(a)] := v[a]") == [[3.5, 1.75]]
+        assert rows(db, "?[min(a), max(a)] := a in [2, 1.5, 3]") == [[1.5, 3]]
+
+    @pytest.mark.parametrize("func", ["sum", "mean", "min", "max"])
+    def test_numeric_aggregate_of_text_is_rejected(self, db, func):
+        rejected(db, f"v[a] <- [['b'], ['a']]\n?[{func}(a)] := v[a]", match=func)
+
+    def test_grouping_keys_in_any_position(self, db):
+        assert rows(db, self.Y + "?[a, count(b)] := y[a, b]") == [["j", 1], ["k", 2]]
+        assert rows(db, self.Y + "?[count(b), a] := y[a, b]") == [[1, "j"], [2, "k"]]
+        assert rows(db, "v[a] <- [[1], [2]]\nw[a, count(a)] := v[a]\n?[a, b] := w[a, b]") == [[1, 1], [2, 1]]
+
+    def test_aggregate_without_keys_over_nothing_yields_one_row(self, db):
+        empty = "v[a] <- [[1], [2], [3]]\n"
+        assert rows(db, "?[count(a)] := a in []") == [[0]]
+        assert rows(db, empty + "?[min(a), max(a), collect(a), count(a)] := v[a], a > 5") == [
+            [None, None, [], 0],
+        ]
+        assert rows(db, empty + "?[unique(a), count_unique(a), sum(a)] := v[a], a > 5") == [[[], 0, 0.0]]
+        mean, = rows(db, empty + "?[mean(a)] := v[a], a > 5")
+        assert mean == [None] or math.isnan(mean[0])
+
+    def test_aggregate_with_keys_over_nothing_yields_no_row(self, db):
+        assert rows(db, "v[a] <- [[1]]\n?[k, count(a)] := v[a], a > 5, k = 1") == []
+
+    def test_empty_count_feeds_a_later_rule(self, db):
+        query = ("v[a] <- [[1], [2], [3]]\nfound[count(a)] := v[a], a > 5\n"
+                 "?[message] := found[n], n == 0, message = 'nothing matched'")
+        assert rows(db, query) == [["nothing matched"]]
+
+    def test_order_by_an_aggregate_column(self, db):
+        assert rows(db, self.Y + "?[a, count(b)] := y[a, b] :order -count(b)") == [["k", 2], ["j", 1]]
+
+    def test_aggregate_arguments_are_named_in_the_error(self, db):
+        rejected(db, "v[a] <- [[1], [2]]\n?[collect(a, 1)] := v[a]", match="collect")
+
+    def test_recursive_aggregate_is_named_in_the_error(self, db):
+        query = ("x[a, b] <- [[1, 2], [2, 3]]\nsp[a, min(c)] := x[a, c]\n"
+                 "sp[a, min(c)] := sp[a, b], x[b, c]\n?[a, c] := sp[a, c]")
+        rejected(db, query, match="sp")
+
+
 class TestGenerators:
     """``x in list`` binds x to each element when x is not bound yet."""
 
