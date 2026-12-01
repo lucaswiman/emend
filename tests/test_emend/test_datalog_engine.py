@@ -431,3 +431,31 @@ class TestReadOnly:
 
     def test_mutation_keyword_inside_a_string_is_text(self, db):
         assert rows(db, "?[a] := a = ':put x {a}'") == [[":put x {a}"]]
+
+
+class TestStrings:
+    """CozoScript: "..." is raw; '...' takes backslash escapes."""
+
+    def test_single_quoted_escapes(self, db):
+        body = "a{0}tb{0}nc{0}{0}d{0}'e{0}/f".format(BS)
+        assert rows(db, "?[a] := a = '" + body + "'") == [["a\tb\nc" + BS + "d'e/f"]]
+
+    def test_single_quoted_unicode_escape(self, db):
+        assert rows(db, "?[a] := a = 'caf" + BS + "u00e9'") == [["café"]]
+        assert rows(db, "?[a] := a = 'x" + BS + "u0041y'") == [["xAy"]]
+
+    def test_single_quoted_unknown_escape_is_rejected(self, db):
+        rejected(db, "?[a] := a = 'a" + BS + "qb'", match="escape")
+        rejected(db, "?[a] := a = '" + BS + "uD800'", match="escape")
+        rejected(db, "?[a] := a = '" + BS + "u12'", match="escape")
+
+    def test_double_quoted_is_raw(self, db):
+        for body in ["a" + BS + "tb", "caf" + BS + "u00e9", BS + "d+" + BS + ".py$", "a" + BS + BS + "b"]:
+            assert rows(db, '?[a] := a = "' + body + '"') == [[body]]
+        assert rows(db, "?[a] := a = \"it's\"") == [["it's"]]
+
+    def test_raw_string_with_delimiters(self, db):
+        assert rows(db, '?[a] := a = ___"say "hi"' + BS + 'n"___') == [['say "hi"' + BS + "n"]]
+
+    def test_non_ascii_text_is_kept(self, db):
+        assert rows(db, "?[a] := a = 'λ → café'") == [["λ → café"]]

@@ -253,6 +253,73 @@ enum Tok {
     Eof,
 }
 
+/// A raw string: the text between the `"` at `quote` and the next `"` that is
+/// followed by `underscores` underscores, taken as it stands.
+///
+/// CozoScript reads every double-quoted string this way: a backslash is a
+/// backslash, so `"\d+\.py$"` is the regular expression it looks like, and the
+/// string cannot contain its own closing delimiter.  Escapes are for `'...'`.
+fn raw_string(input: &str, quote: usize, underscores: usize) -> Result<(String, usize), String> {
+    let close = format!("\"{}", "_".repeat(underscores));
+    let body = quote + 1;
+    match input[body..].find(&close) {
+        Some(length) => Ok((input[body..body + length].to_owned(), body + length + close.len())),
+        None => Err(format!(
+            "unterminated string literal in Datalog query (a \"...\" string is raw and ends at \
+             the next {close}; write '...' to use backslash escapes)"
+        )),
+    }
+}
+
+/// A single-quoted string, which takes backslash escapes: `\'`, `\"`, `\\`,
+/// `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX`.  Any other escape is an
+/// error, as in CozoScript, and not the letter after the backslash.
+fn escaped_string(input: &str, quote: usize) -> Result<(String, usize), String> {
+    let mut text = String::new();
+    let mut chars = input[quote + 1..].char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        match ch {
+            '\'' => return Ok((text, quote + 1 + offset + 1)),
+            '\\' => {
+                let Some((_, escape)) = chars.next() else {
+                    break;
+                };
+                match escape {
+                    '\'' | '"' | '\\' | '/' => text.push(escape),
+                    'b' => text.push('\u{8}'),
+                    'f' => text.push('\u{c}'),
+                    'n' => text.push('\n'),
+                    'r' => text.push('\r'),
+                    't' => text.push('\t'),
+                    'u' => {
+                        let digits: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                        let scalar = (digits.len() == 4)
+                            .then(|| u32::from_str_radix(&digits, 16).ok())
+                            .flatten()
+                            .and_then(char::from_u32);
+                        match scalar {
+                            Some(decoded) => text.push(decoded),
+                            None => {
+                                return Err(format!(
+                                    "invalid escape sequence \\u{digits} in a '...' string: \
+                                     expected four hexadecimal digits naming a Unicode scalar value"
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "invalid escape sequence \\{other} in a '...' string"
+                        ));
+                    }
+                }
+            }
+            other => text.push(other),
+        }
+    }
+    Err("unterminated string literal in Datalog query".into())
+}
+
 /// The numeric literal that starts at `start`, and where it ends.
 ///
 /// CozoScript's forms: `42`, `1_000`, `0x1F`, `0o17`, `0b101`, `1.5`, `5.`,
@@ -367,38 +434,15 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                     }
                 }
             }
-            b'"' | b'\'' => {
-                let quote = b;
-                i += 1;
-                let mut s = String::new();
-                let mut closed = false;
-                while i < len {
-                    let ch = input[i..].chars().next().unwrap();
-                    i += ch.len_utf8();
-                    if ch as u32 == quote as u32 {
-                        closed = true;
-                        break;
-                    }
-                    if ch == '\\' && i < len {
-                        let esc = input[i..].chars().next().unwrap();
-                        i += esc.len_utf8();
-                        match esc {
-                            'n' => s.push('\n'),
-                            'r' => s.push('\r'),
-                            't' => s.push('\t'),
-                            '\\' => s.push('\\'),
-                            '"' => s.push('"'),
-                            '\'' => s.push('\''),
-                            other => s.push(other),
-                        }
-                    } else {
-                        s.push(ch);
-                    }
-                }
-                if !closed {
-                    return Err("unterminated string literal in Datalog query".into());
-                }
-                out.push(Tok::Str(s));
+            b'"' => {
+                let (text, next) = raw_string(input, i, 0)?;
+                out.push(Tok::Str(text));
+                i = next;
+            }
+            b'\'' => {
+                let (text, next) = escaped_string(input, i)?;
+                out.push(Tok::Str(text));
+                i = next;
             }
             b'$' => {
                 i += 1;
@@ -528,6 +572,14 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
             }
             b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                 let start = i;
+                let underscores = bytes[i..].iter().take_while(|b| **b == b'_').count();
+                if bytes.get(i + underscores) == Some(&b'"') {
+                    // `___"..."___`: a raw string closed by `"` and as many underscores.
+                    let (text, next) = raw_string(input, i + underscores, underscores)?;
+                    out.push(Tok::Str(text));
+                    i = next;
+                    continue;
+                }
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
