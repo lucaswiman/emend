@@ -564,24 +564,22 @@ impl<'a> SelectorCursor<'a> {
             }
             self.pos += 1; // ']'
 
-            // Optional accessor: `[IDENTIFIER | INT]`
-            // Note: Look ahead to distinguish an accessor from a following `[COMPONENT_NAME]`!
-            // In Lark LALR, after `[COMPONENT_NAME]`, another `[...]` is parsed as `accessor`
-            // ONLY if its contents are NOT a component name OR wait: in `selector.lark`:
-            // `component: "[" COMPONENT_NAME "]" accessor? pseudo_class?`
-            // `accessor: "[" (IDENTIFIER | INT) "]"`
-            // Because COMPONENT_NAME tokens are literal keywords ("params", "returns", ...)
-            // in Lark, `[returns]` is lexed as COMPONENT_NAME rather than IDENTIFIER!
+            // Optional accessor: `[IDENTIFIER | INT]`.
+            //
+            // A bracket group directly after `[COMPONENT_NAME]` is always the
+            // accessor, even when it spells a component keyword: `f[params][body]`
+            // is the parameter named `body`, not two components.  (The LALR grammar
+            // shifts the `[`, and its lexer then only offers IDENTIFIER and INT.)
+            // A further `[...]` after the accessor starts the next component.
             let mut accessor: Option<SelectorAccessor> = None;
             let saved = self.pos;
             self.skip_ws();
             if self.peek() == Some(b'[') {
-                let bracket_pos = self.pos;
                 self.pos += 1;
                 self.skip_ws();
                 let val_start = self.pos;
-                // Check INT: /-?\d+/
-                let parsed_acc = if self.peek() == Some(b'-')
+                // INT: /-?[0-9]+/
+                let acc = if self.peek() == Some(b'-')
                     || self.peek().is_some_and(|b| b.is_ascii_digit())
                 {
                     if self.peek() == Some(b'-') {
@@ -599,7 +597,7 @@ impl<'a> SelectorCursor<'a> {
                     }
                     let int_str = &self.src[val_start..self.pos];
                     let v: i64 = int_str.parse().map_err(|e| format!("Invalid integer: {e}"))?;
-                    Some(SelectorAccessor::Int(v))
+                    SelectorAccessor::Int(v)
                 } else if self
                     .peek()
                     .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
@@ -608,14 +606,7 @@ impl<'a> SelectorCursor<'a> {
                     while self.pos < self.bytes.len() && is_ident_continue(self.bytes[self.pos]) {
                         self.pos += 1;
                     }
-                    let ident = &self.src[val_start..self.pos];
-                    if VALID_COMPONENTS.contains(&ident) {
-                        // This starts a new `component`, not an accessor!
-                        self.pos = bracket_pos;
-                        None
-                    } else {
-                        Some(SelectorAccessor::Name(ident.to_string()))
-                    }
+                    SelectorAccessor::Name(self.src[val_start..self.pos].to_string())
                 } else {
                     return Err(format!(
                         "Expected accessor identifier or integer at byte {val_start} in {:?}",
@@ -623,20 +614,15 @@ impl<'a> SelectorCursor<'a> {
                     ));
                 };
 
-                if let Some(acc) = parsed_acc {
-                    self.skip_ws();
-                    if self.peek() != Some(b']') {
-                        return Err(format!(
-                            "Expected ']' after accessor at byte {} in {:?}",
-                            self.pos, self.src
-                        ));
-                    }
-                    self.pos += 1;
-                    accessor = Some(acc);
-                } else {
-                    // Restored to bracket_pos; do not consume here.
-                    self.pos = saved;
+                self.skip_ws();
+                if self.peek() != Some(b']') {
+                    return Err(format!(
+                        "Expected ']' after accessor at byte {} in {:?}",
+                        self.pos, self.src
+                    ));
                 }
+                self.pos += 1;
+                accessor = Some(acc);
             } else {
                 self.pos = saved;
             }
@@ -927,6 +913,19 @@ mod tests {
         assert_eq!(s5.file_path, "file.py");
         assert!(s5.symbol_path.is_empty());
         assert_eq!(s5.component.as_deref(), Some("imports"));
+
+        // A bracket group right after a component is its accessor, whatever it spells.
+        for keyword in VALID_COMPONENTS {
+            let s6 = parse_extended_selector_rs(&format!("file.py::func[params][{keyword}]")).unwrap();
+            assert_eq!(s6.component.as_deref(), Some("params"));
+            assert_eq!(s6.accessor, Some(SelectorAccessor::Name((*keyword).to_string())));
+        }
+        let s7 = parse_extended_selector_rs("f[params][params]:KEYWORD_ONLY").unwrap();
+        assert_eq!(s7.accessor, Some(SelectorAccessor::Name("params".into())));
+        assert_eq!(s7.pseudo_class.as_deref(), Some("KEYWORD_ONLY"));
+        // After the accessor, a bracket group must be a component again.
+        assert!(parse_extended_selector_rs("file.py::func[params][body][0]").is_err());
+        assert!(parse_extended_selector_rs("file.py::func[params][0][body]").is_ok());
 
         assert!(parse_extended_selector_rs("Vec::new()").is_err());
         assert!(parse_extended_selector_rs("std::collections::HashMap").is_err());
