@@ -2399,6 +2399,52 @@ impl FlowEngineInner {
         })
     }
 
+    /// The `param_in` occurrence of every parameter, in event order.
+    fn param_nodes(&self) -> Vec<u32> {
+        self.events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ev)| (ev.role == Role::ParamIn).then_some(i as u32))
+            .collect()
+    }
+
+    /// What a parameter's value reaches, walked as the evaluator walks a
+    /// source: whether it reaches a function's exit, and which of the sink
+    /// occurrences (by index into the caller's list) it reaches.
+    fn summarize_parameter(
+        &self,
+        node: u32,
+        sinks_by_node: &FxHashMap<u32, Vec<usize>>,
+    ) -> (bool, Vec<usize>) {
+        let (states, _) = walk_graph(
+            node,
+            &self.value_adj,
+            &self.events,
+            &self.file_strings,
+            false,
+            self.interprocedural,
+            None,
+            None,
+        );
+        let mut reaches_exit = false;
+        let mut seen_sinks: FxHashSet<usize> = FxHashSet::default();
+        let mut hit_sinks: Vec<usize> = Vec::new();
+        for st in &states {
+            if self.events[st.node as usize].role == Role::FunctionExit {
+                reaches_exit = true;
+            }
+            if let Some(indices) = sinks_by_node.get(&st.node) {
+                for &si in indices {
+                    if seen_sinks.insert(si) {
+                        hit_sinks.push(si);
+                    }
+                }
+            }
+        }
+        hit_sinks.sort_unstable();
+        (reaches_exit, hit_sinks)
+    }
+
     fn choose_event(
         &self,
         candidates: &[u32],
@@ -3126,81 +3172,49 @@ impl PyFlowEngine {
         Ok(output)
     }
 
+    /// Every parameter of every function, as `(file_path, func_id, func_name,
+    /// start_line, var_name)`.  Cheap: nothing is walked.  `project_summaries`
+    /// reports on the same parameters in the same order.
+    #[allow(clippy::type_complexity)]
+    fn summary_parameters(&self) -> Vec<(String, String, String, u32, Option<String>)> {
+        let engine = &self.inner;
+        engine
+            .param_nodes()
+            .into_iter()
+            .map(|node| {
+                let ev = &engine.events[node as usize];
+                (
+                    engine.file_paths[ev.file_idx as usize].clone(),
+                    engine.func_ids[ev.func_idx as usize].clone(),
+                    engine.func_names[ev.func_idx as usize].clone(),
+                    ev.start_line,
+                    ev.var(&engine.file_strings).map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
     /// Project parameter summaries in parallel for `run_interprocedural_trace`.
     ///
-    /// For each `param_in` node, runs value-graph reachability in parallel with
-    /// `rayon` and returns `(file_path, func_id, func_name, start_line, var_name,
-    /// reaches_exit, matched_sink_indices)`.
-    #[allow(clippy::type_complexity)]
-    fn project_summaries(
-        &self,
-        py: Python<'_>,
-        sink_nodes: Vec<u32>,
-    ) -> Vec<(String, String, String, u32, Option<String>, bool, Vec<usize>)> {
+    /// For each parameter, in `summary_parameters` order, runs value-graph
+    /// reachability and returns `(reaches_exit, matched_sink_indices)`.
+    ///
+    /// The walk is the evaluator's own: no bound on call depth, and a value
+    /// that leaves by the function's return is followed into its callers.
+    /// `reaches_exit` is whether any function's exit is reached that way.
+    /// One walk can cover much of a project, so this is far more expensive
+    /// than `summary_parameters`; callers that only count summaries skip it.
+    fn project_summaries(&self, py: Python<'_>, sink_nodes: Vec<u32>) -> Vec<(bool, Vec<usize>)> {
         let engine = &self.inner;
         let mut sinks_by_node: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
         for (idx, &sn) in sink_nodes.iter().enumerate() {
             sinks_by_node.entry(sn).or_default().push(idx);
         }
-        let param_nodes: Vec<u32> = engine
-            .events
-            .iter()
-            .enumerate()
-            .filter_map(|(i, ev)| (ev.role == Role::ParamIn).then_some(i as u32))
-            .collect();
-
+        let param_nodes = engine.param_nodes();
         py.detach(|| {
             param_nodes
                 .par_iter()
-                .map(|&node| {
-                    let ev = &engine.events[node as usize];
-                    // Push a sentinel frame so balanced callees can enter and return
-                    // into this function, while this function's own exit never leaks
-                    // upward into arbitrary callers across the repository.
-                    let initial = vec![WalkState {
-                        node,
-                        stack: vec![(u32::MAX, u32::MAX)],
-                        pending: Vec::new(),
-                        part: String::new(),
-                    }];
-                    let (states, _) = walk_graph(
-                        node,
-                        &engine.value_adj,
-                        &engine.events,
-                        &engine.file_strings,
-                        false,
-                        engine.interprocedural,
-                        Some(9),
-                        Some(initial),
-                    );
-                    let mut reaches_exit = false;
-                    let mut seen_sinks: FxHashSet<usize> = FxHashSet::default();
-                    let mut hit_sinks: Vec<usize> = Vec::new();
-                    for st in &states {
-                        let target = st.node;
-                        let tev = &engine.events[target as usize];
-                        if tev.role == Role::FunctionExit && tev.func_idx == ev.func_idx {
-                            reaches_exit = true;
-                        }
-                        if let Some(indices) = sinks_by_node.get(&target) {
-                            for &si in indices {
-                                if seen_sinks.insert(si) {
-                                    hit_sinks.push(si);
-                                }
-                            }
-                        }
-                    }
-                    hit_sinks.sort_unstable();
-                    (
-                        engine.file_paths[ev.file_idx as usize].clone(),
-                        engine.func_ids[ev.func_idx as usize].clone(),
-                        engine.func_names[ev.func_idx as usize].clone(),
-                        ev.start_line,
-                        ev.var(&engine.file_strings).map(str::to_owned),
-                        reaches_exit,
-                        hit_sinks,
-                    )
-                })
+                .map(|&node| engine.summarize_parameter(node, &sinks_by_node))
                 .collect()
         })
     }
