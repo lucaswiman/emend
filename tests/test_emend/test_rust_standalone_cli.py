@@ -452,3 +452,175 @@ def test_unknown_symbol_is_an_error_not_an_empty_success(tmp_path: Path, args: l
     assert res.stdout == ""
     assert "error" in res.stderr.lower()
     assert (root / "m.py").read_text(encoding="utf-8") == NESTED
+
+
+# ---------------------------------------------------------------------------
+# rename / refs / impact act on the selected definition
+# ---------------------------------------------------------------------------
+
+RENAME_A = '''class Other:
+    def foo(self):
+        return 1
+
+
+def foo(x):
+    return x + 1
+
+
+def existing():
+    return foo(1)
+'''
+
+RENAME_B = '''from pkg.a import foo
+
+zap = 5
+
+
+def run():
+    return foo(1) + zap
+'''
+
+RENAME_C = '''def foo():
+    return "unrelated function with the same name"
+
+
+def call():
+    return foo()
+'''
+
+RENAME_FILES = {
+    "pkg/__init__.py": "",
+    "pkg/a.py": RENAME_A,
+    "pkg/b.py": RENAME_B,
+    "pkg/c.py": RENAME_C,
+}
+
+
+def test_rename_targets_the_selected_definition(tmp_path: Path) -> None:
+    """`a.py::foo` is the module-level function even though `Other.foo` comes first."""
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path,
+        RENAME_FILES,
+        ["edit", "rename", "pkg/a.py::foo", "renamed", "--apply"],
+        ["edit", "rename", "pkg/a.py::foo", "--to", "renamed", "--apply"],
+    )
+    assert rust.returncode == 0, rust.stderr
+    assert py.returncode == 0, py.stderr
+    for rel in RENAME_FILES:
+        assert (rust_root / rel).read_text(encoding="utf-8") == (py_root / rel).read_text(encoding="utf-8"), rel
+    a = (rust_root / "pkg/a.py").read_text(encoding="utf-8")
+    assert "    def foo(self):" in a
+    assert "def renamed(x):" in a and "return renamed(1)" in a
+    assert "from pkg.a import renamed" in (rust_root / "pkg/b.py").read_text(encoding="utf-8")
+    assert (rust_root / "pkg/c.py").read_text(encoding="utf-8") == RENAME_C
+
+
+def test_rename_method_selector_targets_the_method(tmp_path: Path) -> None:
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path,
+        RENAME_FILES,
+        ["edit", "rename", "pkg/a.py::Other.foo", "zip", "--apply"],
+        ["edit", "rename", "pkg/a.py::Other.foo", "--to", "zip", "--apply"],
+    )
+    assert rust.returncode == 0, rust.stderr
+    for rel in RENAME_FILES:
+        assert (rust_root / rel).read_text(encoding="utf-8") == (py_root / rel).read_text(encoding="utf-8"), rel
+    a = (rust_root / "pkg/a.py").read_text(encoding="utf-8")
+    assert "    def zip(self):" in a and "def foo(x):" in a
+
+
+@pytest.mark.parametrize(
+    "new_name",
+    [
+        "existing",  # already defined in the defining file
+        "zap",  # already bound in an importing file
+        "class",  # would not parse
+        "a b",  # not an identifier
+        "",
+    ],
+)
+def test_rename_conflict_aborts_before_writing_anything(tmp_path: Path, new_name: str) -> None:
+    root = _project(tmp_path, RENAME_FILES)
+    for apply in ([], ["--apply"]):
+        res = _run(["edit", "rename", "pkg/a.py::foo", new_name, *apply], root)
+        assert res.returncode != 0, res.stdout
+        assert res.stdout == ""
+        assert "error" in res.stderr.lower()
+        for rel, text in RENAME_FILES.items():
+            assert (root / rel).read_text(encoding="utf-8") == text, rel
+
+
+def test_rename_conflicts_match_the_python_cli(tmp_path: Path) -> None:
+    for new_name in ("existing", "zap"):
+        _rust_root, py_root, rust, py = _apply_both(
+            tmp_path / new_name,
+            RENAME_FILES,
+            ["edit", "rename", "pkg/a.py::foo", new_name, "--apply"],
+            ["edit", "rename", "pkg/a.py::foo", "--to", new_name, "--apply"],
+        )
+        assert py.returncode != 0 and rust.returncode != 0
+        for rel, text in RENAME_FILES.items():
+            assert (py_root / rel).read_text(encoding="utf-8") == text, rel
+
+
+def test_rename_unknown_symbol_is_an_error(tmp_path: Path) -> None:
+    root = _project(tmp_path, RENAME_FILES)
+    res = _run(["edit", "rename", "pkg/a.py::nosuch", "x", "--apply"], root)
+    assert res.returncode != 0
+    assert "not found" in res.stderr
+
+
+def _ref_sites(rows: list[dict]) -> set[tuple[str, int]]:
+    return {(Path(r["file_path"]).name, r["line"]) for r in rows}
+
+
+def test_refs_use_the_selected_definition(tmp_path: Path) -> None:
+    rust_root, _py_root, rust, py = _apply_both(
+        tmp_path, RENAME_FILES, ["analyze", "refs", "pkg/a.py::foo", "--json"],
+    )
+    assert rust.returncode == 0, rust.stderr
+    assert py.returncode == 0, py.stderr
+    rows = json.loads(rust.stdout)
+    assert {r["symbol_qn"] for r in rows} == {"pkg.a.foo"}
+    assert _ref_sites(rows) == _ref_sites(json.loads(py.stdout))
+    assert _ref_sites(rows) == {("a.py", 6), ("a.py", 11), ("b.py", 1), ("b.py", 7)}
+
+    res = _run(["analyze", "refs", "pkg/c.py::foo", "--json"], rust_root)
+    assert res.returncode == 0, res.stderr
+    assert _ref_sites(json.loads(res.stdout)) == {("c.py", 1), ("c.py", 6)}
+
+    res = _run(["analyze", "refs", "pkg/a.py::Other.foo", "--json"], rust_root)
+    assert res.returncode == 0, res.stderr
+    assert {r["symbol_qn"] for r in json.loads(res.stdout)} == {"pkg.a.Other.foo"}
+
+
+def test_callers_and_impact_use_the_selected_definition(tmp_path: Path) -> None:
+    root = _project(tmp_path, RENAME_FILES)
+    res = _run(["analyze", "refs", "pkg/c.py::foo", "--callers", "--json"], root)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout) == ["pkg.c.call"]
+
+    res = _run(["analyze", "impact", "pkg/c.py::foo", "--json"], root)
+    assert res.returncode == 0, res.stderr
+    impact = json.loads(res.stdout)
+    assert impact["seeds"] == ["pkg.c.foo"]
+    assert {edge[0] for edge in impact["edges"]} == {"pkg.c.call"}
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["analyze", "refs", "pkg/a.py::nosuch"],
+        ["analyze", "refs", "foo"],  # three definitions share the name
+        ["analyze", "refs", "no_such_symbol_anywhere"],
+        ["analyze", "impact", "pkg/a.py::nosuch"],
+        ["analyze", "impact", "foo"],
+        ["analyze", "impact"],
+    ],
+)
+def test_refs_and_impact_refuse_unknown_or_ambiguous_symbols(tmp_path: Path, args: list[str]) -> None:
+    root = _project(tmp_path, RENAME_FILES)
+    res = _run([*args, "--project", str(root)], root)
+    assert res.returncode != 0, res.stdout
+    assert res.stdout == ""
+    assert "error" in res.stderr.lower()

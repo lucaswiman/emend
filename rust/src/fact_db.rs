@@ -5126,6 +5126,70 @@ impl NativeFactDb {
         Ok(out)
     }
 
+    /// Resolve what a user typed for `refs`, `impact`, callers or callees to
+    /// the one qualified name it identifies.
+    ///
+    /// `file.py::Class.method` is exactly the definition at that path in that
+    /// file. A bare or qualified name must identify a single symbol: a name
+    /// shared by several definitions is an error that lists them, never the
+    /// union of their references.
+    pub fn resolve_selector_qn(
+        &mut self,
+        project_root: &Path,
+        selector: &str,
+    ) -> Result<String, String> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return Err("empty symbol selector".to_string());
+        }
+        if !selector.contains("::") {
+            let mut qns = self.resolve_symbol_qns(selector)?;
+            return match qns.len() {
+                0 => Err(format!("No symbol matches {selector:?}")),
+                1 => Ok(qns.remove(0)),
+                _ => Err(format!(
+                    "{selector:?} is ambiguous ({}); use file.py::Symbol or a qualified name",
+                    qns.join(", ")
+                )),
+            };
+        }
+        let sel = crate::syntax::parse_extended_selector_rs(selector)?;
+        let Some(leaf) = sel.symbol_path.last() else {
+            return Err(format!("selector {selector:?} must name a symbol (file.py::Symbol)"));
+        };
+        let abs = std::fs::canonicalize(&sel.file_path)
+            .map_err(|e| format!("{}: {e}", sel.file_path))?;
+        let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let rel = abs
+            .strip_prefix(&root)
+            .map_err(|_| {
+                format!("{} is outside the project root {}", abs.display(), root.display())
+            })?
+            .to_string_lossy()
+            .replace('\\', "/");
+        // Every qualified name in one file is `<module>.<path>`, so the
+        // shortest name ending in the path is the module-level one.
+        let suffix = sel.symbol_path.join(".");
+        let tail = format!(".{suffix}");
+        let mut candidates: Vec<String> = self
+            .symbols(Some(leaf), None, Some(&rel))?
+            .into_iter()
+            .map(|row| row.2)
+            .filter(|qn| *qn == suffix || qn.ends_with(&tail))
+            .collect();
+        candidates.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        candidates.dedup();
+        match candidates.as_slice() {
+            [] => Err(format!("Symbol {suffix} not found in {rel}")),
+            [only] => Ok(only.clone()),
+            [first, second, ..] if first.len() < second.len() => Ok(first.clone()),
+            _ => Err(format!(
+                "Symbol {suffix} is ambiguous in {rel}: {}",
+                candidates.join(", ")
+            )),
+        }
+    }
+
     /// Query references: `(symbol_qn, file_path, line, col, ref_kind, func_qn, block_id)`.
     #[allow(clippy::type_complexity)]
     pub fn references(

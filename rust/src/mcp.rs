@@ -204,7 +204,7 @@ fn dispatch_tool_call(
                     let reads = args.get("reads_only").and_then(|v| v.as_bool()).unwrap_or(false);
                     let calls = args.get("calls_only").and_then(|v| v.as_bool()).unwrap_or(false);
                     let mut db = NativeFactDb::open_or_build(&root)?;
-                    let qns = db.resolve_symbol_qns(symbol)?;
+                    let qns = vec![db.resolve_selector_qn(&root, symbol)?];
                     let mut out = Vec::new();
                     for qn in &qns {
                         for (sqn, fp, line, col, rk, fq, _blk) in

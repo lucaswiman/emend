@@ -470,6 +470,19 @@ fn project_root_from(opt: Option<&str>) -> PathBuf {
     find_project_root_rs(&p)
 }
 
+/// Project root for a command that takes a selector: `--project` wins, then
+/// the selector's file (`file.py::Symbol`), then the working directory.
+fn project_root_for_selector(project: Option<&str>, selector: &str) -> PathBuf {
+    if project.is_none() {
+        if let Some((file, _)) = selector.split_once("::") {
+            if Path::new(file).exists() {
+                return find_project_root_rs(Path::new(file));
+            }
+        }
+    }
+    project_root_from(project)
+}
+
 fn resolve_input_files(paths: &[String]) -> Vec<String> {
     if paths.is_empty() {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -739,10 +752,9 @@ fn run_rename(args: RenameArgs) -> Result<i32, String> {
 fn run_analyze(sub: AnalyzeSub) -> Result<i32, String> {
     match sub {
         AnalyzeSub::Refs(args) => {
-            let root = project_root_from(args.project.as_deref());
+            let root = project_root_for_selector(args.project.as_deref(), &args.selector);
             let mut db = NativeFactDb::open_or_build(&root)?;
-            let sym_name = args.selector.rsplit("::").next().unwrap_or(&args.selector);
-            let qns = db.resolve_symbol_qns(sym_name)?;
+            let qns = vec![db.resolve_selector_qn(&root, &args.selector)?];
             if args.callers {
                 let mut callers = Vec::new();
                 for qn in &qns {
@@ -873,12 +885,14 @@ fn run_analyze(sub: AnalyzeSub) -> Result<i32, String> {
             Ok(0)
         }
         AnalyzeSub::Impact(args) => {
-            let root = project_root_from(args.project.as_deref());
+            let Some(first) = args.selectors.first() else {
+                return Err("impact needs at least one symbol (file.py::Symbol or a name)".to_string());
+            };
+            let root = project_root_for_selector(args.project.as_deref(), first);
             let mut db = NativeFactDb::open_or_build(&root)?;
             let mut seeds = Vec::new();
             for s in &args.selectors {
-                let sym = s.rsplit("::").next().unwrap_or(s);
-                seeds.extend(db.resolve_symbol_qns(sym)?);
+                seeds.push(db.resolve_selector_qn(&root, s)?);
             }
             let edges = db.impact_closure(&seeds, args.max_depth)?;
             if args.json {

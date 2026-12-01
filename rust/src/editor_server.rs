@@ -327,9 +327,9 @@ impl NativeEditorEngine {
                     .or_else(|| params.get("selector"))
                     .and_then(|v| v.as_str())
                     .ok_or("missing 'symbol' parameter")?;
-                let sym_name = symbol.rsplit("::").next().unwrap_or(symbol);
+                let root = self.project_root.clone();
                 let db = self.ensure_facts()?;
-                let qns = db.resolve_symbol_qns(sym_name)?;
+                let qns = vec![db.resolve_selector_qn(&root, symbol)?];
                 let mut refs = Vec::new();
                 for qn in &qns {
                     for (sqn, fp, line, col, rk, fq, _blk) in
@@ -353,8 +353,9 @@ impl NativeEditorEngine {
                     .and_then(|v| v.as_str())
                     .ok_or("missing 'symbol' parameter")?;
                 let max_depth = params.get("max_depth").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let root = self.project_root.clone();
                 let db = self.ensure_facts()?;
-                let qns = db.resolve_symbol_qns(symbol)?;
+                let qns = vec![db.resolve_selector_qn(&root, symbol)?];
                 let mut all = Vec::new();
                 for qn in &qns {
                     all.extend(db.transitive_callers(qn, max_depth)?);
@@ -368,8 +369,9 @@ impl NativeEditorEngine {
                     .get("symbol")
                     .and_then(|v| v.as_str())
                     .ok_or("missing 'symbol' parameter")?;
+                let root = self.project_root.clone();
                 let db = self.ensure_facts()?;
-                let qns = db.resolve_symbol_qns(symbol)?;
+                let qns = vec![db.resolve_selector_qn(&root, symbol)?];
                 let mut all = Vec::new();
                 for qn in &qns {
                     all.extend(db.transitive_callees(qn)?);
@@ -389,10 +391,14 @@ impl NativeEditorEngine {
                     })
                     .unwrap_or_default();
                 let max_depth = params.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                if symbols.is_empty() {
+                    return Err("missing 'symbols' parameter".to_string());
+                }
+                let root = self.project_root.clone();
                 let db = self.ensure_facts()?;
                 let mut resolved = Vec::new();
                 for s in &symbols {
-                    resolved.extend(db.resolve_symbol_qns(s)?);
+                    resolved.push(db.resolve_selector_qn(&root, s)?);
                 }
                 let edges = db.impact_closure(&resolved, max_depth)?;
                 Ok(json!({ "seeds": resolved, "edges": edges }))

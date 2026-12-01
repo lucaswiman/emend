@@ -1149,7 +1149,102 @@ pub fn replace_pattern_in_files_rs(
     Ok(diffs)
 }
 
+/// Whether a file's text was parseable before an edit and no longer is.
+///
+/// A file that already had syntax errors cannot be judged, so only a clean
+/// file that the edit breaks counts.
+pub fn edit_breaks_syntax_rs(before: &str, after: &str, ext: &str) -> bool {
+    crate::validate_syntax_rs(before, ext, false) && !crate::validate_syntax_rs(after, ext, false)
+}
+
+/// Replace a file's contents through a temporary sibling and a rename, so a
+/// reader never observes a truncated file and a failed write leaves the
+/// original in place.
+pub fn write_file_atomic_rs(path: &Path, contents: &str) -> Result<(), String> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{}: not a file path", path.display()))?
+        .to_string_lossy();
+    let tmp_name = format!(".{name}.emend-tmp-{}", std::process::id());
+    let tmp = match dir {
+        Some(d) => d.join(&tmp_name),
+        None => std::path::PathBuf::from(&tmp_name),
+    };
+    let write = || -> std::io::Result<()> {
+        std::fs::write(&tmp, contents)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed to write {}: {e}", path.display())
+    })
+}
+
+/// Whether `name` can be written where an identifier is expected.
+fn is_identifier_like(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_alphabetic() || c == '_' || c == '$' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// The qualified name of the definition that `symbol_path` names in an
+/// indexed file: exactly `<module><sep><path>`, never a same-named member of
+/// another scope.
+fn definition_qn_for_path(
+    resolver: &ScopeResolver,
+    file: &Path,
+    symbol_path: &[String],
+    sep: &str,
+) -> Result<String, String> {
+    let suffix = symbol_path.join(sep);
+    let not_found = || format!("Symbol {} not found in {}", symbol_path.join("."), file.display());
+    let scope = resolver.file_scopes.get(file).ok_or_else(not_found)?;
+    let module = resolver.module_name_for_file(file);
+    let exact = if module.is_empty() {
+        suffix.clone()
+    } else {
+        format!("{module}{sep}{suffix}")
+    };
+    if scope.definitions.iter().any(|(qn, _)| qn.name == exact) {
+        return Ok(exact);
+    }
+    // Module names are derived per language; if the derivation here differs
+    // from the indexer's, the module-level definition is still the shortest
+    // name ending in the path. Anything less certain is refused.
+    let tail = format!("{sep}{suffix}");
+    let mut candidates: Vec<&str> = scope
+        .definitions
+        .iter()
+        .map(|(qn, _)| qn.name.as_str())
+        .filter(|name| *name == suffix || name.ends_with(&tail))
+        .collect();
+    candidates.sort_by_key(|name| name.len());
+    candidates.dedup();
+    match candidates.as_slice() {
+        [] => Err(not_found()),
+        [only] => Ok((*only).to_string()),
+        [first, second, ..] if first.len() < second.len() => Ok((*first).to_string()),
+        _ => Err(format!(
+            "Symbol {} is ambiguous in {}: {}",
+            symbol_path.join("."),
+            file.display(),
+            candidates.join(", ")
+        )),
+    }
+}
+
 /// Scope-aware cross-file symbol rename in pure Rust.
+///
+/// Every file is planned and checked before any file is written: a name
+/// collision, a reference whose binding would change, a file that cannot be
+/// read or would stop parsing aborts the whole rename with nothing written.
 pub fn rename_symbol_in_project_rs(
     project_root: &Path,
     file_path: &Path,
@@ -1157,35 +1252,37 @@ pub fn rename_symbol_in_project_rs(
     new_name: &str,
     apply: bool,
 ) -> Result<Vec<FileDiffRs>, String> {
-    let abs_file = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    if symbol_path.is_empty() {
+        return Err("rename needs a symbol (file.py::Symbol)".to_string());
+    }
+    if !is_identifier_like(new_name) {
+        return Err(format!("Invalid new name {new_name:?}: not an identifier"));
+    }
+    let abs_file = std::fs::canonicalize(file_path)
+        .map_err(|e| format!("{}: {e}", file_path.display()))?;
     let ext = abs_file
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("py");
     let cfg = config_for_ext(ext);
-    let source = std::fs::read_to_string(&abs_file).map_err(|e| e.to_string())?;
+    // tree-sitter accepts some reserved words where an identifier is expected
+    // (`def class(x):` parses), so the syntax check below cannot catch these.
+    if cfg.trace.keywords.iter().any(|kw| kw == new_name) {
+        return Err(format!("Invalid new name {new_name:?}: reserved word"));
+    }
+    let source = std::fs::read_to_string(&abs_file)
+        .map_err(|e| format!("{}: {e}", abs_file.display()))?;
     let tree =
         parse_by_extension(&source, ext).ok_or_else(|| "Failed to parse target file".to_string())?;
 
     let mut resolver = ScopeResolver::new(cfg.clone(), project_root.to_path_buf());
     resolver.index_file(&abs_file, &source, &tree);
-
-    let sym_suffix = symbol_path.join(&cfg.qualified_names.module_separator);
-    let target_qn = resolver
-        .file_scopes
-        .get(&abs_file)
-        .and_then(|fs| {
-            fs.definitions
-                .iter()
-                .find(|(qn, _)| {
-                    qn.name == sym_suffix
-                        || qn
-                            .name
-                            .ends_with(&format!("{}{sym_suffix}", cfg.qualified_names.module_separator))
-                })
-                .map(|(qn, _)| qn.name.clone())
-        })
-        .ok_or_else(|| format!("Symbol {sym_suffix:?} not found in {}", abs_file.display()))?;
+    let target_qn = definition_qn_for_path(
+        &resolver,
+        &abs_file,
+        symbol_path,
+        &cfg.qualified_names.module_separator,
+    )?;
 
     // Collect candidate project files of the same language
     let exts: &[&str] = match ext {
@@ -1197,37 +1294,55 @@ pub fn rename_symbol_in_project_rs(
     let all_files = crate::scanner::collect_files(project_root, exts, crate::scanner::SKIP_DIRS);
     let old_leaf = symbol_path.last().map(String::as_str).unwrap_or("");
 
-    let mut diffs = Vec::new();
+    // Phase 1: plan every file. Nothing is written until all of them succeed.
+    let mut planned: Vec<(std::path::PathBuf, String, String)> = Vec::new();
     for f in all_files {
-        let Ok(content) = std::fs::read_to_string(&f) else {
-            continue;
-        };
-        if !content.contains(old_leaf) {
+        let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        if memchr::memmem::find(&bytes, old_leaf.as_bytes()).is_none() {
             continue;
         }
+        let content = String::from_utf8(bytes).map_err(|_| {
+            format!(
+                "{}: mentions {old_leaf:?} but is not valid UTF-8; rename aborted, nothing written",
+                f.display()
+            )
+        })?;
         let f_ext = f.extension().and_then(|e| e.to_str()).unwrap_or(ext);
-        let Some(ftree) = parse_by_extension(&content, f_ext) else {
-            continue;
-        };
+        let ftree = parse_by_extension(&content, f_ext).ok_or_else(|| {
+            format!("{}: cannot be parsed; rename aborted, nothing written", f.display())
+        })?;
         let mut r = ScopeResolver::new(cfg.clone(), project_root.to_path_buf());
         r.index_file(&f, &content, &ftree);
-        let Ok(updated) = r.rename_symbol_content_rs(&f, &content, &target_qn, new_name) else {
+        let updated = r
+            .rename_symbol_content_rs(&f, &content, &target_qn, new_name)
+            .map_err(|e| format!("{e} (in {}); nothing written", f.display()))?;
+        if updated == content {
             continue;
-        };
-        if updated != content {
-            let f_str = f.to_string_lossy().into_owned();
-            let diff = unified_diff_rs(&f_str, &content, &updated);
-            if apply {
-                std::fs::write(&f, &updated).map_err(|e| e.to_string())?;
-            }
-            diffs.push(FileDiffRs {
-                file: f_str,
-                diff,
-                replacements: 1,
-            });
         }
+        if edit_breaks_syntax_rs(&content, &updated, f_ext) {
+            return Err(format!(
+                "Renaming to {new_name:?} would leave {} unparseable; nothing written",
+                f.display()
+            ));
+        }
+        planned.push((f, content, updated));
     }
 
+    // Phase 2: report, and write only when asked to.
+    let mut diffs = Vec::with_capacity(planned.len());
+    for (f, content, updated) in &planned {
+        let f_str = f.to_string_lossy().into_owned();
+        diffs.push(FileDiffRs {
+            diff: unified_diff_rs(&f_str, content, updated),
+            file: f_str,
+            replacements: 1,
+        });
+    }
+    if apply {
+        for (f, _, updated) in &planned {
+            write_file_atomic_rs(f, updated)?;
+        }
+    }
     Ok(diffs)
 }
 
