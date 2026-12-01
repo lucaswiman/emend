@@ -356,7 +356,10 @@ pub fn find_duplicates_in_files_rs(
     let payloads: Vec<(String, FileDuplicatePayload)> = files
         .par_iter()
         .filter_map(|fp| {
-            let content = std::fs::read_to_string(fp).ok()?;
+            // Decode with replacement, like `extract_duplicate_payloads_from_paths`:
+            // one invalid byte must not hide a whole file from the analysis.
+            let bytes = std::fs::read(fp).ok()?;
+            let content = String::from_utf8_lossy(&bytes);
             let payload = extract_file_duplicate_payload(fp, &content, mode);
             Some((fp.clone(), payload))
         })
@@ -1765,6 +1768,40 @@ def handle_records(records):
         );
         assert!(!exact.is_empty(), "expected exact duplicate cluster");
         assert_eq!(exact[0].members.len(), 2);
+    }
+
+    #[test]
+    fn file_duplicates_read_invalid_utf8_lossily() {
+        // A stray Latin-1 byte must not make a file invisible: the PyO3 path
+        // (`extract_duplicate_payloads_from_paths`) and the Python code before
+        // it decode with replacement, and so must this entry point.
+        let body = "\
+    result = []
+    for item in items:
+        if item.is_valid():
+            transformed = item.transform()
+            result.append(transformed)
+    return result
+";
+        let dir = std::env::temp_dir().join(format!("emend-dup-lossy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for name in ["a.py", "b.py"] {
+            let mut bytes = b"# caf\xe9 \xff\n".to_vec();
+            bytes.extend_from_slice(format!("def process_{}(items):\n{body}", &name[..1]).as_bytes());
+            assert!(std::str::from_utf8(&bytes).is_err());
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            files.push(path.to_string_lossy().into_owned());
+        }
+
+        let clusters = find_duplicates_in_files_rs(&files, "all", 3, 0.0, 50);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(!clusters.is_empty(), "files with invalid UTF-8 were skipped");
+        let mut members: Vec<&str> = clusters[0].members.iter().map(|m| m.file.as_str()).collect();
+        members.sort_unstable();
+        assert_eq!(members, files.iter().map(String::as_str).collect::<Vec<_>>());
     }
 
     #[test]
