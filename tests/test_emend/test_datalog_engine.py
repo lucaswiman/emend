@@ -459,3 +459,120 @@ class TestStrings:
 
     def test_non_ascii_text_is_kept(self, db):
         assert rows(db, "?[a] := a = 'λ → café'") == [["λ → café"]]
+
+
+class TestArithmetic:
+    def test_division_is_floating_point(self, db):
+        row, = rows(db, "?[a, b, c] := a = 7 / 2, b = 4 / 2, c = 7.0 / 2")
+        assert row == [3.5, 2.0, 3.5]
+        assert [type(cell) for cell in row] == [float, float, float]
+
+    def test_mixed_integer_and_float(self, db):
+        row, = rows(db, "?[a, b, c, d] := a = 1 + 2.0, b = 3 * 2, c = 2 * 3.5, d = 7 - 2.0")
+        assert row == [3.0, 6, 7.0, 5.0]
+        assert [type(cell) for cell in row] == [float, int, float, float]
+
+    def test_modulo_and_power(self, db):
+        row, = rows(db, "?[a, b, c, d, e] := a = 7 % 3, b = 7 % -3, c = -7 % 3, d = 7.5 % 2, e = 2 ^ 3")
+        assert row == [1, 1, -1, 1.5, 8.0]
+
+    def test_precedence(self, db):
+        row, = rows(db, "?[a, b, c, d, e, f] := a = 7 % 3 + 1, b = 2 + 3 * 4, c = 2 * 3 ^ 2, "
+                        "d = 2 ^ 3 ^ 2, e = 10 - 2 - 3, f = -2 ^ 2")
+        assert row == [3, 14, 18.0, 512.0, 5, 4.0]
+
+    def test_minimum_integer_edge_cases(self, db):
+        big = 9223372036854775807
+        assert rows(db, f"?[a] := a = (0 - {big} - 1) % (0 - 1)") == [[0]]
+        assert rows(db, f"?[a] := a = (0 - {big} - 1) / (0 - 1)") == [[float(big + 1)]]
+
+    def test_unary_minus(self, db):
+        assert rows(db, "?[a, b, c] := a = - -3, b = 3 - -3, c = 3 -3") == [[3, 6, 0]]
+
+    def test_boolean_operators(self, db):
+        row, = rows(db, "?[a, b, c, d] := a = true && false || true, b = true || false && false, "
+                        "c = 5 > 3 && 2 > 1, d = !(true || true)")
+        assert row == [True, True, True, False]
+
+    def test_concatenation_operator(self, db):
+        assert rows(db, "?[a, b] := a = [1] ++ [2], b = 'a' ++ 'b' ++ 'c'") == [[[1, 2], "abc"]]
+
+    @pytest.mark.parametrize("expression", [
+        "1 + 'a'", "'a' + 'b'", "'a' ++ 1", "-true", "!1", "1 && true", "'a' * 2",
+    ])
+    def test_type_errors_are_rejected(self, db, expression):
+        rejected(db, f"?[a] := a = {expression}")
+
+
+class TestComparisons:
+    def test_equality_is_numeric_across_integer_and_float(self, db):
+        row, = rows(db, "?[a, b, c, d] := a = 1 == 1.0, b = null == null, c = 1 == 'a', d = 1 != 'a'")
+        assert row == [True, True, False, True]
+
+    def test_ordering_within_a_type(self, db):
+        row, = rows(db, "?[a, b, c, d] := a = 1 < 2.5, b = 'a' < 'b', c = [1, 2] < [1, 3], d = true < false")
+        assert row == [True, True, True, False]
+
+    @pytest.mark.parametrize("expression", ["1 < 'z'", "null < 1", "'a' >= 1", "[1] < 1"])
+    def test_ordering_across_types_is_rejected(self, db, expression):
+        rejected(db, f"?[a] := a = {expression}", match="compar")
+
+    def test_equality_binds_tighter_than_ordering(self, db):
+        rejected(db, "?[a] := a = 1 < 2 == true", match="compar")
+        assert rows(db, "?[a] := a = 1 + 2 > 2") == [[True]]
+
+    def test_integer_and_float_are_distinct_values(self, db):
+        assert rows(db, "?[a] <- [[1], [1.0], ['1'], [null], [true]]") == [
+            [None], [True], [1], [1.0], ["1"],
+        ]
+        assert [type(row[0]) for row in rows(db, "?[a] <- [[2], [1.0], [1]] :order a")] == [
+            int, float, int,
+        ]
+        assert rows(db, "v[a, b] <- [[1, 1.0]]\nw[b] <- [[1]]\n?[a] := v[_, a], w[a]") == []
+        assert rows(db, "v[a] <- [[1], [1.0]]\n?[count(a)] := v[a]") == [[2]]
+        assert rows(db, "?[a] := a = [1, 2] == [1, 2.0]") == [[False]]
+
+    def test_a_condition_has_to_be_boolean(self, db):
+        rejected(db, "?[a] := a = 1, a", match="boolean")
+        rejected(db, A123 + "?[x] := a[x], null", match="boolean")
+        rejected(db, A123 + "?[x] := a[x], x == 1 && 'x'", match="boolean")
+        assert rows(db, A123 + "?[x] := a[x], true") == [[1], [2], [3]]
+
+
+class TestStringFunctions:
+    def test_on_strings(self, db):
+        row, = rows(db, "?[a, b, c, d, e, f] := a = starts_with('abc', 'ab'), b = ends_with('abc', 'bc'), "
+                        "c = str_includes('abc', 'x'), d = lowercase('AbC'), e = uppercase('AbC'), "
+                        "f = length('héllo')")
+        assert row == [True, True, False, "abc", "ABC", 5]
+
+    @pytest.mark.parametrize("call", [
+        "starts_with(x, 'a')", "ends_with(x, 'a')", "str_includes(x, 'a')",
+        "lowercase(x)", "uppercase(x)", "length(x)", "concat('x', x)",
+    ])
+    def test_on_a_number_is_rejected(self, db, call):
+        rejected(db, f"v[x] <- [[1]]\n?[x, b] := v[x], b = {call}")
+
+    def test_filter_on_an_interned_id_is_rejected_not_empty(self, db):
+        db.put_relations({"symbol": [["m.f", "m.py", "f", "function", 1, 2, ""]]})
+        message = rejected(db, "?[n] := *symbol{name: n, file_path: fp}, ends_with(fp, '.py')")
+        assert "interned" in message
+        assert rows(db, "?[n] := *symbol{name: n, file_path: fp}, *interned[fp, text], "
+                        "ends_with(text, '.py')") == [["f"]]
+
+    def test_concat(self, db):
+        assert rows(db, "?[a, b, c] := a = concat('a', 'b', 'c'), b = concat([1], [2, 3]), c = concat('a')") == [
+            ["abc", [1, 2, 3], "a"],
+        ]
+
+    def test_to_string(self, db):
+        query = ("v[x] <- [['a'], [1], [null], [1.5], [true], [1.0]]\n"
+                 "?[x, s] := v[x], s = to_string(x)")
+        assert rows(db, query) == [
+            [None, "null"], [True, "true"], [1, "1"], [1.0, "1.0"], [1.5, "1.5"], ["a", "a"],
+        ]
+        assert rows(db, "?[s] := s = to_string([1, 'b', null, 1.5, true])") == [['[1,"b",null,1.5,true]']]
+
+    def test_min_and_max_functions(self, db):
+        assert rows(db, "?[a, b, c] := a = max(1, 2.5, 2), b = min(1, 2.5, 2), c = min(3)") == [[2.5, 1, 3]]
+        rejected(db, "?[a] := a = max(1, 'a')")

@@ -69,13 +69,6 @@ impl DValue {
         }
     }
 
-    pub(crate) fn as_str(&self) -> Option<&str> {
-        match self {
-            DValue::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
     #[cfg(feature = "python")]
     pub(crate) fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
         Self::from_py_nested(obj, 0)
@@ -175,8 +168,16 @@ impl Ord for DValue {
             (DValue::Bool(a), DValue::Bool(b)) => a.cmp(b),
             (DValue::Int(a), DValue::Int(b)) => a.cmp(b),
             (DValue::Float(a), DValue::Float(b)) => a.total_cmp(b),
-            (DValue::Int(a), DValue::Float(b)) => (*a as f64).total_cmp(b),
-            (DValue::Float(a), DValue::Int(b)) => a.total_cmp(&(*b as f64)),
+            // 1 and 1.0 are different values, as in CozoDB: both can be rows of
+            // one relation and they do not join.  They sort together, the
+            // integer first.  (`==` in an expression compares them as numbers:
+            // see `values_equal`.)
+            (DValue::Int(a), DValue::Float(b)) => {
+                (*a as f64).total_cmp(b).then(Ordering::Less)
+            }
+            (DValue::Float(a), DValue::Int(b)) => {
+                a.total_cmp(&(*b as f64)).then(Ordering::Greater)
+            }
             (DValue::Str(a), DValue::Str(b)) => a.cmp(b),
             (DValue::Bytes(a), DValue::Bytes(b)) => a.cmp(b),
             (DValue::List(a), DValue::List(b)) => a.cmp(b),
@@ -198,13 +199,7 @@ impl Hash for DValue {
             DValue::Null => {}
             DValue::Bool(b) => b.hash(state),
             DValue::Int(i) => i.hash(state),
-            DValue::Float(f) => {
-                if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
-                    (*f as i64).hash(state);
-                } else {
-                    f.to_bits().hash(state);
-                }
-            }
+            DValue::Float(f) => f.to_bits().hash(state),
             DValue::Str(s) => s.hash(state),
             DValue::Bytes(b) => b.hash(state),
             DValue::List(items) => items.hash(state),
@@ -247,6 +242,9 @@ enum Tok {
     OrOr,        // ||
     Bang,        // !
     Plus,        // +
+    PlusPlus,    // ++
+    Percent,     // %
+    Caret,       // ^
     Minus,       // -
     Slash,       // /
     FatArrow,    // =>
@@ -492,7 +490,20 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
             b'+' => {
-                out.push(Tok::Plus);
+                if i + 1 < len && bytes[i + 1] == b'+' {
+                    out.push(Tok::PlusPlus);
+                    i += 2;
+                } else {
+                    out.push(Tok::Plus);
+                    i += 1;
+                }
+            }
+            b'%' => {
+                out.push(Tok::Percent);
+                i += 1;
+            }
+            b'^' => {
+                out.push(Tok::Caret);
                 i += 1;
             }
             b'-' => {
@@ -666,6 +677,9 @@ enum BinOp {
     Sub,
     Mul,
     Div,
+    Mod,
+    Pow,
+    Concat,
 }
 
 #[derive(Debug, Clone)]
@@ -1437,7 +1451,7 @@ impl Parser {
 
     /// The binary operator at the cursor, its binding power (a higher power
     /// binds tighter) and whether it associates to the right.  The order is
-    /// CozoScript's: `||`, `&&`, ordering, equality, `+ -`, `* /`.
+    /// CozoScript's: `||`, `&&`, ordering, equality, `%`, `+ - ++`, `* /`, `^`.
     fn peek_binary(&self) -> Option<(BinaryOp, u8, bool)> {
         Some(match self.peek() {
             Tok::OrOr => (BinaryOp::Or, 1, false),
@@ -1450,10 +1464,13 @@ impl Parser {
             Tok::Ident(s) if s == "in" => (BinaryOp::Bin(BinOp::In), 3, false),
             Tok::Eq => (BinaryOp::Bin(BinOp::Eq), 4, false),
             Tok::Ne => (BinaryOp::Bin(BinOp::Ne), 4, false),
+            Tok::Percent => (BinaryOp::Bin(BinOp::Mod), 5, false),
             Tok::Plus => (BinaryOp::Bin(BinOp::Add), 6, false),
+            Tok::PlusPlus => (BinaryOp::Bin(BinOp::Concat), 6, false),
             Tok::Minus => (BinaryOp::Bin(BinOp::Sub), 6, false),
             Tok::Star => (BinaryOp::Bin(BinOp::Mul), 7, false),
             Tok::Slash => (BinaryOp::Bin(BinOp::Div), 7, false),
+            Tok::Caret => (BinaryOp::Bin(BinOp::Pow), 8, true),
             _ => return None,
         })
     }
@@ -1608,67 +1625,72 @@ fn eval_expr(
             checked_list(vals)
         }
         Expr::Not(inner) => {
-            let v = eval_expr(inner, env, params)?;
-            Ok(DValue::Bool(!as_bool(&v)))
+            let value = eval_expr(inner, env, params)?;
+            Ok(DValue::Bool(!expect_bool(&value, "'negate' (`!`)")?))
         }
         Expr::Neg(inner) => match eval_expr(inner, env, params)? {
             DValue::Int(i) => Ok(DValue::Int(i.wrapping_neg())),
             DValue::Float(f) => Ok(DValue::Float(-f)),
-            other => Err(format!("cannot negate {other:?}")),
+            other => Err(format!(
+                "minus can only be applied to numbers, got {}",
+                describe(&other)
+            )),
         },
+        // Every operand is evaluated, as in CozoDB: an error in a later
+        // operand is reported even when an earlier one decides the result.
         Expr::And(items) => {
+            let mut all = true;
             for item in items {
-                if !as_bool(&eval_expr(item, env, params)?) {
-                    return Ok(DValue::Bool(false));
-                }
+                all &= expect_bool(&eval_expr(item, env, params)?, "'and' (`&&`)")?;
             }
-            Ok(DValue::Bool(true))
+            Ok(DValue::Bool(all))
         }
         Expr::Or(items) => {
+            let mut any = false;
             for item in items {
-                if as_bool(&eval_expr(item, env, params)?) {
-                    return Ok(DValue::Bool(true));
-                }
+                any |= expect_bool(&eval_expr(item, env, params)?, "'or' (`||`)")?;
             }
-            Ok(DValue::Bool(false))
+            Ok(DValue::Bool(any))
         }
         Expr::Bin { op, left, right } => {
             let l = eval_expr(left, env, params)?;
             let r = eval_expr(right, env, params)?;
             Ok(match op {
-                BinOp::Eq => DValue::Bool(l == r),
-                BinOp::Ne => DValue::Bool(l != r),
-                BinOp::Lt => DValue::Bool(l < r),
-                BinOp::Le => DValue::Bool(l <= r),
-                BinOp::Gt => DValue::Bool(l > r),
-                BinOp::Ge => DValue::Bool(l >= r),
+                BinOp::Eq => DValue::Bool(values_equal(&l, &r)),
+                BinOp::Ne => DValue::Bool(!values_equal(&l, &r)),
+                BinOp::Lt => DValue::Bool(compare(&l, &r)? == Ordering::Less),
+                BinOp::Le => DValue::Bool(compare(&l, &r)? != Ordering::Greater),
+                BinOp::Gt => DValue::Bool(compare(&l, &r)? == Ordering::Greater),
+                BinOp::Ge => DValue::Bool(compare(&l, &r)? != Ordering::Less),
                 BinOp::In => match r {
                     DValue::List(items) => DValue::Bool(items.contains(&l)),
                     _ => return Err("right-hand side of 'in' must be a list".into()),
                 },
-                BinOp::Add => match (l, r) {
-                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a.wrapping_add(b)),
-                    (DValue::Float(a), DValue::Float(b)) => DValue::Float(a + b),
-                    (DValue::Int(a), DValue::Float(b)) => DValue::Float(a as f64 + b),
-                    (DValue::Float(a), DValue::Int(b)) => DValue::Float(a + b as f64),
-                    (DValue::Str(a), DValue::Str(b)) => DValue::Str(a + &b),
-                    (a, b) => return Err(format!("cannot add {a:?} and {b:?}")),
+                BinOp::Add => arithmetic("addition", &l, &r, i64::wrapping_add, |a, b| a + b)?,
+                BinOp::Sub => arithmetic("subtraction", &l, &r, i64::wrapping_sub, |a, b| a - b)?,
+                BinOp::Mul => {
+                    arithmetic("multiplication", &l, &r, i64::wrapping_mul, |a, b| a * b)?
+                }
+                // Division is always floating point: 7 / 2 is 3.5, 4 / 2 is 2.0.
+                BinOp::Div => {
+                    let (a, b) = both_numbers("division", &l, &r)?;
+                    DValue::Float(a / b)
+                }
+                BinOp::Mod => match (&l, &r) {
+                    (DValue::Int(_), DValue::Int(0)) => {
+                        return Err("'mod' requires a non-zero divisor".into());
+                    }
+                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a.wrapping_rem(*b)),
+                    _ => {
+                        let (a, b) = both_numbers("'mod' (`%`)", &l, &r)?;
+                        DValue::Float(a % b)
+                    }
                 },
-                BinOp::Sub => match (l, r) {
-                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a.wrapping_sub(b)),
-                    (DValue::Float(a), DValue::Float(b)) => DValue::Float(a - b),
-                    (a, b) => return Err(format!("cannot subtract {a:?} and {b:?}")),
-                },
-                BinOp::Mul => match (l, r) {
-                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a.wrapping_mul(b)),
-                    (DValue::Float(a), DValue::Float(b)) => DValue::Float(a * b),
-                    (a, b) => return Err(format!("cannot multiply {a:?} and {b:?}")),
-                },
-                BinOp::Div => match (l, r) {
-                    (DValue::Int(a), DValue::Int(b)) if b != 0 => DValue::Int(a.wrapping_div(b)),
-                    (DValue::Float(a), DValue::Float(b)) if b != 0.0 => DValue::Float(a / b),
-                    (a, b) => return Err(format!("cannot divide {a:?} by {b:?}")),
-                },
+                BinOp::Pow => {
+                    let (a, b) = both_numbers("exponentiation", &l, &r)?;
+                    DValue::Float(a.powf(b))
+                }
+                BinOp::Concat => concatenate("`++`", vec![l, r])?,
             })
         }
         Expr::Call { func, args } => {
@@ -1676,71 +1698,214 @@ fn eval_expr(
                 .iter()
                 .map(|a| eval_expr(a, env, params))
                 .collect::<Result<Vec<_>, _>>()?;
-            match func.as_str() {
-                "starts_with" if vals.len() == 2 => {
-                    let s = vals[0].as_str().unwrap_or("");
-                    let p = vals[1].as_str().unwrap_or("");
-                    Ok(DValue::Bool(s.starts_with(p)))
-                }
-                "ends_with" if vals.len() == 2 => {
-                    let s = vals[0].as_str().unwrap_or("");
-                    let p = vals[1].as_str().unwrap_or("");
-                    Ok(DValue::Bool(s.ends_with(p)))
-                }
-                "str_includes" if vals.len() == 2 => {
-                    let s = vals[0].as_str().unwrap_or("");
-                    let p = vals[1].as_str().unwrap_or("");
-                    Ok(DValue::Bool(s.contains(p)))
-                }
-                "lowercase" if vals.len() == 1 => {
-                    Ok(DValue::Str(vals[0].as_str().unwrap_or("").to_lowercase()))
-                }
-                "uppercase" if vals.len() == 1 => {
-                    Ok(DValue::Str(vals[0].as_str().unwrap_or("").to_uppercase()))
-                }
-                "concat" => {
-                    let mut out = String::new();
-                    for v in &vals {
-                        match v {
-                            DValue::Str(s) => out.push_str(s),
-                            DValue::Int(i) => out.push_str(&i.to_string()),
-                            _ => {}
-                        }
-                    }
-                    Ok(DValue::Str(out))
-                }
-                "is_in" if vals.len() == 2 => match &vals[1] {
-                    DValue::List(items) => Ok(DValue::Bool(items.contains(&vals[0]))),
-                    _ => Err("second argument to is_in must be a list".into()),
-                },
-                "length" if vals.len() == 1 => match &vals[0] {
-                    DValue::Str(s) => Ok(DValue::Int(s.chars().count() as i64)),
-                    DValue::List(items) => Ok(DValue::Int(items.len() as i64)),
-                    DValue::Bytes(b) => Ok(DValue::Int(b.len() as i64)),
-                    _ => Ok(DValue::Int(0)),
-                },
-                "to_string" if vals.len() == 1 => Ok(DValue::Str(match &vals[0] {
-                    DValue::Str(s) => s.clone(),
-                    DValue::Int(i) => i.to_string(),
-                    DValue::Float(f) => f.to_string(),
-                    DValue::Bool(b) => b.to_string(),
-                    DValue::Null => "null".to_owned(),
-                    other => format!("{other:?}"),
-                })),
-                "max" if !vals.is_empty() => Ok(vals.into_iter().max().unwrap_or(DValue::Null)),
-                "min" if !vals.is_empty() => Ok(vals.into_iter().min().unwrap_or(DValue::Null)),
-                other => Err(format!("unsupported Datalog function {other:?}")),
-            }
+            call_function(func, vals)
         }
     }
 }
 
-fn as_bool(v: &DValue) -> bool {
-    match v {
-        DValue::Bool(b) => *b,
-        DValue::Null => false,
-        DValue::Int(i) => *i != 0,
-        _ => true,
+/// How a value reads in an error message.
+fn describe(value: &DValue) -> String {
+    match value {
+        DValue::Null => "null".to_owned(),
+        DValue::Bool(b) => format!("the boolean {b}"),
+        DValue::Int(i) if is_interned_id(*i) => format!(
+            "the interned id {i} (a path or qualified name is stored as an id: bind its \
+             text with *interned[id, text])"
+        ),
+        DValue::Int(i) => format!("the integer {i}"),
+        DValue::Float(f) => format!("the float {f}"),
+        DValue::Str(s) => {
+            let shown: String = s.chars().take(40).collect();
+            format!("the string {shown:?}")
+        }
+        DValue::Bytes(_) => "a bytes value".to_owned(),
+        DValue::List(_) => "a list".to_owned(),
+    }
+}
+
+fn expect_bool(value: &DValue, operator: &str) -> Result<bool, String> {
+    match value {
+        DValue::Bool(b) => Ok(*b),
+        other => Err(format!("{operator} requires booleans, got {}", describe(other))),
+    }
+}
+
+fn expect_str<'a>(value: &'a DValue, function: &str) -> Result<&'a str, String> {
+    match value {
+        DValue::Str(s) => Ok(s),
+        other => Err(format!("'{function}' requires strings, got {}", describe(other))),
+    }
+}
+
+fn as_number(value: &DValue) -> Option<f64> {
+    match value {
+        DValue::Int(i) => Some(*i as f64),
+        DValue::Float(f) => Some(*f),
+        _ => None,
+    }
+}
+
+fn both_numbers(operation: &str, left: &DValue, right: &DValue) -> Result<(f64, f64), String> {
+    match (as_number(left), as_number(right)) {
+        (Some(a), Some(b)) => Ok((a, b)),
+        (None, _) => Err(format!("{operation} requires numbers, got {}", describe(left))),
+        (_, None) => Err(format!("{operation} requires numbers, got {}", describe(right))),
+    }
+}
+
+/// `+`, `-` and `*`: integers stay integers and wrap, as in CozoDB; a float
+/// on either side makes the result a float.
+fn arithmetic(
+    operation: &str,
+    left: &DValue,
+    right: &DValue,
+    on_ints: fn(i64, i64) -> i64,
+    on_floats: fn(f64, f64) -> f64,
+) -> Result<DValue, String> {
+    if let (DValue::Int(a), DValue::Int(b)) = (left, right) {
+        return Ok(DValue::Int(on_ints(*a, *b)));
+    }
+    let (a, b) = both_numbers(operation, left, right).map_err(|error| {
+        if matches!((left, right), (DValue::Str(_), DValue::Str(_))) {
+            format!("{error}; strings are joined with `++` or concat()")
+        } else {
+            error
+        }
+    })?;
+    Ok(DValue::Float(on_floats(a, b)))
+}
+
+/// `==`: numbers compare by value, so `1 == 1.0`; anything else has to be
+/// the same value.
+fn values_equal(left: &DValue, right: &DValue) -> bool {
+    match (left, right) {
+        (DValue::Int(a), DValue::Float(b)) | (DValue::Float(b), DValue::Int(a)) => {
+            (*a as f64) == *b
+        }
+        (DValue::Float(a), DValue::Float(b)) => a == b,
+        _ => left == right,
+    }
+}
+
+/// `<`, `<=`, `>`, `>=`: only values of one type are ordered.  Comparing a
+/// number with a string is a mistake in the query (most often an interned id
+/// compared with text), and CozoDB rejects it too.
+fn compare(left: &DValue, right: &DValue) -> Result<Ordering, String> {
+    if let (Some(a), Some(b)) = (as_number(left), as_number(right)) {
+        return Ok(match (left, right) {
+            (DValue::Int(x), DValue::Int(y)) => x.cmp(y),
+            _ => a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b)),
+        });
+    }
+    if left.type_rank() == right.type_rank() {
+        return Ok(left.cmp(right));
+    }
+    Err(format!(
+        "comparison can only be done between the same datatypes, got {} and {}",
+        describe(left),
+        describe(right)
+    ))
+}
+
+/// Strings joined into a string, or lists into a list.
+fn concatenate(what: &str, values: Vec<DValue>) -> Result<DValue, String> {
+    if values.iter().all(|value| matches!(value, DValue::Str(_))) {
+        let mut out = String::new();
+        for value in &values {
+            if let DValue::Str(s) = value {
+                out.push_str(s);
+            }
+        }
+        return Ok(DValue::Str(out));
+    }
+    if values.iter().all(|value| matches!(value, DValue::List(_))) {
+        let mut out = Vec::new();
+        for value in values {
+            if let DValue::List(items) = value {
+                out.extend(items);
+            }
+        }
+        return checked_list(out);
+    }
+    let odd = values
+        .iter()
+        .find(|value| !matches!(value, DValue::Str(_)))
+        .or_else(|| values.iter().find(|value| !matches!(value, DValue::List(_))))
+        .map(describe)
+        .unwrap_or_default();
+    Err(format!(
+        "{what} requires strings, or lists, got {odd}; convert with to_string() first"
+    ))
+}
+
+/// A value as CozoDB's `to_string` writes it: text as it is, anything else as
+/// compact JSON.
+fn value_text(value: &DValue, nested: bool) -> String {
+    match value {
+        DValue::Str(s) if !nested => s.clone(),
+        DValue::Str(s) => serde_json::Value::String(s.clone()).to_string(),
+        DValue::Null => "null".to_owned(),
+        DValue::Bool(b) => b.to_string(),
+        DValue::Int(i) => i.to_string(),
+        DValue::Float(f) => serde_json::Number::from_f64(*f)
+            .map_or_else(|| f.to_string(), |number| number.to_string()),
+        DValue::Bytes(bytes) => serde_json::json!(bytes).to_string(),
+        DValue::List(items) => {
+            let parts: Vec<String> = items.iter().map(|item| value_text(item, true)).collect();
+            format!("[{}]", parts.join(","))
+        }
+    }
+}
+
+/// Apply a function from [`function_arity`]; the argument count is checked
+/// when the query is planned.  Functions are strict about types: applied to
+/// the wrong type they are an error, not `false` or an empty string.
+fn call_function(func: &str, vals: Vec<DValue>) -> Result<DValue, String> {
+    match func {
+        "starts_with" => Ok(DValue::Bool(
+            expect_str(&vals[0], func)?.starts_with(expect_str(&vals[1], func)?),
+        )),
+        "ends_with" => Ok(DValue::Bool(
+            expect_str(&vals[0], func)?.ends_with(expect_str(&vals[1], func)?),
+        )),
+        "str_includes" => Ok(DValue::Bool(
+            expect_str(&vals[0], func)?.contains(expect_str(&vals[1], func)?),
+        )),
+        "lowercase" => Ok(DValue::Str(expect_str(&vals[0], func)?.to_lowercase())),
+        "uppercase" => Ok(DValue::Str(expect_str(&vals[0], func)?.to_uppercase())),
+        "concat" => concatenate("'concat'", vals),
+        "is_in" => match &vals[1] {
+            DValue::List(items) => Ok(DValue::Bool(items.contains(&vals[0]))),
+            other => Err(format!(
+                "right hand side of 'is_in' must be a list, got {}",
+                describe(other)
+            )),
+        },
+        "length" => match &vals[0] {
+            DValue::Str(s) => Ok(DValue::Int(s.chars().count() as i64)),
+            DValue::List(items) => Ok(DValue::Int(items.len() as i64)),
+            DValue::Bytes(b) => Ok(DValue::Int(b.len() as i64)),
+            other => Err(format!(
+                "'length' requires lists, strings or bytes, got {}",
+                describe(other)
+            )),
+        },
+        "to_string" => Ok(DValue::Str(value_text(&vals[0], false))),
+        "max" | "min" => {
+            if let Some(odd) = vals.iter().find(|value| as_number(value).is_none()) {
+                return Err(format!(
+                    "'{func}' can only be applied to numbers, got {}",
+                    describe(odd)
+                ));
+            }
+            let picked = if func == "max" {
+                vals.into_iter().max()
+            } else {
+                vals.into_iter().min()
+            };
+            Ok(picked.unwrap_or(DValue::Null))
+        }
+        other => Err(format!("No implementation found for function `{other}`")),
     }
 }
 
@@ -2504,8 +2669,16 @@ fn eval_rule_body(
             BodyItem::Filter(expr) => {
                 let mut next_envs = Vec::new();
                 for env in envs {
-                    if as_bool(&eval_expr(expr, &env, params)?) {
-                        next_envs.push(env);
+                    match eval_expr(expr, &env, params)? {
+                        DValue::Bool(true) => next_envs.push(env),
+                        DValue::Bool(false) => {}
+                        other => {
+                            return Err(format!(
+                                "Found {} where a boolean value is expected: a condition \
+                                 has to be true or false",
+                                describe(&other)
+                            ));
+                        }
                     }
                 }
                 envs = next_envs;
@@ -2515,7 +2688,8 @@ fn eval_rule_body(
                 for mut env in envs {
                     let val = eval_expr(expr, &env, params)?;
                     if let Some(existing) = env.get(var) {
-                        if existing != &val {
+                        // A bound variable is compared, as `==` compares.
+                        if !values_equal(existing, &val) {
                             continue;
                         }
                     } else {
