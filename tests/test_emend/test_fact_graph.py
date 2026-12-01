@@ -550,6 +550,28 @@ class TestImpactClosure:
         result = g.impact_closure({"lib.compute"})
         assert "lib.compute" not in result["impacted"]
 
+    @pytest.mark.parametrize("max_depth", [3, 10**12, 2**62])
+    def test_impact_depth_beyond_the_graph_is_no_bound(self, max_depth):
+        """The depth bound limits the walk; it is not a size to reserve.
+
+        Callers are followed until none are left, so a bound far beyond the
+        call graph costs nothing, a cycle through the changed symbol included.
+        """
+        g = FactGraph()
+        for name in "abcd":
+            g.add_symbol(SymbolFact(f"{name}.py", name, f"{name}.{name}", "function", 1, 5, None))
+        g.add_call(CallFact("a.a", "b.b", "a.py", 2, 0))
+        g.add_call(CallFact("b.b", "a.a", "b.py", 2, 0))
+        g.add_call(CallFact("c.c", "b.b", "c.py", 2, 0))
+        g.add_call(CallFact("d.d", "c.c", "d.py", 2, 0))
+
+        result = g.impact_closure({"a.a"}, max_depth=max_depth)
+
+        assert result["impacted"] == {"b.b", "c.c", "d.d"}
+        assert sorted(result["edges"]) == [("b.b", "a.a"), ("c.c", "b.b"), ("d.d", "c.c")]
+        changed = [(g.namespace_for_file("a.py"), "a.a")]
+        assert g.impact_with_selectors(changed, max_depth) == g.impact_with_selectors(changed, 3)
+
     def test_impact_edges_are_witness_pairs(self):
         """Each edge is a (caller, callee) witness for why the caller is impacted."""
         g = _make_graph()

@@ -1652,35 +1652,12 @@ impl FactDbInner {
             for &(caller, callee) in edges {
                 rev.entry(callee).or_default().push(caller);
             }
-            let mut layers: Vec<FxHashSet<i64>> = Vec::with_capacity(max_depth);
-            let mut l0 = FxHashSet::default();
-            for &c in &changed {
-                if let Some(callers) = rev.get(&c) {
-                    l0.extend(callers.iter().copied());
-                }
-            }
-            layers.push(l0);
-            for i in 1..max_depth {
-                let mut next = FxHashSet::default();
-                for &mid in &layers[i - 1] {
-                    if let Some(callers) = rev.get(&mid) {
-                        next.extend(callers.iter().copied());
-                    }
-                }
-                layers.push(next);
-            }
-            let mut impacted: FxHashSet<i64> = FxHashSet::default();
-            for l in &layers {
-                impacted.extend(l.iter().copied());
-            }
+            let causes = within_caller_steps(&rev, &changed, max_depth - 1);
             for &(caller, callee) in edges {
                 if changed.contains(&caller) {
                     continue;
                 }
-                let direct = impacted.contains(&caller) && changed.contains(&callee);
-                let inner = (1..max_depth)
-                    .any(|i| layers[i].contains(&caller) && layers[i - 1].contains(&callee));
-                if direct || inner {
+                if causes.contains(&callee) {
                     edges_out.insert((
                         self.dict.text_of(caller).to_owned(),
                         self.dict.text_of(callee).to_owned(),
@@ -1753,35 +1730,12 @@ impl FactDbInner {
             for &(caller, callee) in edges {
                 rev.entry(callee).or_default().push(caller);
             }
-            let mut layers: Vec<FxHashSet<i64>> = Vec::with_capacity(max_depth);
-            let mut l0 = FxHashSet::default();
-            for &c in changed {
-                if let Some(callers) = rev.get(&c) {
-                    l0.extend(callers.iter().copied());
-                }
-            }
-            layers.push(l0);
-            for i in 1..max_depth {
-                let mut next = FxHashSet::default();
-                for &mid in &layers[i - 1] {
-                    if let Some(callers) = rev.get(&mid) {
-                        next.extend(callers.iter().copied());
-                    }
-                }
-                layers.push(next);
-            }
-            let mut impacted: FxHashSet<i64> = FxHashSet::default();
-            for l in &layers {
-                impacted.extend(l.iter().copied());
-            }
+            let causes = within_caller_steps(&rev, changed, max_depth - 1);
             for &(caller, callee) in edges {
                 if changed.contains(&caller) {
                     continue;
                 }
-                let direct = impacted.contains(&caller) && changed.contains(&callee);
-                let inner = (1..max_depth)
-                    .any(|i| layers[i].contains(&caller) && layers[i - 1].contains(&callee));
-                if direct || inner {
+                if causes.contains(&callee) {
                     if let Some(matches) = search_by_ns_mqn.get(&(ns.clone(), caller)) {
                         for (fp, local_name) in matches {
                             rows.insert((
@@ -2270,6 +2224,35 @@ impl FactDbInner {
         }
         Ok(out.into_iter().collect())
     }
+}
+
+/// The symbols within `max_steps` caller steps of `seeds`, seeds included.
+///
+/// A call edge is a witness of impact when its callee is one of these: the
+/// callee changed, or was itself reached at an earlier step.  The walk ends
+/// when no new caller turns up, so `max_steps` only ever limits it; it is
+/// never a number of rounds to run or a size to reserve.
+fn within_caller_steps(
+    callers_of: &FxHashMap<i64, Vec<i64>>,
+    seeds: &FxHashSet<i64>,
+    max_steps: usize,
+) -> FxHashSet<i64> {
+    let mut reached = seeds.clone();
+    let mut frontier: Vec<i64> = seeds.iter().copied().collect();
+    let mut steps = 0;
+    while steps < max_steps && !frontier.is_empty() {
+        let mut next = Vec::new();
+        for symbol in frontier {
+            for &caller in callers_of.get(&symbol).into_iter().flatten() {
+                if reached.insert(caller) {
+                    next.push(caller);
+                }
+            }
+        }
+        frontier = next;
+        steps += 1;
+    }
+    reached
 }
 
 fn dvalue_to_sqlite(v: &DValue) -> Value {
