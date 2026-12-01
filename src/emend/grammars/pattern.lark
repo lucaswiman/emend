@@ -1,3 +1,11 @@
+// Reference grammar for pattern metavariables.
+//
+// This file documents the language accepted by the hand-written parser in
+// rust/src/syntax.rs (`parse_pattern_metavars`).  It is not loaded at runtime,
+// but it is valid Lark (LALR with the contextual lexer; load it with
+// `regex=True`, because ORACLE_TYPE_CONSTRAINT uses a recursive group) and
+// must be kept in step with that parser.
+
 start: pattern
 
 pattern: (code_chunk | metavar)+
@@ -12,6 +20,11 @@ DOLLAR: "$"
 ELLIPSIS: "..."
 UNDERSCORE: "_"
 METAVAR_NAME: /[A-Z][A-Z0-9_]*/
-SIMPLE_TYPE_CONSTRAINT: /:!?(?:expr|stmt|identifier|int|str|float|call|attr|any)/
-ORACLE_TYPE_CONSTRAINT: /:(?:type|returns)\[(?:[^\[\]]*(?:\[(?:[^\[\]]*(?:\[[^\[\]]*\])?)*\])?)*\]/
+// A simple constraint ends at a word boundary: `$X:int` is constrained, while
+// `$X:integer` and `$K:int_value` are a metavariable followed by code.
+SIMPLE_TYPE_CONSTRAINT: /:!?(?:expr|stmt|identifier|int|str|float|call|attr|any)(?![A-Za-z0-9_])/
+// `:type[...]` or `:returns[...]`.  Brackets inside nest to any depth and must
+// balance; `(?&type_args)` recurses into the group named `type_args`.  An
+// unbalanced `:type[` is not a constraint: its ":" is an ordinary code chunk.
+ORACLE_TYPE_CONSTRAINT: /:(?:type|returns)(?P<type_args>\[(?:[^\[\]]|(?&type_args))*\])/
 code_chunk: /[^$:]+/ | ":"

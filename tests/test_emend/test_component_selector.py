@@ -198,3 +198,86 @@ def test_edit_rm_rejects_bracket_after_accessor(request_file):
     )
     assert result.exit_code != 0
     assert request_file.read_text() == _REQUEST_SOURCE
+
+
+# ---------------------------------------------------------------------------
+# Line selectors and the reference grammar (grammars/selector.lark)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("query, expected", [
+    ("a.py:10\n", ExtendedSelector("a.py", [], line_start=10, line_end=10)),
+    ("a.py:10-20\n", ExtendedSelector("a.py", [], line_start=10, line_end=20)),
+    ("dir:1/a.py:7", ExtendedSelector("dir:1/a.py", [], line_start=7, line_end=7)),
+])
+def test_line_selector_accepts_one_trailing_newline(query, expected):
+    """A selector piped from a shell (``echo a.py:10 | ...``) keeps working."""
+    assert parse_extended_selector(query) == expected
+
+
+@pytest.mark.parametrize("query", ["a.py:10\n\n", "a\nb.py:10", "a.py:10-\n", "a.py:\n"])
+def test_line_selector_rejects_other_newlines(query):
+    with pytest.raises(ValueError):
+        parse_extended_selector(query)
+
+
+@pytest.mark.parametrize("type_filter", [
+    "returns[int]",
+    "type[Dict[str, int]]",
+    "returns[Dict[str, List[Optional[int]]]]",
+    "returns[]",
+])
+def test_type_filter_brackets_nest_to_any_depth(type_filter):
+    assert parse_extended_selector(f"a.py::Foo:{type_filter}") == ExtendedSelector(
+        "a.py", ["Foo"], type_filter=type_filter,
+    )
+    assert parse_extended_selector(f"pkg.Foo:{type_filter}[params][0]") == ExtendedSelector(
+        "", ["pkg", "Foo"], "params", 0, type_filter=type_filter,
+    )
+
+
+@pytest.mark.parametrize("query", ["a.py::Foo:returns[Dict[str, int]", "Foo:type[", "a.py::Foo:returns [int]"])
+def test_type_filter_brackets_must_balance(query):
+    with pytest.raises(ValueError):
+        parse_extended_selector(query)
+
+
+def _grammar_alternatives(grammar: str, terminal: str) -> list[str]:
+    """Keywords listed on a ``TERMINAL: "a" | "b"`` or ``TERMINAL: /:A|:B/`` line."""
+    import importlib.resources
+    import re
+
+    text = importlib.resources.read_text("emend.grammars", grammar)
+    (line,) = [l for l in text.splitlines() if l.startswith(f"{terminal}:")]
+    return re.findall(r"[A-Za-z_]+", line.split(":", 1)[1])
+
+
+def test_reference_grammar_lists_exactly_the_components_the_parser_accepts():
+    """``selector.lark`` is documentation for the Rust parser; keep the two in step."""
+    components = _grammar_alternatives("selector.lark", "COMPONENT_NAME")
+    assert sorted(components) == sorted(_COMPONENT_KEYWORDS)
+    for component in components:
+        assert parse_extended_selector(f"a.py::f[{component}]").component == component
+    for unknown in ("param", "parameters", "PARAMS", "return", "paramsx"):
+        with pytest.raises(ValueError):
+            parse_extended_selector(f"a.py::f[{unknown}]")
+
+
+def test_reference_grammar_lists_exactly_the_pseudo_classes_the_parser_accepts():
+    pseudo_classes = _grammar_alternatives("selector.lark", "PSEUDO_CLASS")
+    assert sorted(pseudo_classes) == ["KEYWORD_ONLY", "POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD"]
+    for pseudo_class in pseudo_classes:
+        assert parse_extended_selector(f"a.py::f[params]:{pseudo_class}").pseudo_class == pseudo_class
+    for unknown in ("KEYWORD", "VAR_POSITIONAL", "KEYWORD_ONLYX", "keyword_only"):
+        with pytest.raises(ValueError):
+            parse_extended_selector(f"a.py::f[params]:{unknown}")
+
+
+def test_reference_grammar_states_the_rules_a_reader_cannot_infer():
+    """The header and comments carry what the productions alone do not say."""
+    import importlib.resources
+
+    text = importlib.resources.read_text("emend.grammars", "selector.lark")
+    assert "rust/src/syntax.rs" in text
+    assert "always the\n// accessor" in text or "always the accessor" in text
+    assert "line selector" in text

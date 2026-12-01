@@ -352,9 +352,17 @@ const VALID_PSEUDO_CLASSES: &[&str] = &[
     "POSITIONAL_OR_KEYWORD",
 ];
 
-/// Try to match a line-based selector `^(.+):(\d+)(?:-(\d+))?$` (no `::`).
+/// Try to match a line-based selector `^(.+):([0-9]+)(?:-([0-9]+))?$` (no `::`).
+///
+/// As in the regex this replaces, `$` also matches before one trailing
+/// newline (`a.py:10\n`, e.g. a selector read from a pipe) and `.` never
+/// matches a newline, so any other newline rules the line form out.
 fn try_parse_line_selector(s: &str) -> Option<ParsedSelector> {
-    if s.contains("::") || s.contains('\n') || s.contains('\r') {
+    if s.contains("::") {
+        return None;
+    }
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    if s.contains('\n') {
         return None;
     }
     // Find the last ':' so paths containing colons still work with greedy `.+`.
@@ -897,6 +905,11 @@ mod tests {
         assert_eq!(s2.file_path, "file.py");
         assert_eq!(s2.line_start, Some(10));
         assert_eq!(s2.line_end, Some(20));
+
+        let s2n = parse_extended_selector_rs("file.py:10-20\n").unwrap();
+        assert_eq!((s2n.file_path.as_str(), s2n.line_start, s2n.line_end), ("file.py", Some(10), Some(20)));
+        assert!(parse_extended_selector_rs("file.py:10\n\n").is_err());
+        assert!(parse_extended_selector_rs("a\nfile.py:10").is_err());
 
         let s3 = parse_extended_selector_rs("path.to.file.SomeSymbol[params][ctx]").unwrap();
         assert_eq!(s3.file_path, "");
