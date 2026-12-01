@@ -160,7 +160,6 @@ emend uses the bundled ``emend_core`` Rust extension (built on tree-sitter) as i
 Runtime dependencies (all installed automatically):
 
 - `Typer <https://typer.tiangolo.com/>`_ -- CLI framework
-- `Lark <https://github.com/lark-parser/lark>`_ -- Grammar-based parsing for selectors and patterns
 - `PyYAML <https://pyyaml.org/>`_ -- YAML parsing for batch operations and lint rules
 - `msgspec <https://jcristharif.com/msgspec/>`_ -- Native JSON codec for cache rows
 

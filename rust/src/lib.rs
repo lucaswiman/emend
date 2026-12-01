@@ -67,6 +67,7 @@ pub struct Match {
     pub matched_text: String,
 }
 
+/// A match result returned to native callers (the build without Python).
 #[cfg(not(feature = "python"))]
 #[derive(Clone, Debug)]
 pub struct Match {
@@ -78,6 +79,9 @@ pub struct Match {
     pub matched_text: String,
 }
 
+/// Collect all Python files under `root`, skipping common non-project dirs.
+///
+/// Uses parallel directory walking for speed.
 #[cfg(feature = "python")]
 #[pyfunction]
 fn collect_python_files(root: &str) -> PyResult<Vec<String>> {
@@ -88,6 +92,9 @@ fn collect_python_files(root: &str) -> PyResult<Vec<String>> {
         .collect())
 }
 
+/// Collect all files under `root` with specific extensions, skipping non-project dirs.
+///
+/// Extensions should NOT include the leading dot.
 #[cfg(feature = "python")]
 #[pyfunction(signature = (root, extensions, skip_dirs=None))]
 fn collect_files(
@@ -107,6 +114,11 @@ fn collect_files(
         .collect())
 }
 
+/// Find all occurrences of a literal name in Python files using tree-sitter.
+///
+/// This is the fast path for simple patterns (no metavariables). It parses
+/// each file with tree-sitter and finds all `identifier` nodes matching the
+/// target name. Files are processed in parallel.
 #[cfg(feature = "python")]
 #[pyfunction]
 fn find_name_in_files(files: Vec<String>, name: &str) -> PyResult<Vec<Match>> {
@@ -115,6 +127,7 @@ fn find_name_in_files(files: Vec<String>, name: &str) -> PyResult<Vec<Match>> {
         .into_par_iter()
         .filter_map(|path| {
             let content = std::fs::read_to_string(&path).ok()?;
+            // Fast pre-filter: skip files that don't contain the name
             if !content.contains(&target) {
                 return None;
             }
@@ -129,6 +142,10 @@ fn find_name_in_files(files: Vec<String>, name: &str) -> PyResult<Vec<Match>> {
     Ok(results.into_iter().flatten().collect())
 }
 
+/// Read files in parallel and return (path, content) for files matching all hints.
+///
+/// If hints is empty, reads all files (parallel I/O only).
+/// All hint strings must appear in the file content (AND logic).
 #[cfg(feature = "python")]
 #[pyfunction]
 fn read_and_filter_files(files: Vec<String>, hints: Vec<String>) -> PyResult<Vec<(String, String)>> {
@@ -147,6 +164,10 @@ fn read_and_filter_files(files: Vec<String>, hints: Vec<String>) -> PyResult<Vec
     Ok(results)
 }
 
+/// Extract all import statements from Python files in parallel.
+///
+/// Returns a list of (file_path, module_name) tuples representing
+/// what each file imports from.
 #[cfg(feature = "python")]
 #[pyfunction]
 fn extract_imports(files: Vec<String>) -> PyResult<Vec<(String, Vec<String>)>> {
@@ -165,6 +186,15 @@ fn extract_imports(files: Vec<String>) -> PyResult<Vec<(String, Vec<String>)>> {
     Ok(results)
 }
 
+/// Find files that import from a specific target module.
+///
+/// For each file (in parallel):
+/// 1. Read the file
+/// 2. Text check: skip files not containing the target module name as a string
+/// 3. Parse with tree-sitter, extract import modules (with prefix expansion)
+/// 4. Check if target_module is among the extracted modules
+///
+/// Returns paths of files that import from the target module.
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (files, target_module, project_root=None, module_root=None, root_module_file=None))]
@@ -221,6 +251,10 @@ fn files_importing_module(
     Ok(result)
 }
 
+/// Collect identifier and attribute positions with the configured grammar.
+///
+/// Returns a list of (name, line, start_col, end_col) tuples, all 0-indexed
+/// (tree-sitter native rows and byte columns).
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, ext="py", project_root="."))]
@@ -235,6 +269,17 @@ fn collect_identifier_positions(
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+/// Collect all string literal nodes from source code.
+///
+/// Returns a list of (start_byte, end_byte, start_line, start_col, end_line, end_col, content)
+/// tuples where content is the unquoted inner text of the string.
+///
+/// Convention exception: lines are **1-indexed**, columns are **0-indexed**.
+/// This matches the `DslRegion` contract (host_start_line 1-based,
+/// host_start_col 0-based) consumed by `dsl.py`.
+///
+/// The `ext` parameter selects the tree-sitter language (e.g. "py", "ts", "rs").
+/// Defaults to "py" if not provided.
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, ext="py"))]
@@ -245,6 +290,16 @@ fn collect_string_literals(
     Ok(pattern::collect_string_literals(source, ext))
 }
 
+/// Collect all comment nodes from source code.
+///
+/// Returns a list of (start_line, start_col, text) tuples where text is the
+/// full comment text including the leading comment prefix (e.g. `# ...`).
+///
+/// Convention exception: `start_line` is **1-indexed**, `start_col` is
+/// **0-indexed**, matching `collect_string_literals`.
+///
+/// The `ext` parameter selects the tree-sitter language (e.g. "py", "ts", "rs").
+/// Defaults to "py" if not provided.
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, ext="py"))]
@@ -252,6 +307,15 @@ fn collect_comments(source: &str, ext: &str) -> PyResult<Vec<(u32, u32, String)>
     Ok(pattern::collect_comments(source, ext))
 }
 
+/// Parse a source-text fragment as a single string literal and return its content.
+///
+/// If `text` (after trimming whitespace) is a single string literal in the given
+/// language, returns `Some(content)` with the inner content (quotes stripped).
+/// Otherwise returns `None` — e.g. for f-strings, concatenated strings, or
+/// non-string expressions.
+///
+/// The `ext` parameter selects the tree-sitter language (e.g. "py", "ts", "rs").
+/// Defaults to "py" if not provided.
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (text, ext="py"))]
@@ -261,6 +325,7 @@ fn parse_string_literal(text: &str, ext: &str) -> PyResult<Option<String>> {
         return Ok(None);
     }
     let literals = pattern::collect_string_literals(trimmed, ext);
+    // Require exactly one literal that spans the whole trimmed input.
     if literals.len() != 1 {
         return Ok(None);
     }
@@ -271,7 +336,7 @@ fn parse_string_literal(text: &str, ext: &str) -> PyResult<Option<String>> {
     Ok(Some(content.clone()))
 }
 
-/// Check `code` for structural errors reported by tree-sitter.
+/// The body of `validate_syntax`, for callers inside the crate.
 pub fn validate_syntax_rs(code: &str, ext: &str, fragment: bool) -> bool {
     if parses_clean(code, ext) {
         return true;
@@ -292,6 +357,18 @@ pub fn validate_syntax_rs(code: &str, ext: &str, fragment: bool) -> bool {
     false
 }
 
+/// Check `code` for structural errors reported by tree-sitter.
+///
+/// Uses tree-sitter to parse the code. Mirrors the permissive "is this a
+/// reasonable replacement snippet?" contract: accepts any of (a) parse as
+/// top-level, (b) parse wrapped in an expression context, (c) parse wrapped
+/// in a statement context. Returns `true` if any form parses cleanly.
+/// Set `fragment=false` to validate a complete module without wrappers.
+/// This is not compiler validation: grammars may accept invalid indentation
+/// or constructs forbidden by the language in their surrounding context.
+///
+/// The `ext` parameter selects the tree-sitter language (e.g. "py", "ts", "rs").
+/// Defaults to "py" if not provided.
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (code, ext="py", *, fragment=true))]
@@ -330,6 +407,8 @@ fn wrap_as_statement(code: &str, ext: &str) -> Option<String> {
 }
 
 fn has_error_or_missing(node: tree_sitter::Node, block_nodes: &[String]) -> bool {
+    // Some grammars emit an empty suite instead of an explicit missing node.
+    // Empty modules are valid; empty braced blocks have nonzero spans.
     if node.is_error()
         || node.is_missing()
         || (node.parent().is_some()
