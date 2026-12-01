@@ -139,3 +139,85 @@ class TestNotPrecedence:
 
     def test_bang_binds_tighter(self, db):
         assert rows(db, A123 + "?[x] := a[x], !(x > 1) || x == 3") == [[1], [3]]
+
+
+HOSTILE = {
+    "deep parentheses": "?[a] := a = " + "(" * 50_000 + "1" + ")" * 50_000,
+    "deep lists": "?[a] <- [[" + "[" * 50_000 + "]" * 50_000 + "]]",
+    "deep list expression": "?[a] := a = " + "[" * 50_000 + "]" * 50_000,
+    "bang chain": "?[a] := a = " + "!" * 200_000 + "true",
+    "minus chain": "?[a] := a = " + "-" * 200_000 + "1",
+    "not chain": A123 + "?[x] := a[x], " + "not " * 100_000 + "a[x]",
+    "not group chain": A123 + "?[x] := a[x], " + "not (" * 50_000 + "a[x]" + ")" * 50_000,
+    "group chain": A123 + "?[x] := " + "(" * 50_000 + "a[x]" + ")" * 50_000,
+    "call chain": "?[a] := a = " + "length(" * 50_000 + "'x'" + ")" * 50_000,
+    "plus chain": "?[a] := a = 1" + " + 1" * 200_000,
+    "power chain": "?[a] := a = 1" + " ^ 1" * 200_000,
+    "comparison chain": "?[a] := a = 1" + " == 1" * 200_000,
+    "mixed arity entry rules ordered": "v[a] <- [[1], [2]]\n?[a, b] := v[a], b = 1\n?[a] := v[a]\n:order b",
+    "mixed arity entry rules": "v[a] <- [[1], [2]]\n?[a] := v[a]\n?[a, b] := v[a], b = 1",
+    "mixed arity aggregate rules": "v[a] <- [[1], [2]]\np[a, count(b)] := v[a], b = 1\np[a] := v[a]\n?[a] := p[a]",
+    "aggregate and plain rule": "v[a] <- [[1], [2]]\np[a] := v[a]\np[count(a)] := v[a]\n?[a] := p[a]",
+    "inline row arity": "v[a] <- [[1, 2]]\n?[a] := v[a]",
+    "integer literal overflow": "?[a] := a = 9223372036854775808",
+    "limit overflow": "?[a] <- [[1]] :limit 99999999999999999999",
+    "negative limit": "?[a] <- [[1]] :limit -1",
+    "unterminated string": "?[a] := a = 'abc",
+    "unterminated raw string": '?[a] := a = "abc',
+    "lone dollar": "?[a] := a = $",
+    "truncated head": "?[",
+    "truncated body": "?[a] :=",
+    "stray operator": "?[a] := a = 1 +",
+    "stray bracket": "?[a] := a = ]",
+    "control characters": "?[a] := a = \x00\x01",
+    "non-ascii identifier": "?[é] := é = 1",
+    "empty": "",
+    "only a comment": "# nothing",
+    "division by zero in modulo": "?[a] := a = 7 % 0",
+    "unknown option": "?[a] <- [[1]] :frobnicate 3",
+    "mutation": "?[a] <- [[1]] :put entry_point_name {a}",
+    "system command": "::remove entry_point_name",
+}
+
+
+class TestHostileQueries:
+    """Nothing in the query text can panic or overflow the stack."""
+
+    @pytest.mark.parametrize("name", sorted(HOSTILE))
+    def test_raises_an_ordinary_exception(self, db, name):
+        rejected(db, HOSTILE[name])
+
+    def test_ragged_parameter_rows_are_rejected(self, db):
+        rejected(db, "?[a, b] <- $rows :order b", params={"rows": [[1, 2], [3]]}, match="column")
+
+    def test_integer_arithmetic_wraps_like_cozo(self, db):
+        big = 9223372036854775807
+        assert rows(db, f"?[a, b, c] := a = {big} + 1, b = {big} * 2, c = -{big} - 2") == [
+            [-big - 1, -2, big],
+        ]
+        assert rows(db, f"?[a] := a = -(0 - {big} - 1)") == [[-big - 1]]
+
+    def test_dividing_the_minimum_integer_does_not_panic(self, db):
+        big = 9223372036854775807
+        assert len(rows(db, f"?[a] := a = (0 - {big} - 1) / (0 - 1)")) == 1
+        assert rows(db, "?[a] <- [[1]]") == [[1]]
+
+    def test_deeply_nested_parameter_is_rejected(self, db):
+        value = []
+        for _ in range(100_000):
+            value = [value]
+        with pytest.raises(Exception, match="nest"):
+            db.run("?[a] <- $rows", {"rows": [[value]]})
+        assert rows(db, "?[a] <- $rows", {"rows": [[[1, [2, [3]]]]]}) == [[[1, [2, [3]]]]]
+
+    def test_a_long_flat_condition_is_evaluated(self, db):
+        condition = " || ".join(f"x == {i}" for i in range(5_000))
+        assert rows(db, A123 + f"?[x] := a[x], {condition}") == [[1], [2], [3]]
+
+    def test_a_large_list_is_evaluated(self, db):
+        items = ", ".join(str(i) for i in range(50_000))
+        assert rows(db, A123 + f"?[x] := a[x], is_in(x, [{items}])") == [[1], [2], [3]]
+
+    def test_many_disjunctive_branches_are_rejected_not_expanded(self, db):
+        clause = "(x == 1 or x == 2)"
+        rejected(db, A123 + "?[x] := a[x], " + ", ".join([clause] * 40), match="branches")

@@ -78,6 +78,18 @@ impl DValue {
 
     #[cfg(feature = "python")]
     pub(crate) fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::from_py_nested(obj, 0)
+    }
+
+    #[cfg(feature = "python")]
+    fn from_py_nested(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Self> {
+        // One level more than a value may nest: the outermost list of a
+        // `<- $rows` parameter is the relation, not a value.
+        if depth > MAX_VALUE_NESTING + 1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Datalog parameter nests more than {MAX_VALUE_NESTING} lists deep"
+            )));
+        }
         if obj.is_none() {
             return Ok(DValue::Null);
         }
@@ -102,7 +114,7 @@ impl DValue {
         if let Ok(list) = obj.cast::<PyList>() {
             let items = list
                 .iter()
-                .map(|item| Self::from_py(&item))
+                .map(|item| Self::from_py_nested(&item, depth + 1))
                 .collect::<PyResult<Vec<_>>>()?;
             return Ok(DValue::List(items));
         }
@@ -498,6 +510,10 @@ enum Expr {
     List(Vec<Expr>),
     Not(Box<Expr>),
     Neg(Box<Expr>),
+    /// `a && b && c`, kept flat so that a long condition is not a deep tree.
+    And(Vec<Expr>),
+    /// `a || b || c`, flat like [`Expr::And`].
+    Or(Vec<Expr>),
     Bin {
         op: BinOp,
         left: Box<Expr>,
@@ -517,8 +533,6 @@ enum BinOp {
     Le,
     Gt,
     Ge,
-    And,
-    Or,
     In,
     Add,
     Sub,
@@ -752,14 +766,73 @@ struct Program {
 // Parser
 // ---------------------------------------------------------------------------
 
+/// How deeply brackets, unary operators and groups may nest in a query.  The
+/// parser, the planner and the evaluator all recurse over that nesting, so the
+/// bound is what keeps hostile input from overflowing the stack.
+const MAX_NESTING: usize = 100;
+
+/// How many levels an expression tree may have: `a + b + c` has two.
+const MAX_EXPR_DEPTH: usize = 200;
+
+/// How deeply list values may nest, whether written, computed or passed in.
+const MAX_VALUE_NESTING: usize = 64;
+
+fn value_nesting(value: &DValue) -> usize {
+    match value {
+        DValue::List(items) => 1 + items.iter().map(value_nesting).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn checked_list(items: Vec<DValue>) -> Result<DValue, String> {
+    let list = DValue::List(items);
+    if value_nesting(&list) > MAX_VALUE_NESTING {
+        return Err(format!("list nests more than {MAX_VALUE_NESTING} levels deep"));
+    }
+    Ok(list)
+}
+
+/// One more level of expression tree on top of `depth`.
+fn deeper(depth: usize) -> Result<usize, String> {
+    if depth >= MAX_EXPR_DEPTH {
+        return Err(format!(
+            "expression has more than {MAX_EXPR_DEPTH} nested operations; split it up"
+        ));
+    }
+    Ok(depth + 1)
+}
+
+#[derive(Clone, Copy)]
+enum BinaryOp {
+    And,
+    Or,
+    Bin(BinOp),
+}
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    /// Current nesting of brackets, unary operators and groups.
+    depth: usize,
 }
 
 impl Parser {
     fn new(toks: Vec<Tok>) -> Self {
-        Self { toks, pos: 0 }
+        Self { toks, pos: 0, depth: 0 }
+    }
+
+    /// Run `parse` one nesting level down, refusing input nested too deeply.
+    fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.depth >= MAX_NESTING {
+            return Err(format!("query nests more than {MAX_NESTING} levels deep"));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
     }
 
     fn peek(&self) -> &Tok {
@@ -1028,7 +1101,7 @@ impl Parser {
                 let mut items = Vec::new();
                 self.skip_newlines();
                 while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
-                    items.push(self.parse_literal()?);
+                    items.push(self.nested(|parser| parser.parse_literal())?);
                     self.skip_newlines();
                     if matches!(self.peek(), Tok::Comma) {
                         self.next();
@@ -1092,7 +1165,7 @@ impl Parser {
         // is `not (a == 1 && b)`; `!` is the operator that negates one operand.
         if matches!(self.peek(), Tok::Ident(s) if s == "not") {
             self.next();
-            let inner = self.parse_body_atom()?;
+            let inner = self.nested(|parser| parser.parse_body_atom())?;
             return Ok(Body::Not(Box::new(inner)));
         }
 
@@ -1123,9 +1196,10 @@ impl Parser {
             };
             self.pos = start;
             self.next(); // consume '('
-            let group = self.parse_body().and_then(|body| {
-                self.skip_newlines();
-                self.expect(&Tok::RParen)?;
+            let group = self.nested(|parser| {
+                let body = parser.parse_body()?;
+                parser.skip_newlines();
+                parser.expect(&Tok::RParen)?;
                 Ok(body)
             });
             return match group {
@@ -1225,158 +1299,149 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_or()
+        let (expr, _) = self.parse_binary(0)?;
+        Ok(expr)
     }
 
-    fn parse_or(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_and()?;
-        while matches!(self.peek(), Tok::OrOr) {
-            self.next();
-            let right = self.parse_and()?;
-            left = Expr::Bin {
-                op: BinOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+    /// The binary operator at the cursor, its binding power (a higher power
+    /// binds tighter) and whether it associates to the right.  The order is
+    /// CozoScript's: `||`, `&&`, ordering, equality, `+ -`, `* /`.
+    fn peek_binary(&self) -> Option<(BinaryOp, u8, bool)> {
+        Some(match self.peek() {
+            Tok::OrOr => (BinaryOp::Or, 1, false),
+            Tok::AndAnd => (BinaryOp::And, 2, false),
+            Tok::Ident(s) if s == "and" => (BinaryOp::And, 2, false),
+            Tok::Lt => (BinaryOp::Bin(BinOp::Lt), 3, false),
+            Tok::Le => (BinaryOp::Bin(BinOp::Le), 3, false),
+            Tok::Gt => (BinaryOp::Bin(BinOp::Gt), 3, false),
+            Tok::Ge => (BinaryOp::Bin(BinOp::Ge), 3, false),
+            Tok::Ident(s) if s == "in" => (BinaryOp::Bin(BinOp::In), 3, false),
+            Tok::Eq => (BinaryOp::Bin(BinOp::Eq), 4, false),
+            Tok::Ne => (BinaryOp::Bin(BinOp::Ne), 4, false),
+            Tok::Plus => (BinaryOp::Bin(BinOp::Add), 6, false),
+            Tok::Minus => (BinaryOp::Bin(BinOp::Sub), 6, false),
+            Tok::Star => (BinaryOp::Bin(BinOp::Mul), 7, false),
+            Tok::Slash => (BinaryOp::Bin(BinOp::Div), 7, false),
+            _ => return None,
+        })
     }
 
-    fn parse_and(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_unary()?;
-        while matches!(self.peek(), Tok::AndAnd)
-            || matches!(self.peek(), Tok::Ident(s) if s == "and")
-        {
-            self.next();
-            let right = self.parse_unary()?;
-            left = Expr::Bin {
-                op: BinOp::And,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_unary(&mut self) -> Result<Expr, String> {
-        if matches!(self.peek(), Tok::Bang) || matches!(self.peek(), Tok::Ident(s) if s == "not") {
-            self.next();
-            let inner = self.parse_unary()?;
-            return Ok(Expr::Not(Box::new(inner)));
-        }
-        self.parse_cmp()
-    }
-
-    fn parse_cmp(&mut self) -> Result<Expr, String> {
-        let left = self.parse_add()?;
-        let op = match self.peek() {
-            Tok::Eq => Some(BinOp::Eq),
-            Tok::Ne => Some(BinOp::Ne),
-            Tok::Lt => Some(BinOp::Lt),
-            Tok::Le => Some(BinOp::Le),
-            Tok::Gt => Some(BinOp::Gt),
-            Tok::Ge => Some(BinOp::Ge),
-            Tok::Ident(s) if s == "in" => Some(BinOp::In),
-            _ => None,
-        };
-        if let Some(op) = op {
-            self.next();
-            let right = self.parse_add()?;
-            Ok(Expr::Bin {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            })
-        } else {
-            Ok(left)
-        }
-    }
-
-    fn parse_add(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_mul()?;
-        while let Some(op) = match self.peek() {
-            Tok::Plus => Some(BinOp::Add),
-            Tok::Minus => Some(BinOp::Sub),
-            _ => None,
-        } {
-            self.next();
-            let right = self.parse_mul()?;
-            left = Expr::Bin {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_mul(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_primary()?;
-        while let Some(op) = match self.peek() {
-            Tok::Star => Some(BinOp::Mul),
-            Tok::Slash => Some(BinOp::Div),
-            _ => None,
-        } {
-            self.next();
-            let right = self.parse_primary()?;
-            left = Expr::Bin {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_primary(&mut self) -> Result<Expr, String> {
-        match self.next() {
-            Tok::LParen => {
-                let e = self.parse_expr()?;
-                self.expect(&Tok::RParen)?;
-                Ok(e)
+    /// Precedence climbing.  Returns the expression and the depth of its tree;
+    /// a chain of one operator is a loop here, not recursion.
+    fn parse_binary(&mut self, min_power: u8) -> Result<(Expr, usize), String> {
+        let (mut left, mut depth) = self.parse_prefix()?;
+        while let Some((op, power, right_assoc)) = self.peek_binary() {
+            if power < min_power {
+                break;
             }
-            Tok::LBracket => {
+            self.next();
+            let (right, right_depth) = if right_assoc {
+                self.nested(|parser| parser.parse_binary(power))?
+            } else {
+                self.parse_binary(power + 1)?
+            };
+            (left, depth) = match (op, left) {
+                (BinaryOp::And, Expr::And(mut items)) => {
+                    items.push(right);
+                    (Expr::And(items), depth.max(deeper(right_depth)?))
+                }
+                (BinaryOp::Or, Expr::Or(mut items)) => {
+                    items.push(right);
+                    (Expr::Or(items), depth.max(deeper(right_depth)?))
+                }
+                (BinaryOp::And, first) => {
+                    (Expr::And(vec![first, right]), deeper(depth.max(right_depth))?)
+                }
+                (BinaryOp::Or, first) => {
+                    (Expr::Or(vec![first, right]), deeper(depth.max(right_depth))?)
+                }
+                (BinaryOp::Bin(op), first) => (
+                    Expr::Bin {
+                        op,
+                        left: Box::new(first),
+                        right: Box::new(right),
+                    },
+                    deeper(depth.max(right_depth))?,
+                ),
+            };
+        }
+        Ok((left, depth))
+    }
+
+    /// `!x` and `-x` bind tighter than any binary operator.
+    fn parse_prefix(&mut self) -> Result<(Expr, usize), String> {
+        match self.peek() {
+            Tok::Bang => {
+                self.next();
+                let (inner, depth) = self.nested(|parser| parser.parse_prefix())?;
+                Ok((Expr::Not(Box::new(inner)), deeper(depth)?))
+            }
+            Tok::Minus => {
+                self.next();
+                let (inner, depth) = self.nested(|parser| parser.parse_prefix())?;
+                Ok((Expr::Neg(Box::new(inner)), deeper(depth)?))
+            }
+            Tok::Ident(s) if s == "not" => Err(
+                "`not` negates a whole body atom and cannot be used inside an \
+                 expression; use `!` there"
+                    .into(),
+            ),
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<(Expr, usize), String> {
+        match self.next() {
+            Tok::LParen => self.nested(|parser| {
+                let inner = parser.parse_binary(0)?;
+                parser.expect(&Tok::RParen)?;
+                Ok(inner)
+            }),
+            Tok::LBracket => self.nested(|parser| {
                 let mut items = Vec::new();
-                while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
-                    items.push(self.parse_expr()?);
-                    if matches!(self.peek(), Tok::Comma) {
-                        self.next();
+                let mut depth = 0;
+                while !matches!(parser.peek(), Tok::RBracket | Tok::Eof) {
+                    let (item, item_depth) = parser.parse_binary(0)?;
+                    items.push(item);
+                    depth = depth.max(item_depth);
+                    if matches!(parser.peek(), Tok::Comma) {
+                        parser.next();
                     } else {
                         break;
                     }
                 }
-                self.expect(&Tok::RBracket)?;
-                Ok(Expr::List(items))
-            }
-            Tok::Minus => {
-                let inner = self.parse_primary()?;
-                Ok(Expr::Neg(Box::new(inner)))
-            }
-            Tok::Int(n) => Ok(Expr::Lit(DValue::Int(n))),
-            Tok::Float(f) => Ok(Expr::Lit(DValue::Float(f))),
-            Tok::Str(s) => Ok(Expr::Lit(DValue::Str(s))),
-            Tok::Param(p) => Ok(Expr::Param(p)),
+                parser.expect(&Tok::RBracket)?;
+                Ok((Expr::List(items), deeper(depth)?))
+            }),
+            Tok::Int(n) => Ok((Expr::Lit(DValue::Int(n)), 1)),
+            Tok::Float(f) => Ok((Expr::Lit(DValue::Float(f)), 1)),
+            Tok::Str(s) => Ok((Expr::Lit(DValue::Str(s)), 1)),
+            Tok::Param(p) => Ok((Expr::Param(p), 1)),
             Tok::Ident(s) => match s.as_str() {
-                "true" => Ok(Expr::Lit(DValue::Bool(true))),
-                "false" => Ok(Expr::Lit(DValue::Bool(false))),
-                "null" => Ok(Expr::Lit(DValue::Null)),
+                "true" => Ok((Expr::Lit(DValue::Bool(true)), 1)),
+                "false" => Ok((Expr::Lit(DValue::Bool(false)), 1)),
+                "null" => Ok((Expr::Lit(DValue::Null), 1)),
                 _ => {
-                    if matches!(self.peek(), Tok::LParen) {
-                        self.next();
+                    if !matches!(self.peek(), Tok::LParen) {
+                        return Ok((Expr::Var(s), 1));
+                    }
+                    self.next();
+                    self.nested(|parser| {
                         let mut args = Vec::new();
-                        while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
-                            args.push(self.parse_expr()?);
-                            if matches!(self.peek(), Tok::Comma) {
-                                self.next();
+                        let mut depth = 0;
+                        while !matches!(parser.peek(), Tok::RParen | Tok::Eof) {
+                            let (arg, arg_depth) = parser.parse_binary(0)?;
+                            args.push(arg);
+                            depth = depth.max(arg_depth);
+                            if matches!(parser.peek(), Tok::Comma) {
+                                parser.next();
                             } else {
                                 break;
                             }
                         }
-                        self.expect(&Tok::RParen)?;
-                        Ok(Expr::Call { func: s, args })
-                    } else {
-                        Ok(Expr::Var(s))
-                    }
+                        parser.expect(&Tok::RParen)?;
+                        Ok((Expr::Call { func: s, args }, deeper(depth)?))
+                    })
                 }
             },
             other => Err(format!("unexpected token {other:?} in expression")),
@@ -1408,34 +1473,34 @@ fn eval_expr(
                 .iter()
                 .map(|e| eval_expr(e, env, params))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(DValue::List(vals))
+            checked_list(vals)
         }
         Expr::Not(inner) => {
             let v = eval_expr(inner, env, params)?;
             Ok(DValue::Bool(!as_bool(&v)))
         }
         Expr::Neg(inner) => match eval_expr(inner, env, params)? {
-            DValue::Int(i) => Ok(DValue::Int(-i)),
+            DValue::Int(i) => Ok(DValue::Int(i.wrapping_neg())),
             DValue::Float(f) => Ok(DValue::Float(-f)),
             other => Err(format!("cannot negate {other:?}")),
         },
-        Expr::Bin { op, left, right } => {
-            if *op == BinOp::And {
-                let l = eval_expr(left, env, params)?;
-                if !as_bool(&l) {
+        Expr::And(items) => {
+            for item in items {
+                if !as_bool(&eval_expr(item, env, params)?) {
                     return Ok(DValue::Bool(false));
                 }
-                let r = eval_expr(right, env, params)?;
-                return Ok(DValue::Bool(as_bool(&r)));
             }
-            if *op == BinOp::Or {
-                let l = eval_expr(left, env, params)?;
-                if as_bool(&l) {
+            Ok(DValue::Bool(true))
+        }
+        Expr::Or(items) => {
+            for item in items {
+                if as_bool(&eval_expr(item, env, params)?) {
                     return Ok(DValue::Bool(true));
                 }
-                let r = eval_expr(right, env, params)?;
-                return Ok(DValue::Bool(as_bool(&r)));
             }
+            Ok(DValue::Bool(false))
+        }
+        Expr::Bin { op, left, right } => {
             let l = eval_expr(left, env, params)?;
             let r = eval_expr(right, env, params)?;
             Ok(match op {
@@ -1450,7 +1515,7 @@ fn eval_expr(
                     _ => return Err("right-hand side of 'in' must be a list".into()),
                 },
                 BinOp::Add => match (l, r) {
-                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a + b),
+                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a.wrapping_add(b)),
                     (DValue::Float(a), DValue::Float(b)) => DValue::Float(a + b),
                     (DValue::Int(a), DValue::Float(b)) => DValue::Float(a as f64 + b),
                     (DValue::Float(a), DValue::Int(b)) => DValue::Float(a + b as f64),
@@ -1458,21 +1523,20 @@ fn eval_expr(
                     (a, b) => return Err(format!("cannot add {a:?} and {b:?}")),
                 },
                 BinOp::Sub => match (l, r) {
-                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a - b),
+                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a.wrapping_sub(b)),
                     (DValue::Float(a), DValue::Float(b)) => DValue::Float(a - b),
                     (a, b) => return Err(format!("cannot subtract {a:?} and {b:?}")),
                 },
                 BinOp::Mul => match (l, r) {
-                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a * b),
+                    (DValue::Int(a), DValue::Int(b)) => DValue::Int(a.wrapping_mul(b)),
                     (DValue::Float(a), DValue::Float(b)) => DValue::Float(a * b),
                     (a, b) => return Err(format!("cannot multiply {a:?} and {b:?}")),
                 },
                 BinOp::Div => match (l, r) {
-                    (DValue::Int(a), DValue::Int(b)) if b != 0 => DValue::Int(a / b),
+                    (DValue::Int(a), DValue::Int(b)) if b != 0 => DValue::Int(a.wrapping_div(b)),
                     (DValue::Float(a), DValue::Float(b)) if b != 0.0 => DValue::Float(a / b),
                     (a, b) => return Err(format!("cannot divide {a:?} by {b:?}")),
                 },
-                BinOp::And | BinOp::Or => unreachable!(),
             })
         }
         Expr::Call { func, args } => {
@@ -1557,7 +1621,83 @@ pub struct QueryResult {
     pub rows: Vec<Vec<DValue>>,
 }
 
+/// Run `script` and return its `?` relation.
+///
+/// Nothing in a query may take the process down: the parser bounds nesting,
+/// arithmetic wraps, and a panic that still gets out of the engine is turned
+/// into an ordinary error here, before it can unwind through the caller's
+/// lock on the database and poison it for every later query.
 pub(crate) fn run_datalog(
+    db: &mut FactDbInner,
+    script: &str,
+    params: &FxHashMap<String, DValue>,
+    read_only: bool,
+    decode: bool,
+) -> Result<QueryResult, String> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        evaluate(db, script, params, read_only, decode)
+    }));
+    outcome.unwrap_or_else(|payload| {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "no message".to_owned());
+        Err(format!(
+            "internal error in the Datalog engine ({detail}); please report the query"
+        ))
+    })
+}
+
+/// Every definition of a relation has to have the same shape: a rule may have
+/// several `:=` bodies, but their heads agree on the columns and on which of
+/// them aggregate, and a `<-` relation is defined exactly once.
+fn check_definitions(program: &Program) -> Result<(), String> {
+    let mut inline_names: FxHashSet<&str> = FxHashSet::default();
+    for inline in &program.inline_rules {
+        if !inline_names.insert(inline.name.as_str()) {
+            return Err(format!(
+                "The rule '{}' cannot have multiple definitions since it is defined with `<-`",
+                inline.name
+            ));
+        }
+    }
+    let mut shapes: FxHashMap<&str, Vec<Option<&str>>> = FxHashMap::default();
+    for rule in &program.rules {
+        if inline_names.contains(rule.name.as_str()) {
+            return Err(format!(
+                "The rule '{}' cannot have multiple definitions since it is defined with `<-`",
+                rule.name
+            ));
+        }
+        let shape: Vec<Option<&str>> = rule
+            .head
+            .iter()
+            .map(|col| match col {
+                HeadCol::Var(_) => None,
+                HeadCol::Agg { func, .. } => Some(func.as_str()),
+            })
+            .collect();
+        match shapes.get(rule.name.as_str()) {
+            Some(first) if *first != shape => {
+                return Err(format!(
+                    "Rule {} has multiple definitions with conflicting heads",
+                    rule.name
+                ));
+            }
+            Some(_) => {}
+            None => {
+                shapes.insert(rule.name.as_str(), shape);
+            }
+        }
+    }
+    if !shapes.contains_key("?") && !inline_names.contains("?") {
+        return Err("the query has no entry rule: define `?[...] := ...` or `?[...] <- ...`".into());
+    }
+    Ok(())
+}
+
+fn evaluate(
     db: &mut FactDbInner,
     script: &str,
     params: &FxHashMap<String, DValue>,
@@ -1575,6 +1715,8 @@ pub(crate) fn run_datalog(
             rows: names.into_iter().map(|n| vec![DValue::Str(n)]).collect(),
         });
     }
+
+    check_definitions(&program)?;
 
     // Materialized derived & inline relations
     let mut relations: FxHashMap<String, FxHashSet<Vec<DValue>>> = FxHashMap::default();
@@ -1615,6 +1757,14 @@ pub(crate) fn run_datalog(
                     let DValue::List(row) = item else {
                         return Err(format!("each row in ${pname} must be a list"));
                     };
+                    if row.len() != inline.cols.len() {
+                        return Err(format!(
+                            "inline relation {} expects {} columns, got a row of {} in ${pname}",
+                            inline.name,
+                            inline.cols.len(),
+                            row.len()
+                        ));
+                    }
                     entry.insert(row.clone());
                 }
             }
@@ -1821,6 +1971,11 @@ fn expr_vars(expr: &Expr, out: &mut FxHashSet<String>) {
             }
         }
         Expr::Not(inner) | Expr::Neg(inner) => expr_vars(inner, out),
+        Expr::And(items) | Expr::Or(items) => {
+            for e in items {
+                expr_vars(e, out);
+            }
+        }
         Expr::Bin { left, right, .. } => {
             expr_vars(left, out);
             expr_vars(right, out);
@@ -2334,7 +2489,7 @@ fn aggregate_rows(
                 "max" => col_vals.into_iter().max().unwrap_or(DValue::Null),
                 "collect" => {
                     let uniq: BTreeSet<DValue> = col_vals.into_iter().collect();
-                    DValue::List(uniq.into_iter().collect())
+                    checked_list(uniq.into_iter().collect())?
                 }
                 other => return Err(format!("unsupported aggregate {other:?}")),
             };
@@ -2348,4 +2503,69 @@ fn aggregate_rows(
 #[inline]
 pub(crate) fn is_interned_id(v: i64) -> bool {
     v >= ID_BASE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fact_db::NativeFactDb;
+
+    fn run(query: &str) -> Result<Vec<Vec<DValue>>, String> {
+        let mut db = NativeFactDb::open(None, false).expect("in-memory database");
+        db.run_datalog(query, &FxHashMap::default())
+            .map(|result| result.rows)
+    }
+
+    fn int_rows(values: &[i64]) -> Vec<Vec<DValue>> {
+        values.iter().map(|v| vec![DValue::Int(*v)]).collect()
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        for (open, close) in [("(", ")"), ("[", "]"), ("!", ""), ("-", ""), ("length(", ")")] {
+            let query = format!("?[a] := a = {}1{}", open.repeat(100_000), close.repeat(100_000));
+            let error = run(&query).expect_err("deep nesting");
+            assert!(error.contains("nests more than"), "{open}: {error}");
+        }
+        let groups = format!(
+            "a[x] <- [[1]]\n?[x] := {}a[x]{}",
+            "not (".repeat(100_000),
+            ")".repeat(100_000)
+        );
+        assert!(run(&groups).expect_err("deep groups").contains("nests more than"));
+        let rows = format!("?[a] <- [[{}{}]]", "[".repeat(100_000), "]".repeat(100_000));
+        assert!(run(&rows).expect_err("deep rows").contains("nests more than"));
+    }
+
+    #[test]
+    fn a_long_chain_of_one_operator_is_bounded_by_depth() {
+        let error = run(&format!("?[a] := a = 1{}", " + 1".repeat(100_000))).expect_err("chain");
+        assert!(error.contains("nested operations"), "{error}");
+        let flat = (0..20_000).map(|i| format!("x == {i}")).collect::<Vec<_>>().join(" || ");
+        let query = format!("a[x] <- [[1], [2]]\n?[x] := a[x], {flat}");
+        assert_eq!(run(&query).expect("flat condition"), int_rows(&[1, 2]));
+    }
+
+    #[test]
+    fn integer_arithmetic_wraps() {
+        let max = i64::MAX;
+        let query = format!("?[a] := a = {max} + 1\n?[a] := a = {max} * 2\n?[a] := a = -{max} - 2");
+        assert_eq!(run(&query).expect("wraps"), int_rows(&[i64::MIN, -2, max]));
+        let negated = format!("?[a] := a = -(0 - {max} - 1)");
+        assert_eq!(run(&negated).expect("wrapping negation"), int_rows(&[i64::MIN]));
+        let divided = format!("?[a] := a = (0 - {max} - 1) / (0 - 1)");
+        assert_eq!(run(&divided).expect("no division overflow").len(), 1);
+    }
+
+    #[test]
+    fn definitions_of_one_relation_agree() {
+        for query in [
+            "v[a] <- [[1]]\n?[a, b] := v[a], b = 1\n?[a] := v[a]\n:order b",
+            "v[a] <- [[1]]\np[a, count(b)] := v[a], b = 1\np[a] := v[a]\n?[a] := p[a]",
+        ] {
+            let error = run(query).expect_err("conflicting heads");
+            assert!(error.contains("conflicting heads"), "{error}");
+        }
+        assert!(run("v[a] <- [[1]]\nw[a] := v[a]").expect_err("no entry").contains("entry rule"));
+    }
 }
