@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
-from functools import lru_cache
 import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+
+from emend import emend_core as _rust
 
 logger = logging.getLogger(__name__)
 
@@ -89,138 +90,40 @@ class DslLink:
 
 
 # ---------------------------------------------------------------------------
-# Injection detection
+# Injection detection & symbol extraction (Rust-backed)
 # ---------------------------------------------------------------------------
 
-# SQL keyword pattern used to identify SQL content in string literals.
-# Applied to already-extracted string content (not raw source), so regex is appropriate.
-_SQL_KEYWORD_RE = re.compile(
-    r'\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|TRUNCATE\s+TABLE|WITH\s+\w+|REPLACE\s+INTO)\b',
-    re.IGNORECASE,
-)
-
-# Magic comment pattern — applied to comment text (not raw source structure).
-# Only used as a fallback when tree-sitter comment collection is unavailable.
-_MAGIC_COMMENT_RE = re.compile(r'#\s*language\s*=\s*(\w+)', re.IGNORECASE)
-
-# Jinja2 template patterns — detect {{ var }}, {% tag %}, {# comment #}
-# Applied to already-extracted string content (not raw source).
-_JINJA_EXPR_RE = re.compile(r'\{\{.*?\}\}', re.DOTALL)
-_JINJA_TAG_RE = re.compile(r'\{%.*?%\}', re.DOTALL)
-# Jinja2 file extensions
-_JINJA_EXTENSIONS = frozenset({'.html', '.jinja', '.jinja2', '.j2'})
-
-# GraphQL keyword pattern
-_GRAPHQL_KEYWORD_RE = re.compile(
-    r'\b(type|query|mutation|subscription|schema|input|enum|interface|union|fragment|extend)\s+\w+',
-    re.IGNORECASE,
-)
-# GraphQL file extensions
-_GRAPHQL_EXTENSIONS = frozenset({'.graphql', '.gql'})
-
-# render_template call pattern for Jinja2 context resolution
+# render_template / template inheritance patterns used by resolve_jinja_links
 _RENDER_TEMPLATE_RE = re.compile(
     r'render_template\s*\(\s*["\']([^"\']+)["\']\s*(?:,\s*(.+?))?\s*\)',
     re.DOTALL,
 )
-# Keyword argument pattern for template context
 _KWARG_RE = re.compile(r'(\w+)\s*=')
-
-# GraphQL type/field patterns
-_GQL_TYPE_DEF_RE = re.compile(
-    r'\b(?:type|input|enum|interface|union)\s+(\w+)',
-    re.IGNORECASE,
-)
-_GQL_FIELD_DEF_RE = re.compile(
-    r'^\s+(\w+)\s*(?:\([^)]*\))?\s*:\s*',
-    re.MULTILINE,
-)
-_GQL_QUERY_DEF_RE = re.compile(
-    r'\b(?:query|mutation|subscription)\s+(\w+)',
-    re.IGNORECASE,
-)
+_JINJA_BLOCK_RE = re.compile(r'\{%[-\s]*block\s+(\w+)')
+_JINJA_EXTENDS_RE = re.compile(r'\{%[-\s]*extends\s+["\']([^"\']+)["\']')
 
 
-@lru_cache(maxsize=8)
-def _parsed(collector: str, source: str, ext: str) -> list:
-    """Run one ``emend_core`` collector over a source, once.
-
-    Every detector asks for the same file's comments and string literals, and
-    each answer is a parse.  The few most recent are kept; a file's detectors
-    run one after another.
-    """
-    from emend import emend_core as _rust  # type: ignore[attr-defined]
-
-    return getattr(_rust, collector)(source, ext)
-
-
-def _get_string_literals(
-    source: str, file_path: str
-) -> list[tuple[int, int, int, int, int, int, str]]:
-    """Extract all string literals from source using tree-sitter.
-
-    Returns a list of
-    ``(start_byte, end_byte, start_line, start_col, end_line, end_col, content)``
-    tuples where *content* is the unquoted inner text.
-
-    Falls back to an empty list if ``emend_core`` is unavailable.
-    """
-    ext = Path(file_path).suffix.lstrip(".") or "py"
-    try:
-        return _parsed("collect_string_literals", source, ext)
-    except Exception:
-        logger.debug("collect_string_literals failed for %s", file_path, exc_info=True)
-        return []
-
-
-def _has_magic_comment(source: str, file_path: str, keyword: str) -> bool:
-    """Return True if source contains a ``# language=<keyword>`` comment.
-
-    Uses tree-sitter comment node traversal when possible, falling back to a
-    simple regex over the raw source only if the Rust extension is unavailable.
-    The regex fallback operates on comment text, not source structure.
-    """
-    ext = Path(file_path).suffix.lstrip(".") or "py"
-    try:
-        comments = _parsed("collect_comments", source, ext)
-    except Exception:
-        logger.debug("collect_comments failed for %s", file_path, exc_info=True)
-        # Fallback: regex on raw source (acceptable for comment text detection)
-        return bool(re.search(
-            r'#\s*language\s*=\s*' + re.escape(keyword),
-            source,
-            re.IGNORECASE,
-        ))
-    keyword_lower = keyword.lower()
-    for _line, _col, text in comments:
-        # text is e.g. "# language=sql" or "# language = sql"
-        m = _MAGIC_COMMENT_RE.search(text)
-        if m and m.group(1).lower() == keyword_lower:
-            return True
-    return False
-
-
-def _make_region_from_ts(
-    dsl: DslKind,
-    content: str,
-    file_path: str,
-    start_line: int,
-    start_col: int,
-    end_line: int,
-    end_col: int,
-    trigger: str,
-) -> DslRegion:
-    """Build a DslRegion from tree-sitter position data."""
-    return DslRegion(
-        dsl=dsl,
-        content=content,
-        host_file=file_path,
-        host_start_line=start_line,
-        host_start_col=max(0, start_col),
-        host_end_line=end_line,
-        host_end_col=max(0, end_col),
-        trigger=trigger,
-    )
+def _symbols_from_rust(raw_symbols: list[tuple]) -> list[DslSymbol]:
+    return [
+        DslSymbol(
+            name=name,
+            kind=DslSymbolKind(kind),
+            dsl=DslKind(dsl),
+            host_file=host_file,
+            host_line=host_line,
+            host_col=host_col,
+            link_hints=[
+                LinkHint(
+                    strategy=strategy,
+                    target_pattern=target_pattern,
+                    target_kind=target_kind,
+                    module_hint=module_hint,
+                )
+                for strategy, target_pattern, target_kind, module_hint in hints
+            ],
+        )
+        for name, kind, dsl, host_file, host_line, host_col, hints in raw_symbols
+    ]
 
 
 def detect_dsl_regions(
@@ -228,19 +131,7 @@ def detect_dsl_regions(
     source: str | None = None,
     dsls: list[DslKind] | None = None,
 ) -> list[DslRegion]:
-    """Detect embedded DSL regions in a source file.
-
-    Scans string literals for SQL patterns (SELECT, INSERT, UPDATE, DELETE,
-    CREATE, ALTER, DROP) and magic comments (# language=sql).
-
-    Args:
-        file_path: Path to the source file.
-        source: Source text (read from file if None).
-        dsls: Which DSLs to detect (default: all).
-
-    Returns:
-        List of DslRegion objects.
-    """
+    """Detect embedded DSL regions in a source file using a single Rust parse."""
     if source is None:
         try:
             source = Path(file_path).read_text(encoding="utf-8", errors="replace")
@@ -248,499 +139,60 @@ def detect_dsl_regions(
             logger.warning("Could not read %s: %s", file_path, e)
             return []
 
-    regions: list[DslRegion] = []
-
-    # Check file extension for standalone DSL files
-    ext = Path(file_path).suffix.lower()
-
-    if ext in _JINJA_EXTENSIONS and (dsls is None or DslKind.JINJA in dsls):
-        # Entire file is a Jinja2 template
-        end_line = source.count('\n') + 1
-        end_col = len(source) - source.rfind('\n') - 1 if '\n' in source else len(source)
-        regions.append(DslRegion(
-            dsl=DslKind.JINJA,
-            content=source,
-            host_file=file_path,
-            host_start_line=1,
-            host_start_col=0,
+    dsl_names = [d.value for d in dsls] if dsls is not None else None
+    raw_regions = _rust.detect_dsl_regions(file_path, source, dsl_names)
+    return [
+        DslRegion(
+            dsl=DslKind(dsl),
+            content=content,
+            host_file=host_file,
+            host_start_line=start_line,
+            host_start_col=start_col,
             host_end_line=end_line,
-            host_end_col=max(0, end_col),
-            trigger="file_extension",
-        ))
-        return regions
-
-    if ext in _GRAPHQL_EXTENSIONS and (dsls is None or DslKind.GRAPHQL in dsls):
-        # Entire file is GraphQL
-        end_line = source.count('\n') + 1
-        end_col = len(source) - source.rfind('\n') - 1 if '\n' in source else len(source)
-        regions.append(DslRegion(
-            dsl=DslKind.GRAPHQL,
-            content=source,
-            host_file=file_path,
-            host_start_line=1,
-            host_start_col=0,
-            host_end_line=end_line,
-            host_end_col=max(0, end_col),
-            trigger="file_extension",
-        ))
-        return regions
-
-    # Detect DSL regions inside host-language source files
-    if dsls is None or DslKind.SQL in dsls:
-        regions.extend(_detect_sql_regions(file_path, source))
-
-    if dsls is None or DslKind.JINJA in dsls:
-        regions.extend(_detect_jinja_regions(file_path, source))
-
-    if dsls is None or DslKind.GRAPHQL in dsls:
-        regions.extend(_detect_graphql_regions(file_path, source))
-
-    return regions
-
-
-def _detect_sql_regions(file_path: str, source: str) -> list[DslRegion]:
-    """Detect SQL regions in Python source code.
-
-    Looks for:
-    1. String literals containing SQL keywords (via tree-sitter string node traversal)
-    2. Magic comments: # language=sql (via tree-sitter comment node traversal)
-    """
-    regions: list[DslRegion] = []
-    seen_contents: set[str] = set()
-
-    # Check for magic comment presence to determine trigger type
-    trigger = "magic_comment" if _has_magic_comment(source, file_path, "sql") else "literal"
-
-    for _sb, _eb, start_line, start_col, end_line, end_col, content in _get_string_literals(source, file_path):
-        stripped = content.strip()
-        if not stripped or stripped in seen_contents:
-            continue
-        if not _SQL_KEYWORD_RE.search(stripped):
-            continue
-        seen_contents.add(stripped)
-        regions.append(_make_region_from_ts(
-            DslKind.SQL, stripped, file_path,
-            start_line, start_col, end_line, end_col, trigger,
-        ))
-
-    return regions
-
-
-def _detect_jinja_regions(file_path: str, source: str) -> list[DslRegion]:
-    """Detect Jinja2 template regions embedded in Python string literals.
-
-    Looks for strings containing Jinja2 syntax: {{ expr }}, {% tag %}, {# comment #}.
-    Uses tree-sitter string node traversal for reliable extraction.
-    """
-    regions: list[DslRegion] = []
-    seen_contents: set[str] = set()
-
-    # Check for magic comment: # language=jinja or # language=jinja2
-    magic_jinja = (
-        _has_magic_comment(source, file_path, "jinja")
-        or _has_magic_comment(source, file_path, "jinja2")
-    )
-    trigger = "magic_comment" if magic_jinja else "literal"
-
-    for _sb, _eb, start_line, start_col, end_line, end_col, content in _get_string_literals(source, file_path):
-        stripped = content.strip()
-        if not stripped or stripped in seen_contents:
-            continue
-        if not (_JINJA_EXPR_RE.search(stripped) or _JINJA_TAG_RE.search(stripped)):
-            continue
-        seen_contents.add(stripped)
-        regions.append(_make_region_from_ts(
-            DslKind.JINJA, stripped, file_path,
-            start_line, start_col, end_line, end_col, trigger,
-        ))
-
-    return regions
-
-
-def _detect_graphql_regions(file_path: str, source: str) -> list[DslRegion]:
-    """Detect GraphQL regions embedded in Python/TypeScript string literals.
-
-    Looks for strings containing GraphQL keywords (type, query, mutation, etc.).
-    Uses tree-sitter string node traversal for reliable extraction.
-    """
-    regions: list[DslRegion] = []
-    seen_contents: set[str] = set()
-
-    magic_gql = _has_magic_comment(source, file_path, "graphql")
-    trigger = "magic_comment" if magic_gql else "literal"
-
-    for _sb, _eb, start_line, start_col, end_line, end_col, content in _get_string_literals(source, file_path):
-        stripped = content.strip()
-        if not stripped or stripped in seen_contents:
-            continue
-        if not _GRAPHQL_KEYWORD_RE.search(stripped):
-            continue
-        seen_contents.add(stripped)
-        regions.append(_make_region_from_ts(
-            DslKind.GRAPHQL, stripped, file_path,
-            start_line, start_col, end_line, end_col, trigger,
-        ))
-
-    return regions
-
-
-# ---------------------------------------------------------------------------
-# SQL Symbol Extraction
-# ---------------------------------------------------------------------------
-
-# SQL keyword patterns for table/column extraction
-_SQL_TABLE_RE = re.compile(
-    r'\b(?:FROM|JOIN|INTO|UPDATE|TABLE|TRUNCATE)\s+'
-    r'(?:IF\s+(?:NOT\s+)?EXISTS\s+)?'
-    r'`?(\w+)`?',
-    re.IGNORECASE,
-)
-
-_SQL_COLUMN_LIST_RE = re.compile(
-    r'\bSELECT\s+(.*?)\s+FROM\b',
-    re.IGNORECASE | re.DOTALL,
-)
-
-# SQL reserved words to skip when extracting column names
-_SQL_RESERVED = frozenset({
-    "select", "from", "where", "join", "on", "as", "and", "or", "not",
-    "in", "is", "null", "true", "false", "like", "between", "exists",
-    "case", "when", "then", "else", "end", "distinct", "all", "any",
-    "union", "intersect", "except", "order", "by", "group", "having",
-    "limit", "offset", "into", "values", "set", "update", "delete",
-    "insert", "create", "drop", "alter", "table", "index", "view",
-    "count", "sum", "avg", "min", "max", "coalesce", "ifnull",
-    "inner", "outer", "left", "right", "full", "cross", "natural",
-    "asc", "desc", "primary", "key", "foreign", "references",
-    "constraint", "unique", "default", "check", "truncate",
-    "with", "recursive", "returning", "using",
-})
+            host_end_col=end_col,
+            trigger=trigger,
+        )
+        for dsl, content, host_file, start_line, start_col, end_line, end_col, trigger in raw_regions
+    ]
 
 
 def extract_sql_symbols(region: DslRegion) -> list[DslSymbol]:
-    """Extract table and column names from a SQL region.
-
-    Parses SQL statements using regex to identify:
-    - Table names (FROM, JOIN, INTO, UPDATE, TABLE clauses)
-    - Column names (SELECT list, WHERE conditions)
-
-    Each table gets an orm_model LinkHint; each column gets an orm_column hint.
-
-    Args:
-        region: A DslRegion containing SQL content.
-
-    Returns:
-        List of DslSymbol objects with appropriate LinkHints.
-    """
-    symbols: list[DslSymbol] = []
-    seen_tables: set[str] = set()
-    seen_columns: set[str] = set()
-    content = region.content
-
-    # Extract table names
-    for m in _SQL_TABLE_RE.finditer(content):
-        table_name = m.group(1).lower()
-        if table_name in _SQL_RESERVED or table_name in seen_tables:
-            continue
-        seen_tables.add(table_name)
-
-        # Build ORM link hint: singularize + PascalCase
-        class_name = _to_pascal_case(_singularize(table_name))
-        symbols.append(DslSymbol(
-            name=table_name,
-            kind=DslSymbolKind.TABLE,
-            dsl=region.dsl,
-            host_file=region.host_file,
-            host_line=region.host_start_line,
-            host_col=region.host_start_col,
-            link_hints=[
-                LinkHint(
-                    strategy="orm_model",
-                    target_pattern=class_name,
-                    target_kind="class",
-                ),
-            ],
-        ))
-
-    # Extract column names from SELECT list
-    col_match = _SQL_COLUMN_LIST_RE.search(content)
-    if col_match:
-        col_list = col_match.group(1)
-        for col_expr in col_list.split(","):
-            col_expr = col_expr.strip()
-            # Handle "table.column" or "table.column AS alias" or just "column"
-            # Strip AS alias
-            col_expr = re.sub(r'\s+AS\s+\w+', '', col_expr, flags=re.IGNORECASE).strip()
-            # Get the last part after dot (if qualified)
-            if '.' in col_expr:
-                col_expr = col_expr.rsplit('.', 1)[-1]
-            # Strip backtick quoting
-            col_name = col_expr.strip('`').strip()
-            if not col_name or col_name == '*':
-                continue
-            col_name_lower = col_name.lower()
-            if col_name_lower in _SQL_RESERVED or col_name_lower in seen_columns:
-                continue
-            # Skip if it looks like a function call
-            if '(' in col_name:
-                continue
-            seen_columns.add(col_name_lower)
-            symbols.append(DslSymbol(
-                name=col_name_lower,
-                kind=DslSymbolKind.COLUMN,
-                dsl=region.dsl,
-                host_file=region.host_file,
-                host_line=region.host_start_line,
-                host_col=region.host_start_col,
-                link_hints=[
-                    LinkHint(
-                        strategy="orm_column",
-                        target_pattern=col_name_lower,
-                        target_kind="variable",
-                    ),
-                ],
-            ))
-
-    return symbols
-
-
-# ---------------------------------------------------------------------------
-# Jinja2 Symbol Extraction
-# ---------------------------------------------------------------------------
-
-# Jinja2 expression variable: {{ user.name }} -> "user"
-_JINJA_VAR_RE = re.compile(r'\{\{\s*(\w+)(?:\.\w+)*\s*(?:\|[^}]*)?\}\}')
-# Jinja2 block tag: {% block content %} -> "content"
-_JINJA_BLOCK_RE = re.compile(r'\{%[-\s]*block\s+(\w+)')
-# Jinja2 extends tag: {% extends "base.html" %} -> "base.html"
-_JINJA_EXTENDS_RE = re.compile(r'\{%[-\s]*extends\s+["\']([^"\']+)["\']')
-# Jinja2 macro: {% macro render_field(field) %} -> "render_field"
-_JINJA_MACRO_RE = re.compile(r'\{%[-\s]*macro\s+(\w+)')
-# Jinja2 for loop variable: {% for item in items %} -> "items" (iterable)
-_JINJA_FOR_RE = re.compile(r'\{%[-\s]*for\s+\w+\s+in\s+(\w+)')
-
-# Jinja2 built-in variables and keywords to exclude
-_JINJA_BUILTINS = frozenset({
-    "true", "false", "none", "loop", "range", "lipsum", "dict",
-    "cycler", "joiner", "namespace", "self", "caller",
-})
+    """Extract table and column names from a SQL region in Rust."""
+    return _symbols_from_rust(
+        _rust.extract_sql_symbols(
+            region.content,
+            region.dsl.value,
+            region.host_file,
+            region.host_start_line,
+            region.host_start_col,
+        )
+    )
 
 
 def extract_jinja_symbols(region: DslRegion) -> list[DslSymbol]:
-    """Extract template variables, blocks, macros, and inheritance from a Jinja2 region.
-
-    Parses Jinja2 templates using regex to identify:
-    - Template variables ({{ var }}, {% for x in items %})
-    - Block definitions ({% block name %})
-    - Macro definitions ({% macro name %})
-    - Template inheritance ({% extends "base.html" %})
-    - Template includes ({% include "header.html" %})
-
-    Args:
-        region: A DslRegion containing Jinja2 content.
-
-    Returns:
-        List of DslSymbol objects with appropriate LinkHints.
-    """
-    symbols: list[DslSymbol] = []
-    seen_vars: set[str] = set()
-    seen_blocks: set[str] = set()
-    content = region.content
-
-    # Extract template variables from {{ var }} and {% for x in var %}
-    for pattern in (_JINJA_VAR_RE, _JINJA_FOR_RE):
-        for m in pattern.finditer(content):
-            var_name = m.group(1)
-            if var_name.lower() in _JINJA_BUILTINS or var_name in seen_vars:
-                continue
-            seen_vars.add(var_name)
-
-            line_offset = content[:m.start()].count('\n')
-            symbols.append(DslSymbol(
-                name=var_name,
-                kind=DslSymbolKind.TEMPLATE_VAR,
-                dsl=region.dsl,
-                host_file=region.host_file,
-                host_line=region.host_start_line + line_offset,
-                host_col=region.host_start_col,
-                link_hints=[
-                    LinkHint(
-                        strategy="template_var",
-                        target_pattern=var_name,
-                        target_kind="variable",
-                    ),
-                ],
-            ))
-
-    # Extract block definitions
-    for m in _JINJA_BLOCK_RE.finditer(content):
-        block_name = m.group(1)
-        if block_name in seen_blocks:
-            continue
-        seen_blocks.add(block_name)
-
-        line_offset = content[:m.start()].count('\n')
-        # Block inheritance hint: look for same block in parent template
-        hints: list[LinkHint] = [
-            LinkHint(
-                strategy="template_block",
-                target_pattern=block_name,
-                target_kind="block",
-            ),
-        ]
-        symbols.append(DslSymbol(
-            name=block_name,
-            kind=DslSymbolKind.TEMPLATE_VAR,
-            dsl=region.dsl,
-            host_file=region.host_file,
-            host_line=region.host_start_line + line_offset,
-            host_col=region.host_start_col,
-            link_hints=hints,
-        ))
-
-    # Extract macro definitions
-    for m in _JINJA_MACRO_RE.finditer(content):
-        macro_name = m.group(1)
-        line_offset = content[:m.start()].count('\n')
-        symbols.append(DslSymbol(
-            name=macro_name,
-            kind=DslSymbolKind.TEMPLATE_VAR,
-            dsl=region.dsl,
-            host_file=region.host_file,
-            host_line=region.host_start_line + line_offset,
-            host_col=region.host_start_col,
-            link_hints=[],
-        ))
-
-    return symbols
-
-
-# ---------------------------------------------------------------------------
-# GraphQL Symbol Extraction
-# ---------------------------------------------------------------------------
-
-# GraphQL reserved/built-in type names
-_GQL_BUILTINS = frozenset({
-    "string", "int", "float", "boolean", "id",
-    "query", "mutation", "subscription", "schema",
-})
+    """Extract template variables, blocks, and macros from a Jinja2 region in Rust."""
+    return _symbols_from_rust(
+        _rust.extract_jinja_symbols(
+            region.content,
+            region.dsl.value,
+            region.host_file,
+            region.host_start_line,
+            region.host_start_col,
+        )
+    )
 
 
 def extract_graphql_symbols(region: DslRegion) -> list[DslSymbol]:
-    """Extract type and field definitions from a GraphQL region.
-
-    Parses GraphQL schemas/queries using regex to identify:
-    - Type definitions (type User, input CreateUserInput, enum Role)
-    - Field definitions (email: String!, posts: [Post!]!)
-    - Query/mutation/subscription definitions
-
-    Each type gets a graphql_type LinkHint; each field gets a graphql_field hint.
-
-    Args:
-        region: A DslRegion containing GraphQL content.
-
-    Returns:
-        List of DslSymbol objects with appropriate LinkHints.
-    """
-    symbols: list[DslSymbol] = []
-    seen_types: set[str] = set()
-    seen_fields: set[str] = set()
-    content = region.content
-
-    # Extract type definitions
-    for m in _GQL_TYPE_DEF_RE.finditer(content):
-        type_name = m.group(1)
-        if type_name.lower() in _GQL_BUILTINS or type_name in seen_types:
-            continue
-        seen_types.add(type_name)
-
-        line_offset = content[:m.start()].count('\n')
-        # Link hint: look for resolver class or model class with matching name
-        resolver_name = f"{type_name}Resolver"
-        symbols.append(DslSymbol(
-            name=type_name,
-            kind=DslSymbolKind.GRAPHQL_TYPE,
-            dsl=region.dsl,
-            host_file=region.host_file,
-            host_line=region.host_start_line + line_offset,
-            host_col=region.host_start_col,
-            link_hints=[
-                LinkHint(
-                    strategy="graphql_type",
-                    target_pattern=type_name,
-                    target_kind="class",
-                ),
-                LinkHint(
-                    strategy="graphql_type",
-                    target_pattern=resolver_name,
-                    target_kind="class",
-                ),
-            ],
-        ))
-
-    # Extract field definitions (only inside type bodies)
-    # Simple heuristic: lines starting with whitespace + identifier + colon
-    current_type: str | None = None
-    for line_offset, line in enumerate(content.split('\n')):
-        type_match = _GQL_TYPE_DEF_RE.search(line)
-        if type_match:
-            current_type = type_match.group(1)
-            continue
-        if line.strip() == '}':
-            current_type = None
-            continue
-        if current_type:
-            field_match = _GQL_FIELD_DEF_RE.match(line)
-            if field_match:
-                field_name = field_match.group(1)
-                # Note: do NOT filter field names against _GQL_BUILTINS — that
-                # set is for scalar *type* names (String, Int, ID…) and must
-                # not suppress perfectly-valid field names like "id".
-                field_key = f"{current_type}.{field_name}"
-                if field_key in seen_fields:
-                    continue
-                seen_fields.add(field_key)
-                symbols.append(DslSymbol(
-                    name=field_name,
-                    kind=DslSymbolKind.GRAPHQL_FIELD,
-                    dsl=region.dsl,
-                    host_file=region.host_file,
-                    host_line=region.host_start_line + line_offset,
-                    host_col=region.host_start_col,
-                    link_hints=[
-                        LinkHint(
-                            strategy="graphql_field",
-                            target_pattern=field_name,
-                            target_kind="function",
-                            module_hint=current_type,
-                        ),
-                    ],
-                ))
-
-    # Extract query/mutation/subscription operation names
-    for m in _GQL_QUERY_DEF_RE.finditer(content):
-        op_name = m.group(1)
-        if op_name in seen_types:
-            continue
-        seen_types.add(op_name)
-        line_offset = content[:m.start()].count('\n')
-        symbols.append(DslSymbol(
-            name=op_name,
-            kind=DslSymbolKind.GRAPHQL_TYPE,
-            dsl=region.dsl,
-            host_file=region.host_file,
-            host_line=region.host_start_line + line_offset,
-            host_col=region.host_start_col,
-            link_hints=[
-                LinkHint(
-                    strategy="graphql_type",
-                    target_pattern=op_name,
-                    target_kind="function",
-                ),
-            ],
-        ))
-
-    return symbols
+    """Extract type and field definitions from a GraphQL region in Rust."""
+    return _symbols_from_rust(
+        _rust.extract_graphql_symbols(
+            region.content,
+            region.dsl.value,
+            region.host_file,
+            region.host_start_line,
+            region.host_start_col,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -780,64 +232,8 @@ def _to_pascal_case(name: str) -> str:
 def _index_classes_and_tablenames(
     file_path: str,
 ) -> tuple[list[tuple[str, int]], dict[str, tuple[str, int]]]:
-    """Index classes and ``__tablename__`` assignments in a Python file via tree-sitter.
-
-    Uses ``emend_core.collect_symbols_from_str()`` to enumerate class definitions
-    and their child variable assignments, then matches each ``__tablename__``
-    variable to a string literal on the same line range to extract the table
-    name. This replaces the previous regex-based scanning.
-
-    Returns:
-        ``(classes, tablename_mapping)`` where:
-
-        * ``classes`` is a list of ``(class_name, line)`` tuples in source order.
-        * ``tablename_mapping`` maps ``tablename -> (class_name, line)`` for
-          string-literal ``__tablename__`` assignments inside class bodies.
-    """
-    from emend import emend_core as _rust  # type: ignore[attr-defined]
-
-    try:
-        source = Path(file_path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        logger.debug("Could not read %s", file_path, exc_info=True)
-        return [], {}
-    try:
-        symbols = _rust.collect_symbols_from_str(source, ext="py")
-        string_literals = _rust.collect_string_literals(source, "py")
-    except Exception:
-        logger.debug("Symbol/string collection failed for %s", file_path, exc_info=True)
-        return [], {}
-
-    # Index string literals by start line so we can look up RHS values on a
-    # __tablename__ variable's line. The original regex only matched
-    # single-line quoted-identifier assignments; we mirror that semantics.
-    strings_by_line: dict[int, list[tuple[int, str]]] = {}
-    for _sb, _eb, start_line, start_col, _el, _ec, content in string_literals:
-        strings_by_line.setdefault(start_line, []).append((start_col, content))
-
-    classes: list[tuple[str, int]] = []
-    tablename_mapping: dict[str, tuple[str, int]] = {}
-
-    for sym in symbols:
-        if sym.get("kind") != "class":
-            continue
-        class_name = sym["name"]
-        classes.append((class_name, sym["line"]))
-
-        for child in sym.get("children", []):
-            if child.get("kind") != "variable" or child.get("name") != "__tablename__":
-                continue
-            var_line = child["line"]
-            var_col = child.get("col_offset", 0)
-            # Find a string literal on the assignment's start line whose
-            # column is to the right of the variable name (i.e. the RHS).
-            # `\w+` in the original regex required an identifier-shaped value.
-            for col, content in strings_by_line.get(var_line, []):
-                if col >= var_col and content and content.isidentifier():
-                    tablename_mapping.setdefault(content, (class_name, var_line))
-                    break
-
-    return classes, tablename_mapping
+    """Index classes and ``__tablename__`` assignments in a single Rust tree-sitter parse."""
+    return _rust.index_classes_and_tablenames(file_path)
 
 
 def _find_tablename_mapping(file_path: str) -> dict[str, tuple[str, int]]:
@@ -1420,10 +816,6 @@ def find_in_dsl(
 # Regex named group navigation
 # ---------------------------------------------------------------------------
 
-_NAMED_GROUP_RE = re.compile(r'\(\?P<(\w+)>')
-_GROUP_CALL_RE = re.compile(r'\.group\(\s*["\'](\w+)["\']\s*\)')
-
-
 @dataclass
 class RegexNamedGroup:
     """A named group in a regex pattern and its usage sites."""
@@ -1438,80 +830,35 @@ def extract_regex_named_groups(
     file_path: str,
     source: str | None = None,
 ) -> list[RegexNamedGroup]:
-    """Extract regex named groups and their .group() call sites from a file.
-
-    Finds ``(?P<name>...)`` definitions and ``.group("name")`` call sites,
-    linking them by group name.
-
-    Args:
-        file_path: Path to the source file.
-        source: Source text (read from file if None).
-
-    Returns:
-        List of RegexNamedGroup objects.
-    """
+    """Extract regex named groups and their .group() call sites from a file in Rust."""
     if source is None:
         try:
             source = Path(file_path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             return []
 
-    # Find all named group definitions
-    groups: dict[str, RegexNamedGroup] = {}
-    for m in _NAMED_GROUP_RE.finditer(source):
-        name = m.group(1)
-        line = source[:m.start()].count('\n') + 1
-        last_nl = source.rfind('\n', 0, m.start())
-        col = m.start() - last_nl - 1 if last_nl >= 0 else m.start()
-        if name not in groups:
-            groups[name] = RegexNamedGroup(
-                name=name,
-                definition_file=file_path,
-                definition_line=line,
-                definition_col=col,
-            )
-
-    # Find all .group("name") call sites
-    for m in _GROUP_CALL_RE.finditer(source):
-        name = m.group(1)
-        line = source[:m.start()].count('\n') + 1
-        last_nl = source.rfind('\n', 0, m.start())
-        col = m.start() - last_nl - 1 if last_nl >= 0 else m.start()
-        if name in groups:
-            groups[name].usages.append((file_path, line, col))
-
-    return list(groups.values())
+    return [
+        RegexNamedGroup(
+            name=name,
+            definition_file=def_file,
+            definition_line=def_line,
+            definition_col=def_col,
+            usages=usages,
+        )
+        for name, def_file, def_line, def_col, usages in _rust.extract_regex_named_groups(
+            file_path, source
+        )
+    ]
 
 
 def find_regex_group_references(
     group_name: str,
     project_root: str,
 ) -> list[tuple[str, int, int]]:
-    """Find all .group("name") call sites for a named regex group across a project.
-
-    Args:
-        group_name: The regex group name to find references for.
-        project_root: Project root directory.
-
-    Returns:
-        List of (file_path, line, col) tuples.
-    """
+    """Find all .group("name") call sites for a named regex group across a project in Rust."""
     root = Path(project_root)
-    refs: list[tuple[str, int, int]] = []
-    pattern = re.compile(
-        rf'\.group\(\s*["\']' + re.escape(group_name) + r'["\']\s*\)'
-    )
-    for py_file in root.rglob("*.py"):
-        try:
-            source = py_file.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for m in pattern.finditer(source):
-            line = source[:m.start()].count('\n') + 1
-            last_nl = source.rfind('\n', 0, m.start())
-            col = m.start() - last_nl - 1 if last_nl >= 0 else m.start()
-            refs.append((str(py_file), line, col))
-    return refs
+    py_files = [str(p) for p in root.rglob("*.py")]
+    return _rust.find_regex_group_references(group_name, py_files)
 
 
 # ---------------------------------------------------------------------------

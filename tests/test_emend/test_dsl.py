@@ -253,17 +253,17 @@ class TestDetectDslRegions:
     def test_detect_with_cte_multi_char_name(self, tmp_path):
         """WITH clause with multi-character CTE name must be detected.
 
-        The SQL regex previously used WITH\\s+\\w (exactly one word char) which
-        missed 'WITH cte AS ...' while matching 'WITH x AS ...'.
-        Test uses a magic comment so that the string is parsed as SQL regardless
-        of keyword detection, then checks the raw regex directly.
+        The SQL detector previously used WITH\\s+\\w (exactly one word char)
+        which missed 'WITH cte AS ...' while matching 'WITH x AS ...'.
         """
-        from emend.dsl import _SQL_KEYWORD_RE
-        # Single-char CTE name: should match
-        assert _SQL_KEYWORD_RE.search("WITH x AS (...)") is not None
-        # Multi-char CTE name: should also match
-        assert _SQL_KEYWORD_RE.search("WITH cte AS (...)") is not None, (
-            "WITH with multi-char CTE name must be detected by the SQL keyword regex"
+        f_single = tmp_path / "single.py"
+        f_single.write_text('q = "WITH x AS (VALUES (1))"\n')
+        assert [r.dsl for r in detect_dsl_regions(str(f_single))] == [DslKind.SQL]
+
+        f_multi = tmp_path / "multi.py"
+        f_multi.write_text('q = "WITH cte AS (VALUES (1))"\n')
+        assert [r.dsl for r in detect_dsl_regions(str(f_multi))] == [DslKind.SQL], (
+            "WITH with multi-char CTE name must be detected as SQL"
         )
 
     def test_two_triple_quoted_strings_are_detected_separately(self, tmp_path):
@@ -1539,25 +1539,14 @@ class TestGraphqlFindInDsl:
 
 
 def test_detection_reads_a_files_comments_and_strings_once(tmp_path, monkeypatch):
-    """Three detectors look at the same file; it is parsed for them once."""
-    from collections import Counter
+    """Three detectors look at the same file; it is parsed for them once in Rust."""
+    from unittest.mock import Mock
 
     from emend import emend_core
     from emend.dsl import DslKind, detect_dsl_regions
 
-    calls = Counter()
-
-    def counted(name):
-        collect = getattr(emend_core, name)
-
-        def wrapper(source, ext):
-            calls[name] += 1
-            return collect(source, ext)
-
-        monkeypatch.setattr(emend_core, name, wrapper)
-
-    counted("collect_comments")
-    counted("collect_string_literals")
+    wrapped = Mock(wraps=emend_core.detect_dsl_regions)
+    monkeypatch.setattr(emend_core, "detect_dsl_regions", wrapped)
     path = tmp_path / "queries.py"
     path.write_text(
         'QUERY = "SELECT id, email FROM users WHERE id = 1"\n'
@@ -1567,4 +1556,4 @@ def test_detection_reads_a_files_comments_and_strings_once(tmp_path, monkeypatch
     regions = detect_dsl_regions(str(path))
 
     assert {region.dsl for region in regions} >= {DslKind.SQL, DslKind.JINJA}
-    assert calls == {"collect_comments": 1, "collect_string_literals": 1}
+    assert wrapped.call_count == 1

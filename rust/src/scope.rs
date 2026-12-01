@@ -349,6 +349,32 @@ pub struct LanguageConfig {
     pub pattern_matching: PatternMatchingSection,
     #[serde(default)]
     pub cfg: CfgSection,
+    #[serde(default)]
+    pub duplicates: DuplicatesSection,
+    #[serde(default)]
+    pub trace: TraceConfigSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DuplicatesSection {
+    #[serde(default)]
+    pub extra_keywords: Vec<String>,
+    #[serde(default)]
+    pub extra_candidate_nodes: Vec<String>,
+    #[serde(default)]
+    pub comment_nodes: Vec<String>,
+    #[serde(default)]
+    pub ignore_docstrings: bool,
+    #[serde(default)]
+    pub argument_nodes: Vec<String>,
+    #[serde(default)]
+    pub extra_label_fields: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TraceConfigSection {
+    #[serde(default)]
+    pub keywords: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -4515,6 +4541,29 @@ impl LanguageConfig {
                     DefUseRule { node: "augmented_assignment".to_string(), target: "left".to_string(), value: "right".to_string() },
                 ],
                 ..Default::default()
+            },
+            duplicates: DuplicatesSection {
+                extra_keywords: vec!["self".to_string(), "cls".to_string()],
+                extra_candidate_nodes: vec!["decorated_definition".to_string()],
+                comment_nodes: vec!["comment".to_string()],
+                ignore_docstrings: true,
+                argument_nodes: vec!["argument_list".to_string()],
+                extra_label_fields: HashMap::from([(
+                    "keyword_argument".to_string(),
+                    "name".to_string(),
+                )]),
+            },
+            trace: TraceConfigSection {
+                keywords: vec![
+                    "False", "None", "True", "and", "as", "assert", "async", "await",
+                    "break", "class", "continue", "def", "del", "elif", "else",
+                    "except", "finally", "for", "from", "global", "if", "import",
+                    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
+                    "return", "try", "while", "with", "yield",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             },
         }
     }

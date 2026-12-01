@@ -1290,34 +1290,33 @@ def _compute_duplicate_payloads(
         conn.close()
         return
 
-    resolvers = {}
-    for file_path, content, _hash in source_files:
-        extension = Path(file_path).suffix.lstrip(".")
-        if extension not in resolvers:
-            resolvers[extension] = _rust.PyScopeResolver(str(Path(project_root).resolve()), extension)
-        resolvers[extension].index_file(file_path, content)
-
-    from emend.duplicate import _build_duplicate_payload_for_cache
-
     # Rows written under another payload format can never be read again.
     conn.execute("DELETE FROM dup_cache WHERE version != ?", (DUP_VERSION,))
-    for file_path, content, content_hash in source_files:
-        if content_hash in cached_hashes:
-            continue
-        try:
-            payload = _build_duplicate_payload_for_cache(
-                file_path, content, resolvers[Path(file_path).suffix.lstrip(".")]
-            )
-            data = cache_codec.encode(payload)
-            conn.execute(
-                "INSERT OR REPLACE INTO dup_cache (hash, version, data) VALUES (?, ?, ?)",
-                (content_hash, DUP_VERSION, data),
-            )
-        except BUG_EXCEPTIONS:
-            raise
-        except Exception:
-            logger.debug("duplicate payload computation failed for %s", file_path, exc_info=True)
-            continue
+    missing = [
+        (file_path, content, content_hash)
+        for file_path, content, content_hash in source_files
+        if content_hash not in cached_hashes
+    ]
+    if missing:
+        payloads = _rust.build_duplicate_payloads_batch(
+            [(fp, content) for fp, content, _ in missing],
+            mode="all",
+        )
+        for file_path, _content, content_hash in missing:
+            payload = payloads.get(file_path)
+            if payload is None:
+                continue
+            try:
+                data = cache_codec.encode(payload)
+                conn.execute(
+                    "INSERT OR REPLACE INTO dup_cache (hash, version, data) VALUES (?, ?, ?)",
+                    (content_hash, DUP_VERSION, data),
+                )
+            except BUG_EXCEPTIONS:
+                raise
+            except Exception:
+                logger.debug("duplicate payload caching failed for %s", file_path, exc_info=True)
+                continue
 
     conn.commit()
     conn.close()

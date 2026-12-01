@@ -261,54 +261,16 @@ def _string_literal_filter(
             or (exclude_test_references and _is_test_file(path))
         }
 
-    def _collect_string_literals(source: str, path: str) -> list[str]:
-        """Return the inner text of every string literal in *source*.
+    from emend import emend_core as _rust
 
-        Uses tree-sitter via ``emend_core.collect_string_literals``.  On any
-        failure (missing extension, unparseable file) returns an empty list
-        so that dead-code analysis never crashes on a bad file; such a file
-        simply contributes no string-literal references.
-        """
-        try:
-            from emend import emend_core as _rust  # type: ignore[attr-defined]
-            ext = Path(path).suffix.lstrip(".") or "py"
-            literals = _rust.collect_string_literals(source, ext)
-        except Exception:
-            logger.debug(
-                "string-literal collection failed for %s", path, exc_info=True,
-            )
-            return []
-        # Each tuple is
-        # (start_byte, end_byte, start_line, start_col, end_line, end_col, content)
-        return [lit[6] for lit in literals]
-
-    # Cache of resolved-path -> concatenated string-literal text. We only
-    # populate entries for files that contain at least one candidate name as
-    # a raw substring (cheap prefilter) and then extract the string literals.
-    file_str_cache: dict[str, str] = {}
-    for _fp in source_files:
-        _r = str(Path(_fp).resolve())
-        if _r in excluded_files:
-            continue
-        try:
-            _content = Path(_fp).read_text(errors="replace")
-        except OSError:
-            continue
-        # Cheap prefilter: skip files that don't mention any candidate name.
-        if not any(n in _content for n in str_names):
-            continue
-        literals = _collect_string_literals(_content, _fp)
-        if literals:
-            file_str_cache[_r] = "\n".join(literals)
-
-    # Concatenate all collected literal text into one project-wide blob and
-    # scan it once per unique candidate name. Joining on "\n" prevents a name
-    # from matching across a file boundary (identifiers contain no newline), so
-    # this preserves the per-file substring semantics exactly. A name counts as
-    # referenced if it appears inside a string literal in any scanned file
-    # (including its own — e.g. a registry dict key or its own docstring).
-    project_str_blob = "\n".join(file_str_cache.values())
-    referenced_names = {n for n in str_names if n in project_str_blob}
+    scan_files = [
+        str(_fp)
+        for _fp in source_files
+        if str(Path(_fp).resolve()) not in excluded_files
+    ]
+    referenced_names = set(
+        _rust.find_names_in_string_literals(scan_files, list(str_names))
+    )
 
     return [d for d in candidates if d.name not in referenced_names]
 

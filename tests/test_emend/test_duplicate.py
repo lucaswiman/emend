@@ -668,27 +668,20 @@ def test_duplicate_cache_public_payloads(duplicate_sample):
 
 
 def test_duplicate_payload_prepares_file_once(duplicate_sample, monkeypatch):
-    """The combined cache path must not parse and project the file twice."""
+    """The combined cache path must parse and extract the file in a single native call."""
     from unittest.mock import Mock
     import emend.duplicate as duplicate
 
     file_path, resolver = duplicate_sample
-    watched = []
-    for owner, name in (
-        (duplicate.emend_core, "parse_source"),
-        (duplicate.emend_core, "collect_symbols_from_str"),
-        (duplicate, "_build_qn_at"),
-    ):
-        wrapped = Mock(wraps=getattr(owner, name))
-        monkeypatch.setattr(owner, name, wrapped)
-        watched.append(wrapped)
+    wrapped = Mock(wraps=duplicate.emend_core.build_duplicate_payload)
+    monkeypatch.setattr(duplicate.emend_core, "build_duplicate_payload", wrapped)
 
     payload = duplicate._build_duplicate_payload_for_cache(
         file_path, _SIMPLE_FUNC, resolver
     )
 
     assert set(payload) == {"subtrees", "sequences"}
-    assert [call.call_count for call in watched] == [1, 1, 1]
+    assert wrapped.call_count == 1
 
 
 def test_duplicate_module_near_duplicate_detection(tmp_path):

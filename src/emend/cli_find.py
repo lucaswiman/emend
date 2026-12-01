@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import Annotated, Optional
 
 import typer
-from lark.exceptions import LarkError
 
 from emend import ast_commands
 from emend.cli_base import (
@@ -369,7 +368,7 @@ def search(
         try:
             _parsed_sel = parse_extended_selector(query)
             has_component = _parsed_sel.component is not None
-        except LarkError:
+        except ValueError:
             pass
 
     # Determine effective output format

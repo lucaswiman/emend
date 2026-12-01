@@ -610,7 +610,7 @@ class TreeSitterPatternCompiler(PatternCompiler):
             MetaVar, _build_metavar_map_and_replace, is_oracle_type_constraint, parse_pattern,
         )
 
-        # 1. Parse metavariables using existing Lark grammar
+        # 1. Parse metavariables using native Rust parser
         try:
             pattern = parse_pattern(pattern_str)
         except BUG_EXCEPTIONS:

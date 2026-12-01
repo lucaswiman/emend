@@ -23,8 +23,8 @@
 | File | Purpose |
 |------|---------|
 | `transform/` | Core engine package (was `transform.py`). Re-exports, from its 11 submodules, the names callers import as `from emend.transform import X`; everything else is imported from the defining submodule. Submodules: `__init__.py` (re-export facade), `cache.py` (SQLite `parse.db` and `facts.db` management), `components.py` (component access, modification, and diff generation), `deadcode.py` (dead code detection: symbols, blocks, modules, safe deletion), `dispatch.py` (unified command dispatch: lookup, edit, add), `impact.py` (impact analysis: reverse-caller BFS closure, diff-to-selector mapping), `index.py` (symbol index, QN cache, and venv index management), `patterns.py` (pattern matching, find, replace, copy, and symbol source utilities), `project_iter.py` (project file iteration, pattern search, and module utilities), `refs.py` (reference finding, callers, callees, and call graph generation), `rename_move.py` (symbol and module rename/move operations), `venv_index.py` (separate venv symbol cache backed by `parse_venv.db`). |
-| `pattern.py` | Pattern parsing and Rust IR compilation with `$METAVAR` support. |
-| `component_selector.py` | Extended selector parser (`file.py::Sym[component][accessor]`). |
+| `pattern.py` | Pattern parsing (backed by native Rust recursive-descent parser in `rust/src/syntax.rs`) and Rust IR compilation with `$METAVAR` support. |
+| `component_selector.py` | Extended selector parser (`file.py::Sym[component][accessor]`), backed by native Rust parser in `rust/src/syntax.rs`. |
 | `ast_commands.py` | List-symbols and copy-to commands (uses Rust `emend_core` for symbol collection). |
 | `ast_utils.py` | AST traversal utilities backed by `emend_core.collect_symbols_from_str()`. |
 | `query.py` | Symbol collection and filtering for `lookup` (uses `PyScopeResolver`). |
@@ -41,9 +41,9 @@
 | `lint.py` | Lint public API layer (~560 lines). Pattern-based rules, flow rules (`flows-from`/`flows-to`/`not-through`), `deadcode` rule, `duplicate-code` rule. Loads from `.emend/rules.yaml`. Bulk of the implementation now lives in `checks/` submodules; full reduction to a thin shim is deferred post-release. |
 | `policy.py` | Policy public API layer (~440 lines). `Policy`, `FlowCheck`, `StructuralCheck`, `TypeCheck`, `DeadCodeCheck`, `DatalogCheck`, `CustomCheck`, `SequenceCheck`. Loads from `.emend/rules.yaml`. Bulk of the implementation now lives in `checks/` submodules; full reduction to a thin shim is deferred post-release. |
 | `checks/` | Unified rule engine package (was `checks.py`). Public surface: `CheckViolation`, `run_checks` re-exported from `checks/__init__.py`. Submodules: `engine.py` (unified runner — dispatches to lint + policy, normalises results; CLI `check` and MCP `check` tool entry point), `flow.py` (the single flow evaluator, delegating to the native Rust `emend_core.PyFlowEngine` over compressed flow blobs and multi-pattern matching: `evaluate_compiled_flow()`, `CompiledFlowConfig`, `EvaluatedFlow`, `WitnessStep`; `FlowSpec`/`FlowViolation`/`execute_flow_spec()` have no production caller), `rule_model.py` (immutable compiled rules document), `violations.py` (`PolicyViolation`), `pattern_rules.py` (pattern-based lint rule matching), `rules_config.py` (YAML config loader: `DeadCodeConfig`, `load_rules_document()`), `structural.py` (structural pattern checks), `types.py` (oracle-driven type constraint checks), `custom.py` (custom expert query checks), `datalog.py` (CozoScript Datalog query checks executed by `rust/src/datalog.rs`), `deadcode.py` (dead code detection as a policy check wrapper), `duplicates.py` (duplicate code detection), `sequence.py` (temporal sequence / CFG-reachability checks). |
-| `dsl.py` | Embedded-DSL support: `DslRegion`, `DslSymbol`, `DslLink`, `RegexNamedGroup`. Detects SQL regions (heuristics + magic comments), extracts symbols, resolves ORM links (SQLAlchemy/Django) and regex named-group references, computes DSL impact. |
-| `duplicate.py` | Duplicate-code detection: AST canonicalisation, Merkle hashing, sibling-sequence winnowing. Backs `analyze dupes`, lint, and MCP. |
-| `duplicate_heuristics.py` | Boilerplate-suppression heuristics for `duplicate.py` (abstract stubs, trivial validators, `__init__` self-assignments, dunder boilerplate, …). |
+| `dsl.py` | Embedded-DSL support: `DslRegion`, `DslSymbol`, `DslLink`, `RegexNamedGroup`. Delegates single-parse region detection, SQL/Jinja2/GraphQL symbol extraction, ORM class/`__tablename__` indexing, and parallel regex named-group scanning to `rust/src/dsl.rs`; resolves ORM/template/GraphQL links and computes DSL impact. |
+| `duplicate.py` | Duplicate-code detection facade over `rust/src/duplicate.rs` (parallel single-parse AST canonicalisation, pure-Rust BLAKE2b-128 Merkle hashing, boilerplate suppression heuristics, and suffix-array + Kasai LCP + DSU sibling-sequence clustering). Backs `analyze dupes`, lint, and MCP. |
+| `duplicate_heuristics.py` | Python reference implementations of boilerplate-suppression heuristics (production clustering runs the Rust port in `rust/src/duplicate.rs`). |
 | `rewrite_engine.py` | **Experimental** equality-saturation rewrites: `EGraph`, `ENode`, `RewriteRule`, `run_saturation()`. Loads `.emend/rewrites.yaml`. CLI: `saturate` (hidden). |
 | `union_find.py` | `UnionFind` disjoint-set; used by `rewrite_engine.py` (`EGraph`). |
 | `cache_codec.py` | Serialization for cache rows: compressed JSON via `msgspec`. Cache databases live in the analysed checkout and are untrusted input, so **never use `pickle`** for anything stored under `.emend/cache`. |
@@ -73,8 +73,8 @@
 
 | File | Purpose |
 |------|---------|
-| `grammars/selector.lark` | Lark grammar for selector syntax. |
-| `grammars/pattern.lark` | Lark grammar for pattern syntax. |
+| `grammars/selector.lark` | Formal reference grammar for selector syntax (parsed natively in `rust/src/syntax.rs`; `lark` is not a runtime dependency). |
+| `grammars/pattern.lark` | Formal reference grammar for pattern syntax (parsed natively in `rust/src/syntax.rs`; `lark` is not a runtime dependency). |
 | `grammar_and_cookbook.rst` | Selector/pattern grammar docs and worked-example cookbook. |
 
 ### Vim Plugin (`vim/`)

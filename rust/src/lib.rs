@@ -24,6 +24,9 @@ mod tree_py;
 mod fact_rows;
 mod flow_blob;
 mod flow_engine;
+mod syntax;
+mod duplicate;
+mod dsl;
 
 /// A match result returned to Python.
 #[pyclass(from_py_object)]
@@ -342,6 +345,15 @@ fn has_error_or_missing(node: tree_sitter::Node, block_nodes: &[String]) -> bool
     false
 }
 
+#[pyfunction]
+fn find_names_in_string_literals(
+    py: Python<'_>,
+    file_paths: Vec<String>,
+    candidate_names: Vec<String>,
+) -> PyResult<Vec<String>> {
+    Ok(py.detach(|| pattern::find_names_in_string_literals_rs(&file_paths, &candidate_names)))
+}
+
 /// Python module definition.
 #[pymodule(gil_used = false)]
 fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -387,5 +399,21 @@ fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<tree_py::PyNode>()?;
     m.add_function(wrap_pyfunction!(tree_py::parse_source, m)?)?;
     m.add_function(wrap_pyfunction!(tree_py::parse_file, m)?)?;
+    m.add_function(wrap_pyfunction!(syntax::parse_pattern_metavars, m)?)?;
+    m.add_function(wrap_pyfunction!(syntax::replace_pattern_metavars, m)?)?;
+    m.add_function(wrap_pyfunction!(syntax::parse_extended_selector, m)?)?;
+    m.add_function(wrap_pyfunction!(duplicate::build_duplicate_payload, m)?)?;
+    m.add_function(wrap_pyfunction!(duplicate::build_duplicate_payloads_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(duplicate::extract_duplicate_payloads_from_paths, m)?)?;
+    m.add_function(wrap_pyfunction!(duplicate::cluster_exact_duplicates, m)?)?;
+    m.add_function(wrap_pyfunction!(duplicate::cluster_sequence_duplicates, m)?)?;
+    m.add_function(wrap_pyfunction!(find_names_in_string_literals, m)?)?;
+    m.add_function(wrap_pyfunction!(dsl::detect_dsl_regions, m)?)?;
+    m.add_function(wrap_pyfunction!(dsl::extract_sql_symbols, m)?)?;
+    m.add_function(wrap_pyfunction!(dsl::extract_jinja_symbols, m)?)?;
+    m.add_function(wrap_pyfunction!(dsl::extract_graphql_symbols, m)?)?;
+    m.add_function(wrap_pyfunction!(dsl::index_classes_and_tablenames, m)?)?;
+    m.add_function(wrap_pyfunction!(dsl::extract_regex_named_groups, m)?)?;
+    m.add_function(wrap_pyfunction!(dsl::find_regex_group_references, m)?)?;
     Ok(())
 }
