@@ -672,7 +672,6 @@ enum BinOp {
     Le,
     Gt,
     Ge,
-    In,
     Add,
     Sub,
     Mul,
@@ -691,6 +690,12 @@ enum BodyItem {
         args: AtomArgs,
     },
     Bind {
+        var: String,
+        expr: Expr,
+    },
+    /// `var in list`: binds `var` to each element in turn, or, when `var` is
+    /// bound already, keeps the row if the list contains it.
+    Each {
         var: String,
         expr: Expr,
     },
@@ -749,6 +754,12 @@ fn push_negation(body: Body, negate: bool) -> Result<Body, String> {
             return Err(format!(
                 "unsafe negation: the unification `{var} = ...` cannot be negated; \
                  compare with `!=` instead"
+            ));
+        }
+        Body::Item(BodyItem::Each { var, .. }) => {
+            return Err(format!(
+                "unsafe negation: `{var} in ...` cannot be negated; \
+                 write `!is_in({var}, list)` instead"
             ));
         }
     })
@@ -832,7 +843,7 @@ fn bound_variables(body: &[BodyItem]) -> FxHashSet<String> {
     loop {
         let mut changed = false;
         for item in body {
-            if let BodyItem::Bind { var, expr } = item {
+            if let BodyItem::Bind { var, expr } | BodyItem::Each { var, expr } = item {
                 if bound.contains(var) {
                     continue;
                 }
@@ -1340,6 +1351,18 @@ impl Parser {
             return Ok(Body::Item(BodyItem::Bind { var, expr }));
         }
 
+        // `var in list`
+        if matches!(self.peek(), Tok::Ident(_))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(word)) if word == "in")
+        {
+            let Tok::Ident(var) = self.next() else {
+                unreachable!();
+            };
+            self.next(); // consume 'in'
+            let expr = self.parse_expr()?;
+            return Ok(Body::Item(BodyItem::Each { var, expr }));
+        }
+
         if matches!(self.peek(), Tok::LParen) {
             // `(` opens either a parenthesised expression, `(a || b) && c`,
             // or a parenthesised body, `(p[x], q[x])`.  Try the expression
@@ -1461,7 +1484,6 @@ impl Parser {
             Tok::Le => (BinaryOp::Bin(BinOp::Le), 3, false),
             Tok::Gt => (BinaryOp::Bin(BinOp::Gt), 3, false),
             Tok::Ge => (BinaryOp::Bin(BinOp::Ge), 3, false),
-            Tok::Ident(s) if s == "in" => (BinaryOp::Bin(BinOp::In), 3, false),
             Tok::Eq => (BinaryOp::Bin(BinOp::Eq), 4, false),
             Tok::Ne => (BinaryOp::Bin(BinOp::Ne), 4, false),
             Tok::Percent => (BinaryOp::Bin(BinOp::Mod), 5, false),
@@ -1662,10 +1684,6 @@ fn eval_expr(
                 BinOp::Le => DValue::Bool(compare(&l, &r)? != Ordering::Greater),
                 BinOp::Gt => DValue::Bool(compare(&l, &r)? == Ordering::Greater),
                 BinOp::Ge => DValue::Bool(compare(&l, &r)? != Ordering::Less),
-                BinOp::In => match r {
-                    DValue::List(items) => DValue::Bool(items.contains(&l)),
-                    _ => return Err("right-hand side of 'in' must be a list".into()),
-                },
                 BinOp::Add => arithmetic("addition", &l, &r, i64::wrapping_add, |a, b| a + b)?,
                 BinOp::Sub => arithmetic("subtraction", &l, &r, i64::wrapping_sub, |a, b| a - b)?,
                 BinOp::Mul => {
@@ -2135,6 +2153,10 @@ fn check_program(
                     check_expr(expr, params)?;
                     check_all_bound(expr, &bound, &format!("`{var} = ...`"), &rule.name)?;
                 }
+                BodyItem::Each { var, expr } => {
+                    check_expr(expr, params)?;
+                    check_all_bound(expr, &bound, &format!("`{var} in ...`"), &rule.name)?;
+                }
                 BodyItem::Filter(expr) => {
                     check_expr(expr, params)?;
                     check_all_bound(expr, &bound, "a condition", &rule.name)?;
@@ -2576,7 +2598,7 @@ fn expr_vars(expr: &Expr, out: &mut FxHashSet<String>) {
 fn item_required_vars(item: &BodyItem, bindable: &FxHashSet<String>) -> FxHashSet<String> {
     let mut vars = FxHashSet::default();
     match item {
-        BodyItem::Bind { expr, .. } => expr_vars(expr, &mut vars),
+        BodyItem::Bind { expr, .. } | BodyItem::Each { expr, .. } => expr_vars(expr, &mut vars),
         BodyItem::Filter(e) => expr_vars(e, &mut vars),
         BodyItem::Atom { negated: true, args, .. } => {
             vars.extend(atom_vars(args).filter(|v| bindable.contains(*v)).cloned());
@@ -2592,50 +2614,56 @@ fn eval_rule_body(
     relations: &FxHashMap<String, FxHashSet<Vec<DValue>>>,
     params: &FxHashMap<String, DValue>,
 ) -> Result<Vec<FxHashMap<String, DValue>>, String> {
-    // Schedule body items: positive atoms & bindings as soon as their inputs are bound,
-    // filters & negations as soon as all referenced variables are bound.
+    // Schedule body items: a positive atom can always run; a condition, a
+    // unification, a `var in list` and a negation run once the variables they
+    // read are bound.
     let mut remaining: Vec<usize> = (0..body.len()).collect();
     let bindable = bound_variables(body);
+    // `x in list` is a membership test, not a generator, when something
+    // written before it binds `x`: then it also waits for `x`.  CozoScript
+    // evaluates in the written order, and the difference shows in a count.
+    let mut written_before: FxHashSet<&str> = FxHashSet::default();
+    let required: Vec<FxHashSet<String>> = body
+        .iter()
+        .map(|item| {
+            let mut needs = item_required_vars(item, &bindable);
+            match item {
+                BodyItem::Atom { negated: false, args, .. } => {
+                    written_before.extend(atom_vars(args).map(String::as_str));
+                }
+                BodyItem::Bind { var, .. } => {
+                    written_before.insert(var.as_str());
+                }
+                BodyItem::Each { var, .. } => {
+                    if !written_before.insert(var.as_str()) {
+                        needs.insert(var.clone());
+                    }
+                }
+                BodyItem::Atom { negated: true, .. } | BodyItem::Filter(_) => {}
+            }
+            needs
+        })
+        .collect();
     let mut bound_vars: FxHashSet<String> = FxHashSet::default();
     let mut envs: Vec<FxHashMap<String, DValue>> = vec![FxHashMap::default()];
 
     while !remaining.is_empty() && !envs.is_empty() {
         // Pick the best ready item:
-        // 1. Filters / negations whose variables are all bound (prune early!)
-        // 2. Bindings whose RHS variables are all bound
-        // 3. Positive derived/inline atoms (in-memory, fast!)
-        // 4. Positive stored atoms with the most bound columns
+        // 1. Conditions whose variables are all bound (prune early!)
+        // 2. Unifications and generators whose inputs are all bound
+        // 3. Negations whose bindable variables are all bound
+        // 4. Positive derived/inline atoms (in-memory, fast!)
+        // 5. Positive stored atoms with the most bound columns
         let pick_pos = remaining
             .iter()
             .enumerate()
             .filter_map(|(pos, &idx)| {
                 let item = &body[idx];
+                let ready = required[idx].iter().all(|v| bound_vars.contains(v));
                 let prio = match item {
-                    BodyItem::Filter(_) => {
-                        let req = item_required_vars(item, &bindable);
-                        if req.iter().all(|v| bound_vars.contains(v)) {
-                            Some(0usize)
-                        } else {
-                            None
-                        }
-                    }
-                    BodyItem::Bind { expr, .. } => {
-                        let mut req = FxHashSet::default();
-                        expr_vars(expr, &mut req);
-                        if req.iter().all(|v| bound_vars.contains(v)) {
-                            Some(1usize)
-                        } else {
-                            None
-                        }
-                    }
-                    BodyItem::Atom { negated: true, .. } => {
-                        let req = item_required_vars(item, &bindable);
-                        if req.iter().all(|v| bound_vars.contains(v)) {
-                            Some(2usize)
-                        } else {
-                            None
-                        }
-                    }
+                    BodyItem::Filter(_) => ready.then_some(0usize),
+                    BodyItem::Bind { .. } | BodyItem::Each { .. } => ready.then_some(1usize),
+                    BodyItem::Atom { negated: true, .. } => ready.then_some(2usize),
                     BodyItem::Atom {
                         negated: false,
                         stored,
@@ -2655,13 +2683,9 @@ fn eval_rule_body(
             .min_by_key(|&(p, pos, _)| (p, pos))
             .map(|(_, pos, _)| pos);
 
-        let pos = match pick_pos {
-            Some(p) => p,
-            None => {
-                // Fallback: take the first remaining item (will report unbound var if invalid)
-                0
-            }
-        };
+        // Nothing is ready only if a variable is never bound, which planning
+        // rejects; run the first item so that it reports the variable.
+        let pos = pick_pos.unwrap_or(0);
         let item_idx = remaining.remove(pos);
         let item = &body[item_idx];
 
@@ -2696,6 +2720,34 @@ fn eval_rule_body(
                         env.insert(var.clone(), val);
                     }
                     next_envs.push(env);
+                }
+                bound_vars.insert(var.clone());
+                envs = next_envs;
+            }
+            BodyItem::Each { var, expr } => {
+                let mut next_envs = Vec::with_capacity(envs.len());
+                for env in envs {
+                    let DValue::List(items) = eval_expr(expr, &env, params)? else {
+                        return Err(format!(
+                            "Invalid spread unification: the right side of `{var} in ...` \
+                             has to be a list"
+                        ));
+                    };
+                    match env.get(var) {
+                        Some(existing) => {
+                            if items.contains(existing) {
+                                next_envs.push(env);
+                            }
+                        }
+                        // One row per element, repeats included: a bag.
+                        None => {
+                            for item in items {
+                                let mut bound = env.clone();
+                                bound.insert(var.clone(), item);
+                                next_envs.push(bound);
+                            }
+                        }
+                    }
                 }
                 bound_vars.insert(var.clone());
                 envs = next_envs;

@@ -576,3 +576,42 @@ class TestStringFunctions:
     def test_min_and_max_functions(self, db):
         assert rows(db, "?[a, b, c] := a = max(1, 2.5, 2), b = min(1, 2.5, 2), c = min(3)") == [[2.5, 1, 3]]
         rejected(db, "?[a] := a = max(1, 'a')")
+
+
+class TestGenerators:
+    """``x in list`` binds x to each element when x is not bound yet."""
+
+    def test_binds_each_element(self, db):
+        assert rows(db, "?[x] := x in [1, 2, 3]") == [[1], [2], [3]]
+        assert rows(db, A123 + "?[x] := x in [1, 5], not a[x]") == [[5]]
+        assert rows(db, A123 + "?[x] := not a[x], x in [1, 5]") == [[5]]
+        assert rows(db, "?[a] := a in [[1, 2], 3]") == [[3], [[1, 2]]]
+
+    def test_filters_a_bound_variable(self, db):
+        assert rows(db, A123 + "?[x] := a[x], x in [1, 5]") == [[1]]
+        assert rows(db, A123 + "?[x] := a[x], y = x + 1, y in [3, 4]") == [[2], [3]]
+        assert rows(db, "?[x] := x in [5, 5, 3], x in [5]") == [[5]]
+
+    def test_list_may_depend_on_bound_variables(self, db):
+        assert rows(db, "v[x] <- [[1], [2]]\n?[x, y] := v[x], y in [x, 9]") == [
+            [1, 1], [1, 9], [2, 2], [2, 9],
+        ]
+
+    def test_is_a_bag(self, db):
+        assert rows(db, "?[count(x)] := x in [5, 5, 3]") == [[3]]
+
+    def test_is_a_test_when_something_written_earlier_binds_the_variable(self, db):
+        assert rows(db, A123 + "?[count(x)] := x in [1, 1], a[x]") == [[2]]
+        assert rows(db, A123 + "?[count(x)] := a[x], x in [1, 1]") == [[1]]
+        assert rows(db, "?[count(x)] := x = 1, x in [1, 1]") == [[1]]
+        assert rows(db, "?[count(x)] := x in [1, 1], x in [1, 1]") == [[2]]
+
+    def test_right_side_has_to_be_a_list(self, db):
+        rejected(db, A123 + "?[x] := a[x], x in 5")
+        rejected(db, "?[a] := a in 'abc'")
+
+    def test_negated_generator_is_rejected(self, db):
+        rejected(db, A123 + "?[x] := a[x], not x in [1]", match="unsafe negation")
+
+    def test_or_with_a_generator(self, db):
+        assert rows(db, "v[a] <- [[1], [2]]\n?[a] := v[a], a in [1] or a == 2") == [[1], [2]]
