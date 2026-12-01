@@ -5362,6 +5362,34 @@ impl NativeFactDb {
         ),
         String,
     > {
+        self.dead_code_filtered(
+            kind,
+            include_private,
+            exclude_paths,
+            entry_point_decorators,
+            entry_point_names,
+            true,
+        )
+    }
+
+    /// `dead_code` with a choice of whether symbols referenced only by dead
+    /// code are reported too (`include_transitive`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn dead_code_filtered(
+        &mut self,
+        kind: Option<&str>,
+        include_private: bool,
+        exclude_paths: &[String],
+        entry_point_decorators: &[String],
+        entry_point_names: &[String],
+        include_transitive: bool,
+    ) -> Result<
+        (
+            Vec<(String, String, String, String, i64, i64, String, Vec<String>)>,
+            Vec<(String, String, i64, bool, bool)>,
+        ),
+        String,
+    > {
         let (dead, unreach) = self.inner.dead_code_unified_native(
             entry_point_decorators,
             entry_point_names,
@@ -5370,7 +5398,7 @@ impl NativeFactDb {
             &[],
             exclude_paths,
             &[],
-            true,
+            include_transitive,
             None,
         )?;
         let filtered = dead

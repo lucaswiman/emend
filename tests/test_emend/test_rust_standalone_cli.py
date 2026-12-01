@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -923,3 +923,315 @@ def test_replace_that_would_break_syntax_writes_nothing(tmp_path: Path) -> None:
     assert "unparseable" in res.stderr
     for rel, text in files.items():
         assert (root / rel).read_text(encoding="utf-8") == text
+
+
+# ---------------------------------------------------------------------------
+# check / lint / policy: evaluate the whole rules document or refuse
+# ---------------------------------------------------------------------------
+
+LINT_APP = '''import os
+from flask import request
+
+
+def handler(cursor):
+    q = request.args.get("q")
+    print(q)
+    eval(q)
+    cursor.execute(q)
+
+
+def legacy():
+    os.system("ls")
+    old_api(1)
+'''
+
+# Everything here is evaluated by both CLIs: a macro, the `match`/`fix`
+# spellings, a merge key, a language scope and a flow rule.
+RULES_SUPPORTED = '''defaults: &defaults
+  severity: error
+  message: "merged message"
+macros:
+  DANGER: "eval($X)"
+rules:
+  no-eval:
+    <<: *defaults
+    find: "{DANGER}"
+  no-print:
+    match: "print($X)"
+    fix: "log($X)"
+    message: "no print"
+  ts-only:
+    find: "print($X)"
+    language: typescript
+    message: "must not fire on python files"
+  sqli:
+    flows-from: "request.args.get($K)"
+    flows-to: "cursor.execute($Q)"
+    message: "SQL injection"
+    severity: error
+deadcode: false
+duplicate:
+  enabled: false
+'''
+
+
+def _lint_project(root: Path, rules: str, files: dict[str, str] | None = None) -> Path:
+    return _project(root, {"src/app.py": LINT_APP, ".emend/rules.yaml": rules, **(files or {})})
+
+
+def _violation_keys(stdout: str) -> list[tuple[str, str, str, int, str, str]]:
+    """Violations reduced to what both CLIs must agree on (paths as file names)."""
+    return sorted(
+        (
+            v["rule"], v["kind"], Path(v["file"]).name, v["line"], v["severity"],
+            re.sub(r"\(also at \S*/", "(also at ", v["message"]),
+        )
+        for v in json.loads(stdout)
+    )
+
+
+@pytest.mark.parametrize("command", ["check", "lint"])
+def test_check_reports_what_the_python_cli_reports(tmp_path: Path, command: str) -> None:
+    rust_root = _lint_project(tmp_path / "rust" / "proj", RULES_SUPPORTED)
+    py_root = _lint_project(tmp_path / "python" / "proj", RULES_SUPPORTED)
+    rust = _run([command, ".", "--json"], rust_root)
+    assert rust.returncode == 1, rust.stderr
+    found = _violation_keys(rust.stdout)
+    assert found == [
+        ("no-eval", "match", "app.py", 8, "error", "merged message"),
+        ("no-print", "match", "app.py", 7, "warning", "no print"),
+        ("sqli", "flow", "app.py", 9, "error", "SQL injection"),
+    ]
+    # `emend lint` has no --json in the Python CLI; `check` is the common contract.
+    py = _py(["check", ".", "--json"], py_root)
+    assert py.returncode == 1, py.stderr
+    assert found == _violation_keys(py.stdout)
+
+    text = _run([command, "."], rust_root)
+    assert text.returncode == 1
+    assert "app.py:9:4: [flow:sqli] SQL injection" in text.stdout
+
+
+def test_check_clean_project_exits_zero(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"src/app.py": "x = 1\n", ".emend/rules.yaml": RULES_SUPPORTED})
+    for command in ("check", "lint", "policy"):
+        res = _run([command, "."], root)
+        assert res.returncode == 0, (command, res.stderr)
+
+
+@pytest.mark.parametrize(
+    ("rules", "named"),
+    [
+        (
+            "policies:\n  - name: no-os-system\n    checks:\n      - type: structural\n        pattern: 'os.system($X)'\n",
+            "policies[no-os-system] (structural checks)",
+        ),
+        (
+            "rules:\n  sqli:\n    flows-from: 'request.args.get($K)'\n    flows-to: 'cursor.execute($Q)'\n    not-through: 'escape($X)'\n",
+            "rules.sqli.not-through",
+        ),
+        (
+            "rules:\n  r:\n    flows-from: 'a($K)'\n    flows-to: 'b($Q)'\n    quantifier: some_path\n",
+            "rules.r.quantifier",
+        ),
+        (
+            "rules:\n  r:\n    flows-from: 'a($K)'\n    flows-to: 'b($Q)'\n    scope-sanitizers: ['commit()']\n",
+            "rules.r.scope-sanitizers",
+        ),
+        (
+            "rules:\n  r:\n    flows-from: {pattern: 'a($K)', effect: 'reads($K)'}\n    flows-to: 'b($Q)'\n",
+            "rules.r.flows-from.effect",
+        ),
+        ("rules:\n  r:\n    flow:\n      from: 'a($K)'\n      to: 'b($Q)'\n", "rules.r.flow"),
+        ("rules:\n  r:\n    find: 'print($X)'\n    where: 'def test_*'\n", "rules.r.where"),
+        (
+            "rules:\n  r:\n    type-check:\n      selector: 'f'\n      expected: 'int'\n",
+            "rules.r.type-check",
+        ),
+        ("rules:\n  r:\n    message: 'does nothing'\n", "rules.r"),
+        ("deadcode:\n  exclude-references-from: ['tests']\n", "deadcode.exclude-references-from"),
+        ("deadcode:\n  strings-count-as-references: true\n", "deadcode.strings-count-as-references"),
+    ],
+    ids=lambda value: value if "\n" not in value else None,
+)
+def test_check_refuses_configuration_it_cannot_evaluate(tmp_path: Path, rules: str, named: str) -> None:
+    """A partly evaluated document must not look like a clean (or complete) run."""
+    root = _project(tmp_path, {"src/app.py": "x = 1\n", ".emend/rules.yaml": rules})
+    res = _run(["check", "."], root)
+    assert res.returncode == 2, res.stdout
+    assert named in res.stderr
+    assert "cannot evaluate" in res.stderr
+
+
+def test_lint_and_policy_split_the_document_like_the_python_cli(tmp_path: Path) -> None:
+    rules = (
+        "rules:\n  no-print:\n    find: 'print($X)'\n    message: 'no print'\n"
+        "policies:\n  - name: no-os-system\n    checks:\n      - type: structural\n        pattern: 'os.system($X)'\n"
+    )
+    root = _lint_project(tmp_path, rules)
+    # lint does not look at policies, so it can answer.
+    lint = _run(["lint", ".", "--json"], root)
+    assert lint.returncode == 1, lint.stderr
+    assert [v["rule"] for v in json.loads(lint.stdout)] == ["no-print"]
+    # policy and check would have to evaluate them.
+    for command in ("policy", "check"):
+        res = _run([command, "."], root)
+        assert res.returncode == 2, command
+        assert "policies[no-os-system]" in res.stderr
+
+
+def test_trace_refuses_a_trace_section_instead_of_reporting_no_flows(tmp_path: Path) -> None:
+    rules = (
+        "trace:\n  labels: [user_input]\n  sources:\n    - {pattern: 'request.args.get($X)', label: user_input}\n"
+        "  sinks:\n    - {pattern: 'cursor.execute($X)', label: user_input, message: SQLi}\n"
+    )
+    root = _lint_project(tmp_path, rules)
+    res = _run(["analyze", "trace", "."], root)
+    assert res.returncode == 2
+    assert res.stdout == ""
+    assert "trace" in res.stderr and "cannot evaluate" in res.stderr
+    # `check` and `lint` never evaluate `trace:` (nor does the Python CLI).
+    assert _run(["check", "."], root).returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("setting", "expect_dead"),
+    [
+        ("deadcode: false\n", False),
+        ("deadcode: off\n", False),
+        ("deadcode:\n  enabled: false\n", False),
+        ("deadcode:\n  enabled: no\n", False),
+        ("deadcode: true\n", True),
+        ("deadcode:\n  entry-point-names: ['handler']\n", True),
+    ],
+)
+def test_check_honours_deadcode_switch(tmp_path: Path, setting: str, expect_dead: bool) -> None:
+    root = _lint_project(tmp_path, "rules: {}\n" + setting)
+    res = _run(["check", ".", "--json"], root)
+    dead = sorted(v["message"].rsplit(": ", 1)[1] for v in json.loads(res.stdout) if v["kind"] == "deadcode")
+    if not expect_dead:
+        assert res.returncode == 0, res.stdout
+        assert dead == []
+    elif "entry-point-names" in setting:
+        assert res.returncode == 1
+        assert dead == ["legacy"]
+    else:
+        assert res.returncode == 1
+        assert dead == ["handler", "legacy"]
+
+
+def test_check_honours_enabled_and_language(tmp_path: Path) -> None:
+    rules = (
+        "rules:\n"
+        "  off-false:\n    find: 'old_api($X)'\n    enabled: false\n"
+        "  off-word:\n    find: 'os.system($X)'\n    enabled: off\n"
+        "  off-flow:\n    flows-from: 'request.args.get($K)'\n    flows-to: 'cursor.execute($Q)'\n    enabled: no\n"
+        "  off-unsupported:\n    find: 'eval($X)'\n    where: 'def *'\n    enabled: false\n"
+        "  py-rule:\n    find: 'print($X)'\n    language: python\n"
+        "  ts-rule:\n    find: 'print($X)'\n    language: typescript\n"
+    )
+    root = _lint_project(tmp_path, rules, {"src/web.ts": "export function f(x: string) {\n  print(x);\n}\n"})
+    res = _run(["check", ".", "--json"], root)
+    assert res.returncode == 1, res.stderr
+    assert sorted((v["rule"], Path(v["file"]).name) for v in json.loads(res.stdout)) == [
+        ("py-rule", "app.py"),
+        ("ts-rule", "web.ts"),
+    ]
+
+
+DUPLICATED = '''def summarize_{n}(items, scale, offset):
+    total = 0
+    count = 0
+    for item in items:
+        adjusted = item * scale + offset
+        if adjusted > 10:
+            total += adjusted * 2
+            count += 1
+        elif adjusted > 0:
+            total += adjusted
+            count += 1
+        else:
+            total -= adjusted
+    if count == 0:
+        return 0
+    return total // count
+'''
+
+
+@pytest.mark.parametrize("key", ["duplicate-code", "duplicate"])
+def test_check_runs_duplicate_rule_under_both_spellings(tmp_path: Path, key: str) -> None:
+    files = {"src/one.py": DUPLICATED.format(n=1), "src/two.py": DUPLICATED.format(n=2)}
+    root = _project(tmp_path / "on", {**files, ".emend/rules.yaml": f"{key}:\n  min-score: 0\n"})
+    res = _run(["check", ".", "--json"], root)
+    assert res.returncode == 1, res.stderr
+    rust_keys = _violation_keys(res.stdout)
+    assert {key[1] for key in rust_keys} == {"duplicate-code"}
+    assert {key[2] for key in rust_keys} == {"one.py", "two.py"}
+    # Same clusters, members and messages as the Python rule.
+    py = _py(["check", ".", "--json"], root)
+    assert rust_keys == _violation_keys(py.stdout)
+    root = _project(tmp_path / "off", {**files, ".emend/rules.yaml": f"{key}:\n  enabled: false\n"})
+    assert _run(["check", "."], root).returncode == 0
+
+
+def test_datalog_rule_failure_is_an_error(tmp_path: Path) -> None:
+    ok = "rules:\n  functions:\n    datalog: \"?[name] := *symbol[_, _, name, 'function', _, _, _]\"\n    message: found\n"
+    root = _lint_project(tmp_path / "ok", ok)
+    res = _run(["check", ".", "--json"], root)
+    assert res.returncode == 1, res.stderr
+    assert sorted(v["row"][0] for v in json.loads(res.stdout)) == ["handler", "legacy"]
+
+    broken = "rules:\n  broken:\n    datalog: \"?[x] := *no_such_relation[x]\"\n"
+    root = _lint_project(tmp_path / "broken", broken)
+    res = _run(["check", "."], root)
+    assert res.returncode == 2, res.stdout
+    assert "broken" in res.stderr and "datalog query failed" in res.stderr
+
+
+def test_bad_pattern_or_missing_config_is_an_error(tmp_path: Path) -> None:
+    root = _lint_project(tmp_path / "bad", "rules:\n  bad:\n    find: 'print($X'\n")
+    res = _run(["check", "."], root)
+    assert res.returncode == 2
+    assert "bad" in res.stderr
+    root = _project(tmp_path / "none", {"src/app.py": "x = 1\n"})
+    assert _run(["check", "."], root).returncode == 2
+
+
+def test_lint_fix_applies_valid_fixes_and_matches_python(tmp_path: Path) -> None:
+    rules = (
+        "rules:\n"
+        "  no-print:\n    find: 'print($X)'\n    replace: 'log($X)'\n    message: 'no print'\n"
+        "  ts-only:\n    find: 'eval($X)'\n    replace: 'safe_eval($X)'\n    language: typescript\n"
+        "  no-fix:\n    find: 'old_api($X)'\n    message: 'still here'\n"
+    )
+    rust_root = _lint_project(tmp_path / "rust" / "proj", rules)
+    py_root = _lint_project(tmp_path / "python" / "proj", rules)
+    rust = _run(["lint", ".", "--fix"], rust_root)
+    py = _py(["lint", ".", "--fix"], py_root)
+    after = (rust_root / "src/app.py").read_text(encoding="utf-8")
+    assert after == (py_root / "src/app.py").read_text(encoding="utf-8")
+    assert "    log(q)\n" in after
+    assert "    eval(q)\n" in after  # the typescript-only fix does not touch python
+    # What a fix cannot resolve is still reported.
+    assert rust.returncode == 1 and py.returncode == 1
+    assert "[match:no-fix] still here" in rust.stdout
+    assert "no-print" not in rust.stdout
+
+
+def test_lint_fix_refuses_a_fix_that_breaks_the_file(tmp_path: Path) -> None:
+    rules = "rules:\n  swap:\n    find: 'old_api($X)'\n    replace: 'new_api($X'\n"
+    root = _lint_project(tmp_path, rules)
+    res = _run(["lint", ".", "--fix"], root)
+    assert res.returncode == 2
+    assert "swap" in res.stderr and "unparseable" in res.stderr
+    assert (root / "src/app.py").read_text(encoding="utf-8") == LINT_APP
+
+
+@pytest.mark.parametrize("command", ["check", "policy"])
+def test_fix_exists_only_on_lint(tmp_path: Path, command: str) -> None:
+    rules = "rules:\n  swap:\n    find: 'old_api($X)'\n    replace: 'new_api($X)'\n"
+    root = _lint_project(tmp_path, rules)
+    res = _run([command, ".", "--fix"], root)
+    assert res.returncode == 2
+    assert "--fix" in res.stderr
+    assert (root / "src/app.py").read_text(encoding="utf-8") == LINT_APP

@@ -175,6 +175,19 @@ pub fn path_matches_glob_rs(
 // YAML -> serde_json::Value conversion (powered by yaml-rust2)
 // ---------------------------------------------------------------------------
 
+fn yaml_key_text(k: &Yaml) -> Option<String> {
+    match k {
+        Yaml::String(s) => Some(s.clone()),
+        Yaml::Integer(i) => Some(i.to_string()),
+        Yaml::Boolean(b) => Some(b.to_string()),
+        Yaml::Real(r) => Some(r.clone()),
+        _ => None,
+    }
+}
+
+/// Convert a YAML value to JSON, applying YAML merge keys (`<<: *anchor` and
+/// `<<: [*a, *b]`) the way PyYAML's `safe_load` does: explicit keys win over
+/// merged ones, and earlier merge sources win over later ones.
 pub fn yaml_to_json(y: &Yaml) -> serde_json::Value {
     match y {
         Yaml::Null | Yaml::BadValue => serde_json::Value::Null,
@@ -190,14 +203,24 @@ pub fn yaml_to_json(y: &Yaml) -> serde_json::Value {
         Yaml::Array(arr) => serde_json::Value::Array(arr.iter().map(yaml_to_json).collect()),
         Yaml::Hash(map) => {
             let mut obj = serde_json::Map::new();
+            let mut merged: Vec<serde_json::Value> = Vec::new();
             for (k, v) in map {
-                let key = match k {
-                    Yaml::String(s) => s.clone(),
-                    Yaml::Integer(i) => i.to_string(),
-                    Yaml::Boolean(b) => b.to_string(),
-                    _ => continue,
-                };
+                if matches!(k, Yaml::String(s) if s == "<<") {
+                    match yaml_to_json(v) {
+                        serde_json::Value::Array(sources) => merged.extend(sources),
+                        source => merged.push(source),
+                    }
+                    continue;
+                }
+                let Some(key) = yaml_key_text(k) else { continue };
                 obj.insert(key, yaml_to_json(v));
+            }
+            for source in merged {
+                if let serde_json::Value::Object(source) = source {
+                    for (k, v) in source {
+                        obj.entry(k).or_insert(v);
+                    }
+                }
             }
             serde_json::Value::Object(obj)
         }
@@ -205,17 +228,36 @@ pub fn yaml_to_json(y: &Yaml) -> serde_json::Value {
     }
 }
 
+fn load_single_yaml(yaml_text: &str) -> Result<Yaml, String> {
+    let mut docs = YamlLoader::load_from_str(yaml_text).map_err(|e| e.to_string())?;
+    if docs.len() > 1 {
+        return Err("expected a single YAML document, found several".to_string());
+    }
+    Ok(docs.pop().unwrap_or(Yaml::Null))
+}
+
 pub fn parse_yaml_to_json(yaml_text: &str) -> Result<serde_json::Value, String> {
-    let docs = YamlLoader::load_from_str(yaml_text).map_err(|e| e.to_string())?;
-    Ok(docs
-        .first()
-        .map(yaml_to_json)
-        .unwrap_or(serde_json::Value::Null))
+    Ok(yaml_to_json(&load_single_yaml(yaml_text)?))
+}
+
+/// Keys of a mapping in document order (JSON objects here are sorted).
+fn yaml_key_order(root: &Yaml, section: &str) -> Vec<String> {
+    let Yaml::Hash(top) = root else { return Vec::new() };
+    match top.get(&Yaml::String(section.to_string())) {
+        Some(Yaml::Hash(map)) => map.keys().filter_map(yaml_key_text).collect(),
+        _ => Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Rules YAML loader (`.emend/rules.yaml`) for standalone CLI
 // ---------------------------------------------------------------------------
+//
+// The reference is `checks/rules_config.py::compile_rules_document`. Whatever
+// that compiler gives a meaning to is either evaluated here or recorded in
+// `CompiledRulesDocRs::unsupported_*`, so a caller can refuse to report a
+// result it did not fully compute. Keys the Python compiler ignores are
+// ignored here too.
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PatternRuleRs {
@@ -227,7 +269,6 @@ pub struct PatternRuleRs {
     pub inside: Option<String>,
     pub not_inside: Option<String>,
     pub files: Vec<String>,
-    pub exclude_paths: Vec<String>,
     pub languages: Vec<String>,
 }
 
@@ -236,10 +277,10 @@ pub struct FlowRuleRs {
     pub name: String,
     pub message: String,
     pub severity: String,
-    pub label: String,
     pub sources: Vec<String>,
     pub sinks: Vec<String>,
     pub sanitizers: Vec<String>,
+    pub files: Vec<String>,
     pub exclude_paths: Vec<String>,
     pub languages: Vec<String>,
 }
@@ -252,15 +293,45 @@ pub struct DatalogRuleRs {
     pub query: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeadcodeRuleRs {
+    pub name: String,
+    pub message: String,
+    pub kind: Option<String>,
+    pub include_private: bool,
+    pub entry_point_decorators: Vec<String>,
+    pub entry_point_names: Vec<String>,
+    pub exclude_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateRuleRs {
+    pub message: String,
+    pub mode: String,
+    pub min_lines: usize,
+    pub min_score: f64,
+    pub cross_file_only: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompiledRulesDocRs {
     pub patterns: Vec<PatternRuleRs>,
     pub flows: Vec<FlowRuleRs>,
     pub datalog: Vec<DatalogRuleRs>,
-    pub check_deadcode: bool,
-    pub check_duplicates: bool,
-    pub top_excludes: Vec<String>,
+    pub deadcode: Option<DeadcodeRuleRs>,
+    pub duplicates: Option<DuplicateRuleRs>,
+    /// Rule configuration (`rules`, `deadcode`, `duplicate-code`) that the
+    /// native binary cannot evaluate. `lint`, `check` and `analyze trace`
+    /// must not report a clean result while this is non-empty.
+    pub unsupported_rules: Vec<String>,
+    /// `policies:` entries; none of the policy check kinds are evaluated natively.
+    pub unsupported_policies: Vec<String>,
+    /// `trace:` / `taint:` / `presets:` configuration, which `analyze trace`
+    /// would have to evaluate.
+    pub unsupported_trace: Vec<String>,
 }
+
+type JsonMap = serde_json::Map<String, serde_json::Value>;
 
 fn json_str_list(v: Option<&serde_json::Value>) -> Vec<String> {
     match v {
@@ -273,108 +344,499 @@ fn json_str_list(v: Option<&serde_json::Value>) -> Vec<String> {
     }
 }
 
-fn yaml_key<'a>(obj: &'a serde_json::Map<String, serde_json::Value>, snake: &str) -> Option<&'a serde_json::Value> {
+/// Look a key up in its `snake_case` or `kebab-case` spelling.
+fn yaml_key<'a>(obj: &'a JsonMap, snake: &str) -> Option<&'a serde_json::Value> {
     let kebab = snake.replace('_', "-");
     obj.get(snake).or_else(|| obj.get(&kebab))
 }
 
-/// Load `.emend/rules.yaml` (or explicit path) into a `CompiledRulesDocRs`.
-pub fn load_rules_doc_rs(path: &Path) -> Result<CompiledRulesDocRs, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let val = parse_yaml_to_json(&text)?;
-    let Some(root) = val.as_object() else {
-        return Err("Rules document must be a mapping".to_string());
-    };
+fn has_key(obj: &JsonMap, snake: &str) -> bool {
+    yaml_key(obj, snake).is_some()
+}
 
-    let mut doc = CompiledRulesDocRs {
-        top_excludes: json_str_list(yaml_key(root, "exclude_paths")),
-        ..Default::default()
-    };
-
-    if yaml_key(root, "deadcode").is_some() {
-        doc.check_deadcode = true;
+/// Python's `bool(value)` for a value PyYAML would have loaded.
+///
+/// PyYAML resolves the YAML 1.1 words `yes/no/on/off` to booleans; this
+/// parser leaves them as strings, so they are resolved here.
+fn truthy(v: Option<&serde_json::Value>, default: bool) -> bool {
+    match v {
+        None => default,
+        Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+        Some(serde_json::Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+            "yes" | "on" | "true" => true,
+            "no" | "off" | "false" | "" => false,
+            _ => true,
+        },
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(serde_json::Value::Object(o)) => !o.is_empty(),
     }
-    if yaml_key(root, "duplicate_code").is_some() {
-        doc.check_duplicates = true;
-    }
+}
 
-    if let Some(rules_val) = root.get("rules") {
-        let Some(rules_map) = rules_val.as_object() else {
-            return Err("'rules' must be a mapping of rule name to rule definition".to_string());
-        };
-        for (name, def_val) in rules_map {
-            let Some(def) = def_val.as_object() else {
-                continue;
-            };
-            if def.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
-                continue;
+fn is_empty_section(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+/// Expand `{name}` macro references, one pass per macro in definition order.
+fn expand_macros(text: &str, macros: &[(String, String)]) -> String {
+    let mut expanded = text.to_string();
+    for (name, replacement) in macros {
+        expanded = expanded.replace(&format!("{{{name}}}"), replacement);
+    }
+    expanded
+}
+
+fn scalar_text(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// One flow endpoint: a pattern string, or `{pattern: ...}` with nothing else.
+fn flow_endpoint(
+    value: &serde_json::Value,
+    macros: &[(String, String)],
+    what: &str,
+    unsupported: &mut Vec<String>,
+) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(expand_macros(s, macros)),
+        serde_json::Value::Object(o) => {
+            for key in o.keys().filter(|k| k.as_str() != "pattern") {
+                unsupported.push(format!("{what}.{key} (endpoint effects and type constraints)"));
             }
+            o.get("pattern")
+                .and_then(|p| p.as_str())
+                .map(|p| expand_macros(p, macros))
+        }
+        _ => {
+            unsupported.push(format!("{what} (expected one pattern)"));
+            None
+        }
+    }
+}
+
+fn compile_deadcode(
+    raw: &serde_json::Value,
+    name: &str,
+    what: &str,
+    unsupported: &mut Vec<String>,
+) -> Result<Option<DeadcodeRuleRs>, String> {
+    let empty = JsonMap::new();
+    let values = match raw {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Bool(false) => return Ok(None),
+        serde_json::Value::Bool(true) => &empty,
+        serde_json::Value::Object(o) => o,
+        serde_json::Value::String(s) => {
+            // `deadcode: off` is a boolean to PyYAML.
+            return match s.to_ascii_lowercase().as_str() {
+                "no" | "off" => Ok(None),
+                "yes" | "on" => compile_deadcode(&serde_json::Value::Bool(true), name, what, unsupported),
+                _ => Err(format!("`{what}` must be a mapping or a boolean")),
+            };
+        }
+        _ => return Err(format!("`{what}` must be a mapping or a boolean")),
+    };
+    if !truthy(values.get("enabled"), true) {
+        return Ok(None);
+    }
+    // Options the native analysis has no counterpart for. Naming them keeps a
+    // configured exclusion from silently not applying.
+    for key in ["exclude_references_from", "options"] {
+        if yaml_key(values, key).is_some_and(|v| !is_empty_section(v)) {
+            unsupported.push(format!("{what}.{}", key.replace('_', "-")));
+        }
+    }
+    if truthy(values.get("include-test-references"), false)
+        || !truthy(values.get("exclude-test-references"), true)
+    {
+        unsupported.push(format!("{what}.include-test-references"));
+    }
+    for key in ["strings-count-as-references", "unused-modules"] {
+        if values.contains_key(key) && truthy(values.get(key), true) {
+            unsupported.push(format!("{what}.{key}"));
+        }
+    }
+    let mut decorators = json_str_list(yaml_key(values, "entry_point_decorators"));
+    let mut names = json_str_list(yaml_key(values, "entry_point_names"));
+    if let Some(serde_json::Value::Object(entry_points)) = values.get("entry-points") {
+        if decorators.is_empty() {
+            decorators = json_str_list(entry_points.get("decorators"));
+        }
+        if names.is_empty() {
+            names = json_str_list(entry_points.get("names"));
+        }
+    }
+    Ok(Some(DeadcodeRuleRs {
+        name: name.to_string(),
+        message: values
+            .get("message")
+            .and_then(scalar_text)
+            .unwrap_or_else(|| "Symbol appears to be unused".to_string()),
+        kind: values.get("kind").and_then(scalar_text),
+        include_private: truthy(values.get("include-private"), true),
+        entry_point_decorators: decorators,
+        entry_point_names: names,
+        exclude_paths: json_str_list(yaml_key(values, "exclude_paths")),
+    }))
+}
+
+fn compile_duplicates(
+    raw: &serde_json::Value,
+    what: &str,
+    unsupported: &mut Vec<String>,
+) -> Result<Option<DuplicateRuleRs>, String> {
+    let empty = JsonMap::new();
+    let values = match raw {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => return Ok(None),
+        serde_json::Value::Bool(true) => &empty,
+        serde_json::Value::Object(o) => o,
+        serde_json::Value::String(s) if matches!(s.to_ascii_lowercase().as_str(), "no" | "off") => {
+            return Ok(None)
+        }
+        serde_json::Value::String(s) if matches!(s.to_ascii_lowercase().as_str(), "yes" | "on") => &empty,
+        _ => return Err(format!("`{what}` must be a mapping or a boolean")),
+    };
+    if !truthy(values.get("enabled"), true) {
+        return Ok(None);
+    }
+    if values.get("options").is_some_and(|v| !is_empty_section(v)) {
+        unsupported.push(format!("{what}.options"));
+    }
+    let mode = values
+        .get("mode")
+        .and_then(scalar_text)
+        .unwrap_or_else(|| "all".to_string());
+    if !matches!(mode.as_str(), "all" | "exact" | "sequence") {
+        return Err(format!("`{what}.mode` must be all, exact or sequence, not {mode:?}"));
+    }
+    let number = |key: &str, default: f64| -> Result<f64, String> {
+        match yaml_key(values, key) {
+            None | Some(serde_json::Value::Null) => Ok(default),
+            Some(v) => v
+                .as_f64()
+                .ok_or_else(|| format!("`{what}.{key}` must be a number")),
+        }
+    };
+    Ok(Some(DuplicateRuleRs {
+        message: values
+            .get("message")
+            .and_then(scalar_text)
+            .unwrap_or_else(|| "Duplicate code detected".to_string()),
+        mode,
+        min_lines: number("min_lines", 5.0)?.max(0.0) as usize,
+        min_score: number("min_score", 50.0)?,
+        cross_file_only: truthy(yaml_key(values, "cross_file_only"), true),
+    }))
+}
+
+/// Compile a parsed rules document.
+pub fn compile_rules_doc_rs(root: &Yaml) -> Result<CompiledRulesDocRs, String> {
+    let val = yaml_to_json(root);
+    let top = match &val {
+        serde_json::Value::Null => return Ok(CompiledRulesDocRs::default()),
+        serde_json::Value::Object(o) => o,
+        _ => return Err("Rules document must be a mapping".to_string()),
+    };
+    let mut doc = CompiledRulesDocRs::default();
+
+    // `macros` in definition order: an expansion may mention a later macro.
+    let macro_values = top.get("macros").and_then(|v| v.as_object());
+    let mut macros: Vec<(String, String)> = Vec::new();
+    if let Some(values) = macro_values {
+        let mut names = yaml_key_order(root, "macros");
+        names.extend(values.keys().filter(|k| !names.contains(*k)).cloned().collect::<Vec<_>>());
+        for name in names {
+            if let Some(text) = values.get(&name).and_then(scalar_text) {
+                macros.push((name, text));
+            }
+        }
+    }
+    let top_excludes = json_str_list(yaml_key(top, "exclude_paths"));
+
+    let rules = match top.get("rules") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(o)) => Some(o),
+        Some(_) => {
+            return Err(
+                "'rules' must map each rule name to its settings, as in \
+                 {my-rule: {find: ..., message: ...}}"
+                    .to_string(),
+            )
+        }
+    };
+    let mut embedded_deadcode = None;
+    if let Some(rules) = rules {
+        let mut names = yaml_key_order(root, "rules");
+        names.retain(|n| rules.contains_key(n));
+        names.extend(rules.keys().filter(|k| !names.contains(*k)).cloned().collect::<Vec<_>>());
+        for name in &names {
+            let Some(def) = rules[name].as_object() else {
+                return Err(format!(
+                    "rule {name:?} must be a mapping of settings such as 'find' and 'message'"
+                ));
+            };
+            let what = format!("rules.{name}");
+            let enabled = truthy(def.get("enabled"), true);
+            // A disabled rule is not evaluated, so nothing in it can be missed.
+            let mut ignored = Vec::new();
+            let unsupported = if enabled { &mut doc.unsupported_rules } else { &mut ignored };
+
+            // Settings the Python engine interprets and this one does not.
+            for (key, why) in [
+                ("flow", "nested flow definitions"),
+                ("dsl", "embedded-DSL rules"),
+                ("where", "where constraints"),
+                ("type_check", "type checks"),
+                ("not_through_scope", "scope sanitizers"),
+                ("scope_sanitizers", "scope sanitizers"),
+                ("effect", "effect predicates"),
+            ] {
+                if has_key(def, key) {
+                    unsupported.push(format!("{what}.{} ({why})", key.replace('_', "-")));
+                }
+            }
+            if def
+                .get("quantifier")
+                .is_some_and(|q| q.as_str() != Some("all_paths"))
+            {
+                unsupported.push(format!("{what}.quantifier (path quantifiers)"));
+            }
+            if def.get("options").is_some_and(|v| !is_empty_section(v)) {
+                unsupported.push(format!("{what}.options"));
+            }
+
             let severity = def
                 .get("severity")
-                .and_then(|v| v.as_str())
-                .unwrap_or("warning")
-                .to_string();
-            let message = def
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or(name)
-                .to_string();
-            let mut excludes = doc.top_excludes.clone();
-            excludes.extend(json_str_list(yaml_key(def, "exclude_paths")));
+                .and_then(scalar_text)
+                .unwrap_or_else(|| "warning".to_string());
+            let message = def.get("message").and_then(scalar_text).unwrap_or_default();
             let files = json_str_list(def.get("files"));
-            let languages = json_str_list(def.get("languages"));
+            let languages = json_str_list(def.get("language"));
+            let mut evaluated = false;
 
-            if let Some(find) = def.get("find").and_then(|v| v.as_str()) {
-                doc.patterns.push(PatternRuleRs {
-                    name: name.clone(),
-                    find: find.to_string(),
-                    message,
-                    replace: def.get("replace").and_then(|v| v.as_str()).map(str::to_string),
-                    severity,
-                    inside: yaml_key(def, "within")
-                        .or_else(|| yaml_key(def, "inside"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    not_inside: yaml_key(def, "not_within")
-                        .or_else(|| yaml_key(def, "not_inside"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    files,
-                    exclude_paths: excludes,
-                    languages,
-                });
-            } else if yaml_key(def, "flows_from").is_some() && yaml_key(def, "flows_to").is_some() {
-                doc.flows.push(FlowRuleRs {
-                    name: name.clone(),
-                    message,
-                    severity,
-                    label: def
-                        .get("label")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(name)
-                        .to_string(),
-                    sources: json_str_list(yaml_key(def, "flows_from")),
-                    sinks: json_str_list(yaml_key(def, "flows_to")),
-                    sanitizers: json_str_list(yaml_key(def, "not_through")),
-                    exclude_paths: excludes,
-                    languages,
-                });
-            } else if let Some(q) = def
-                .get("cozoscript")
-                .or_else(|| def.get("query"))
-                .and_then(|v| v.as_str())
-            {
-                doc.datalog.push(DatalogRuleRs {
-                    name: name.clone(),
-                    message,
-                    severity,
-                    query: q.to_string(),
-                });
+            if let Some(raw) = def.get("deadcode") {
+                let compiled = compile_deadcode(raw, name, &format!("{what}.deadcode"), unsupported)?;
+                if let Some(mut rule) = compiled {
+                    if !message.is_empty() {
+                        rule.message = message.clone();
+                    }
+                    if enabled && embedded_deadcode.is_none() {
+                        embedded_deadcode = Some(rule);
+                    }
+                }
+                evaluated = true;
+            }
+
+            let flows_from = yaml_key(def, "flows_from");
+            let flows_to = yaml_key(def, "flows_to");
+            let source = flows_from
+                .and_then(|v| flow_endpoint(v, &macros, &format!("{what}.flows-from"), unsupported))
+                .filter(|p| !p.is_empty());
+            let sink = flows_to
+                .and_then(|v| flow_endpoint(v, &macros, &format!("{what}.flows-to"), unsupported))
+                .filter(|p| !p.is_empty());
+            if flows_from.is_some() != flows_to.is_some() {
+                unsupported.push(format!("{what} (needs both flows-from and flows-to)"));
+            }
+            let is_flow = source.is_some() && sink.is_some();
+            if let (Some(source), Some(sink)) = (source, sink) {
+                let sanitizers = match yaml_key(def, "not_through") {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(serde_json::Value::String(s)) => vec![expand_macros(s, &macros)],
+                    Some(serde_json::Value::Array(items)) => items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, item)| {
+                            flow_endpoint(item, &macros, &format!("{what}.not-through[{i}]"), unsupported)
+                        })
+                        .collect(),
+                    Some(other) => {
+                        flow_endpoint(other, &macros, &format!("{what}.not-through"), unsupported)
+                            .into_iter()
+                            .collect()
+                    }
+                };
+                // The native flow engine stops a flow at a sanitizer found on
+                // *some* path; the rule means *all* paths (`quantifier:
+                // all_paths`). With `if flag: q = escape(q)` it would report
+                // nothing where the Python engine reports the unsanitized
+                // branch, so sanitized flow rules are not evaluated here.
+                if !sanitizers.is_empty() {
+                    unsupported.push(format!(
+                        "{what}.not-through (sanitizers need the path-sensitive flow evaluator)"
+                    ));
+                }
+                let mut exclude_paths = json_str_list(yaml_key(def, "exclude_paths"));
+                if exclude_paths.is_empty() {
+                    exclude_paths = top_excludes.clone();
+                }
+                if enabled {
+                    doc.flows.push(FlowRuleRs {
+                        name: name.clone(),
+                        message: message.clone(),
+                        severity: severity.clone(),
+                        sources: vec![source],
+                        sinks: vec![sink],
+                        sanitizers,
+                        files: files.clone(),
+                        exclude_paths,
+                        languages: languages.clone(),
+                    });
+                }
+                evaluated = true;
+            }
+
+            // `match` wins over `find`; a flow rule's pattern is `find` only.
+            let pattern = if is_flow {
+                def.get("find")
+            } else {
+                def.get("match").or_else(|| def.get("find"))
+            };
+            match pattern {
+                Some(serde_json::Value::String(find)) if !find.is_empty() => {
+                    let text = |key: &str| {
+                        yaml_key(def, key)
+                            .and_then(|v| v.as_str())
+                            .map(|v| expand_macros(v, &macros))
+                    };
+                    if enabled {
+                        doc.patterns.push(PatternRuleRs {
+                            name: name.clone(),
+                            find: expand_macros(find, &macros),
+                            message: message.clone(),
+                            replace: def
+                                .get("fix")
+                                .or_else(|| def.get("replace"))
+                                .and_then(|v| v.as_str())
+                                .map(|v| expand_macros(v, &macros)),
+                            severity: severity.clone(),
+                            inside: text("within").or_else(|| text("inside")),
+                            not_inside: text("not_within").or_else(|| text("not_inside")),
+                            files: files.clone(),
+                            languages: languages.clone(),
+                        });
+                    }
+                    evaluated = true;
+                }
+                None | Some(serde_json::Value::String(_)) | Some(serde_json::Value::Null) => {}
+                Some(_) => unsupported.push(format!("{what}.find (expected one pattern)")),
+            }
+
+            // Datalog: the Python spelling is `datalog: <query>` or
+            // `datalog: {query: ...}`; `cozoscript` / `query` are native aliases.
+            let query = match def.get("datalog") {
+                Some(serde_json::Value::String(q)) => Some(q.clone()),
+                Some(serde_json::Value::Object(o)) => o
+                    .get("query")
+                    .or_else(|| o.get("cozoscript"))
+                    .and_then(|q| q.as_str())
+                    .map(str::to_string),
+                Some(_) => {
+                    unsupported.push(format!("{what}.datalog (expected a query)"));
+                    None
+                }
+                None => def
+                    .get("cozoscript")
+                    .or_else(|| def.get("query"))
+                    .and_then(|q| q.as_str())
+                    .map(str::to_string),
+            };
+            if let Some(query) = query {
+                if enabled {
+                    doc.datalog.push(DatalogRuleRs {
+                        name: name.clone(),
+                        message: message.clone(),
+                        severity: severity.clone(),
+                        query,
+                    });
+                }
+                evaluated = true;
+            }
+
+            if !evaluated {
+                unsupported.push(format!(
+                    "{what} (no find/match, flows-from/flows-to, datalog or deadcode setting)"
+                ));
             }
         }
     }
 
+    doc.deadcode = match top.get("deadcode") {
+        Some(raw) => compile_deadcode(raw, "deadcode", "deadcode", &mut doc.unsupported_rules)?,
+        None => None,
+    }
+    .or(embedded_deadcode);
+
+    // `duplicate-code` wins over the legacy `duplicate` spelling.
+    let (dup_key, dup_raw) = match (yaml_key(top, "duplicate_code"), top.get("duplicate")) {
+        (Some(v), _) => ("duplicate-code", Some(v)),
+        (None, Some(v)) => ("duplicate", Some(v)),
+        (None, None) => ("duplicate-code", None),
+    };
+    if let Some(raw) = dup_raw {
+        doc.duplicates = compile_duplicates(raw, dup_key, &mut doc.unsupported_rules)?;
+    }
+
+    match top.get("policies") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(items)) => {
+            for (idx, item) in items.iter().enumerate() {
+                let policy = item.as_object();
+                if policy.is_some_and(|p| !truthy(p.get("enabled"), true)) {
+                    continue;
+                }
+                let label = policy
+                    .and_then(|p| p.get("name"))
+                    .and_then(scalar_text)
+                    .unwrap_or_else(|| idx.to_string());
+                let mut kinds: Vec<String> = policy
+                    .and_then(|p| p.get("checks"))
+                    .and_then(|c| c.as_array())
+                    .map(|checks| {
+                        checks
+                            .iter()
+                            .filter_map(|c| c.get("type").and_then(scalar_text))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                kinds.sort();
+                kinds.dedup();
+                doc.unsupported_policies.push(if kinds.is_empty() {
+                    format!("policies[{label}]")
+                } else {
+                    format!("policies[{label}] ({} checks)", kinds.join(", "))
+                });
+            }
+        }
+        Some(_) => doc.unsupported_policies.push("policies".to_string()),
+    }
+
+    for key in ["trace", "taint", "presets"] {
+        if top.get(key).is_some_and(|v| !is_empty_section(v)) {
+            doc.unsupported_trace.push(key.to_string());
+        }
+    }
+
     Ok(doc)
+}
+
+/// Load `.emend/rules.yaml` (or explicit path) into a `CompiledRulesDocRs`.
+pub fn load_rules_doc_rs(path: &Path) -> Result<CompiledRulesDocRs, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Config file not found: {} ({e})", path.display()))?;
+    let root = load_single_yaml(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    compile_rules_doc_rs(&root).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------------------

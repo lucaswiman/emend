@@ -302,55 +302,68 @@ fn dispatch_tool_call(
                 None => root.join(".emend").join("rules.yaml"),
             };
             let doc = load_rules_doc_rs(&cfg_path)?;
+            // This tool evaluates pattern rules only. Anything else in the
+            // document would go unreported, so say so instead of "0 violations".
+            let mut unsupported = doc.unsupported_rules.clone();
+            unsupported.extend(doc.unsupported_policies.iter().cloned());
+            unsupported.extend(doc.flows.iter().map(|r| format!("rules.{} (flow rule)", r.name)));
+            unsupported.extend(doc.datalog.iter().map(|r| format!("rules.{} (datalog rule)", r.name)));
+            if doc.deadcode.is_some() {
+                unsupported.push("deadcode".to_string());
+            }
+            if doc.duplicates.is_some() {
+                unsupported.push("duplicate-code".to_string());
+            }
+            if !unsupported.is_empty() {
+                return Err(format!(
+                    "the native MCP check tool evaluates pattern rules only; {} also configures: {}",
+                    cfg_path.display(),
+                    unsupported.join(", ")
+                ));
+            }
             let filter_rule = args.get("rule").and_then(|v| v.as_str());
             let files = collect_source_files_rs(&root);
+            let root_str = root.to_string_lossy().to_string();
             let mut violations = Vec::new();
             for rule in &doc.patterns {
-                if let Some(want) = filter_rule {
-                    if rule.name != want {
-                        continue;
-                    }
+                if filter_rule.is_some_and(|want| rule.name != want) {
+                    continue;
                 }
-                let root_str = root.to_string_lossy().to_string();
                 let matching_files: Vec<String> = files
                     .iter()
                     .filter(|f| {
-                        if !rule.files.is_empty()
-                            && !rule
-                                .files
-                                .iter()
-                                .any(|g| path_matches_glob_rs(f, g, Some(&root_str)))
-                        {
-                            return false;
-                        }
-                        if rule
-                            .exclude_paths
-                            .iter()
-                            .any(|g| path_matches_glob_rs(f, g, Some(&root_str)))
-                        {
-                            return false;
-                        }
-                        true
+                        let ext = Path::new(f.as_str())
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("");
+                        let language = crate::scope::config_for_ext(ext).language.name.as_str();
+                        (rule.languages.is_empty() || rule.languages.iter().any(|l| l == language))
+                            && (rule.files.is_empty()
+                                || rule
+                                    .files
+                                    .iter()
+                                    .any(|g| path_matches_glob_rs(f, g, Some(&root_str))))
                     })
                     .cloned()
                     .collect();
-                if let Ok(hits) = find_pattern_in_files_rs(
+                let hits = find_pattern_in_files_rs(
                     &rule.find,
                     &matching_files,
                     rule.inside.as_deref(),
                     rule.not_inside.as_deref(),
-                ) {
-                    for h in hits {
-                        violations.push(json!({
-                            "rule": rule.name,
-                            "severity": rule.severity,
-                            "message": rule.message,
-                            "file_path": h.file,
-                            "line": h.line,
-                            "col": h.column,
-                            "matched_text": h.matched_text,
-                        }));
-                    }
+                )
+                .map_err(|e| format!("rule {}: {e}", rule.name))?;
+                for h in hits {
+                    violations.push(json!({
+                        "rule": rule.name,
+                        "kind": "match",
+                        "severity": rule.severity,
+                        "message": rule.message,
+                        "file": h.file,
+                        "line": h.line,
+                        "col": h.column,
+                        "matched_text": h.matched_text,
+                    }));
                 }
             }
             Ok(json!({ "count": violations.len(), "violations": violations }))

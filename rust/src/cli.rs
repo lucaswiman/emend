@@ -21,7 +21,8 @@ use crate::refactor::{
     write_file_atomic_rs, SelectorEdit,
 };
 use crate::rules_config::{
-    load_rules_doc_rs, path_matches_glob_rs, IdentifierMappingRs, MappingsFileRs, ModuleMappingRs,
+    load_rules_doc_rs, path_matches_glob_rs, FlowRuleRs, IdentifierMappingRs, MappingsFileRs,
+    ModuleMappingRs,
 };
 use crate::store::{
     cache_dir_for, collect_source_files_rs, collect_target_files_rs, find_project_root_rs,
@@ -61,7 +62,7 @@ pub enum Commands {
     },
 
     /// Run pattern, flow, deadcode, and duplicate lint rules from .emend/rules.yaml.
-    Lint(CheckArgs),
+    Lint(LintArgs),
 
     /// Run declarative policies from .emend/rules.yaml.
     Policy(CheckArgs),
@@ -291,8 +292,9 @@ pub struct TraceArgs {
     pub config: Option<String>,
     #[arg(long)]
     pub interprocedural: bool,
-    #[arg(long, default_value_t = 6)]
-    pub max_chain_depth: usize,
+    /// Max call-chain depth (default: unlimited).
+    #[arg(long)]
+    pub max_chain_depth: Option<usize>,
     #[arg(long)]
     pub project: Option<String>,
     #[arg(long)]
@@ -364,9 +366,16 @@ pub struct CheckArgs {
     #[arg(long)]
     pub rule: Option<String>,
     #[arg(long)]
-    pub fix: bool,
-    #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct LintArgs {
+    #[command(flatten)]
+    pub check: CheckArgs,
+    /// Apply each rule's `fix` / `replace` template (writes files).
+    #[arg(long)]
+    pub fix: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -914,93 +923,30 @@ fn run_analyze(sub: AnalyzeSub) -> Result<i32, String> {
                 None => root.join(".emend").join("rules.yaml"),
             };
             let doc = load_rules_doc_rs(&cfg_path)?;
-            let mut db = NativeFactDb::open_or_build(&root)?;
-            let engine = db.build_flow_engine_native(args.interprocedural)?;
+            // Sources, sinks and sanitizers of a `trace:` section (and its
+            // presets) are not evaluated here; reporting "no flows" for such a
+            // config would be a false all-clear.
+            let mut unsupported = doc.unsupported_trace.clone();
+            unsupported.extend(
+                doc.unsupported_rules
+                    .iter()
+                    .filter(|entry| entry.starts_with("rules."))
+                    .cloned(),
+            );
+            if !unsupported.is_empty() {
+                return Err(unsupported_config_error("analyze trace", &cfg_path, &unsupported));
+            }
             let files = match args.path.as_deref() {
                 Some(p) => collect_target_files_rs(Path::new(p), &[]),
                 None => collect_source_files_rs(&root),
             };
-            let mut findings = Vec::new();
-            for rule in &doc.flows {
-                let mut src_matches = Vec::new();
-                for s_pat in &rule.sources {
-                    if let Ok(ms) = find_pattern_in_files_rs(s_pat, &files, None, None) {
-                        src_matches.extend(ms);
-                    }
-                }
-                let mut sink_matches = Vec::new();
-                for k_pat in &rule.sinks {
-                    if let Ok(ms) = find_pattern_in_files_rs(k_pat, &files, None, None) {
-                        sink_matches.extend(ms);
-                    }
-                }
-                let mut san_matches = Vec::new();
-                for san_pat in &rule.sanitizers {
-                    if let Ok(ms) = find_pattern_in_files_rs(san_pat, &files, None, None) {
-                        san_matches.extend(ms);
-                    }
-                }
-                let to_spans = |ms: &[crate::refactor::PatternMatchRs]| -> Vec<(String, usize, usize, String, Vec<(String, usize, usize, String)>)> {
-                    ms.iter()
-                        .map(|m| {
-                            let abs = std::fs::canonicalize(&m.file)
-                                .unwrap_or_else(|_| PathBuf::from(&m.file));
-                            let rel = abs
-                                .strip_prefix(&root)
-                                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|_| m.file.clone());
-                            (
-                                rel,
-                                m.start_byte,
-                                m.end_byte,
-                                m.matched_text.clone(),
-                                m.capture_spans.clone(),
-                            )
-                        })
-                        .collect()
-                };
-                let src_spans = to_spans(&src_matches);
-                let sink_spans = to_spans(&sink_matches);
-                let san_spans = to_spans(&san_matches);
-                let res_src = engine.resolve_endpoints("source", &src_spans);
-                let res_sink = engine.resolve_endpoints("sink", &sink_spans);
-                let res_san = engine.resolve_endpoints("sanitizer", &san_spans);
-                let src_inputs: Vec<(u32, String, usize, usize)> = res_src
-                    .iter()
-                    .map(|(sidx, node, _, _)| {
-                        let sp = &src_spans[*sidx];
-                        (*node, sp.0.clone(), sp.1, sp.2)
-                    })
-                    .collect();
-                let sink_nodes: Vec<u32> = res_sink.iter().map(|(_, node, _, _)| *node).collect();
-                let san_inputs: Vec<(u32, u32, String, usize, usize)> = res_san
-                    .iter()
-                    .map(|(sidx, node, _, comp)| {
-                        let sp = &san_spans[*sidx];
-                        (*node, comp.unwrap_or(*node), sp.0.clone(), sp.1, sp.2)
-                    })
-                    .collect();
-                let hits = engine.evaluate_simple(
-                    &src_inputs,
-                    &sink_nodes,
-                    &san_inputs,
-                    Some(args.max_chain_depth),
-                );
-                for h in hits {
-                    let s_span_idx = res_src[h.source_idx].0;
-                    let k_span_idx = res_sink[h.sink_idx].0;
-                    findings.push(json!({
-                        "rule": rule.name,
-                        "message": rule.message,
-                        "source_file": src_matches[s_span_idx].file,
-                        "source_line": src_matches[s_span_idx].line,
-                        "sink_file": sink_matches[k_span_idx].file,
-                        "sink_line": sink_matches[k_span_idx].line,
-                        "via_call": h.via_call,
-                        "witness": h.path,
-                    }));
-                }
-            }
+            let findings = evaluate_flow_rules(
+                &root,
+                &files,
+                &doc.flows,
+                args.interprocedural,
+                args.max_chain_depth,
+            )?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&findings).unwrap_or_default());
             } else {
@@ -1245,7 +1191,164 @@ fn run_analyze(sub: AnalyzeSub) -> Result<i32, String> {
     }
 }
 
-fn run_check(args: CheckArgs) -> Result<i32, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckMode {
+    Lint,
+    Policy,
+    Check,
+}
+
+fn unsupported_config_error(command: &str, config: &Path, entries: &[String]) -> String {
+    format!(
+        "`emend {command}` in the native binary cannot evaluate these settings of {}:\n  {}\n\
+         No result is reported for a configuration that was only partly evaluated; \
+         use the Python CLI for it.",
+        config.display(),
+        entries.join("\n  ")
+    )
+}
+
+/// The language a file is analysed as (`[language] name` of its config).
+fn language_of(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    crate::scope::config_for_ext(ext).language.name.as_str()
+}
+
+/// Files a rule applies to: its `language:` and `files:` scope, minus `exclude` globs.
+fn rule_files(
+    files: &[String],
+    languages: &[String],
+    globs: &[String],
+    exclude: &[String],
+    root: &str,
+) -> Vec<String> {
+    files
+        .iter()
+        .filter(|f| languages.is_empty() || languages.iter().any(|l| l == language_of(f)))
+        .filter(|f| globs.is_empty() || globs.iter().any(|g| path_matches_glob_rs(f, g, Some(root))))
+        .filter(|f| !exclude.iter().any(|g| path_matches_glob_rs(f, g, Some(root))))
+        .cloned()
+        .collect()
+}
+
+/// Evaluate `flows-from` / `flows-to` / `not-through` rules over `files`.
+///
+/// Every pattern must compile and the fact database must open: a rule that
+/// could not be evaluated is an error, never an empty result.
+fn evaluate_flow_rules(
+    root: &Path,
+    files: &[String],
+    rules: &[FlowRuleRs],
+    interprocedural: bool,
+    max_chain_depth: Option<usize>,
+) -> Result<Vec<Value>, String> {
+    let mut findings = Vec::new();
+    if rules.is_empty() {
+        return Ok(findings);
+    }
+    let root_str = root.to_string_lossy().to_string();
+    let mut db = NativeFactDb::open_or_build(root)?;
+    let engine = db.build_flow_engine_native(interprocedural)?;
+    type Span = (String, usize, usize, String, Vec<(String, usize, usize, String)>);
+    let to_spans = |ms: &[crate::refactor::PatternMatchRs]| -> Vec<Span> {
+        ms.iter()
+            .map(|m| {
+                let abs = std::fs::canonicalize(&m.file).unwrap_or_else(|_| PathBuf::from(&m.file));
+                let rel = abs
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| m.file.clone());
+                (
+                    rel,
+                    m.start_byte,
+                    m.end_byte,
+                    m.matched_text.clone(),
+                    m.capture_spans.clone(),
+                )
+            })
+            .collect()
+    };
+    for rule in rules {
+        let scope = rule_files(files, &rule.languages, &rule.files, &rule.exclude_paths, &root_str);
+        let matches_of = |patterns: &[String]| -> Result<Vec<crate::refactor::PatternMatchRs>, String> {
+            let mut all = Vec::new();
+            for pattern in patterns {
+                all.extend(
+                    find_pattern_in_files_rs(pattern, &scope, None, None)
+                        .map_err(|e| format!("rule {}: {e}", rule.name))?,
+                );
+            }
+            Ok(all)
+        };
+        let src_matches = matches_of(&rule.sources)?;
+        let sink_matches = matches_of(&rule.sinks)?;
+        let san_matches = matches_of(&rule.sanitizers)?;
+        let src_spans = to_spans(&src_matches);
+        let sink_spans = to_spans(&sink_matches);
+        let san_spans = to_spans(&san_matches);
+        let res_src = engine.resolve_endpoints("source", &src_spans);
+        let res_sink = engine.resolve_endpoints("sink", &sink_spans);
+        let res_san = engine.resolve_endpoints("sanitizer", &san_spans);
+        let src_inputs: Vec<(u32, String, usize, usize)> = res_src
+            .iter()
+            .map(|(sidx, node, _, _)| {
+                let sp = &src_spans[*sidx];
+                (*node, sp.0.clone(), sp.1, sp.2)
+            })
+            .collect();
+        let sink_nodes: Vec<u32> = res_sink.iter().map(|(_, node, _, _)| *node).collect();
+        let san_inputs: Vec<(u32, u32, String, usize, usize)> = res_san
+            .iter()
+            .map(|(sidx, node, _, comp)| {
+                let sp = &san_spans[*sidx];
+                (*node, comp.unwrap_or(*node), sp.0.clone(), sp.1, sp.2)
+            })
+            .collect();
+        let hits = engine.evaluate_simple(&src_inputs, &sink_nodes, &san_inputs, max_chain_depth);
+        for h in hits {
+            let source = &src_matches[res_src[h.source_idx].0];
+            let sink = &sink_matches[res_sink[h.sink_idx].0];
+            findings.push(json!({
+                "rule": rule.name,
+                "message": rule.message,
+                "severity": rule.severity,
+                "source_file": source.file,
+                "source_line": source.line,
+                "sink_file": sink.file,
+                "sink_line": sink.line,
+                "sink_col": sink.column,
+                "via_call": h.via_call,
+                "witness": h.path,
+            }));
+        }
+    }
+    Ok(findings)
+}
+
+fn violation(
+    rule: &str,
+    kind: &str,
+    severity: &str,
+    message: &str,
+    file: &str,
+    line: usize,
+    col: usize,
+) -> Value {
+    json!({
+        "rule": rule,
+        "kind": kind,
+        "severity": severity,
+        "message": message,
+        "file": file,
+        "line": line,
+        "col": col,
+    })
+}
+
+fn run_check(mode: CheckMode, args: &CheckArgs, fix: bool) -> Result<i32, String> {
     let root = if let Some(first) = args.paths.first() {
         find_project_root_rs(Path::new(first))
     } else {
@@ -1256,139 +1359,188 @@ fn run_check(args: CheckArgs) -> Result<i32, String> {
         None => root.join(".emend").join("rules.yaml"),
     };
     let doc = load_rules_doc_rs(&cfg_path)?;
+
+    if mode == CheckMode::Policy {
+        // No policy check kind is evaluated natively: with policies present
+        // there is nothing truthful to report.
+        if !doc.unsupported_policies.is_empty() {
+            return Err(unsupported_config_error("policy", &cfg_path, &doc.unsupported_policies));
+        }
+        if args.json {
+            println!("[]");
+        } else {
+            println!("No policy violations found.");
+        }
+        return Ok(0);
+    }
+
     let files = resolve_input_files(&args.paths);
     let root_str = root.to_string_lossy().to_string();
+    let wanted = |name: &str| args.rule.as_deref().is_none_or(|want| want == name);
     let mut violations: Vec<Value> = Vec::new();
 
-    for rule in &doc.patterns {
-        if let Some(ref want) = args.rule {
-            if rule.name != *want {
-                continue;
-            }
-        }
-        let matching_files: Vec<String> = files
-            .iter()
-            .filter(|f| {
-                if !rule.files.is_empty()
-                    && !rule
-                        .files
-                        .iter()
-                        .any(|g| path_matches_glob_rs(f, g, Some(&root_str)))
-                {
-                    return false;
-                }
-                if rule
-                    .exclude_paths
-                    .iter()
-                    .any(|g| path_matches_glob_rs(f, g, Some(&root_str)))
-                {
-                    return false;
-                }
-                true
-            })
-            .cloned()
-            .collect();
-
-        if args.fix {
-            if let Some(ref fix_tpl) = rule.replace {
-                let _ = replace_pattern_in_files_rs(
+    for rule in doc.patterns.iter().filter(|r| wanted(&r.name)) {
+        let scope = rule_files(&files, &rule.languages, &rule.files, &[], &root_str);
+        if fix {
+            if let Some(ref template) = rule.replace {
+                replace_pattern_in_files_rs(
                     &rule.find,
-                    fix_tpl,
-                    &matching_files,
+                    template,
+                    &scope,
                     rule.inside.as_deref(),
                     rule.not_inside.as_deref(),
                     true,
-                );
-                continue;
+                )
+                .map_err(|e| format!("rule {}: {e}", rule.name))?;
             }
         }
-
+        // After a fix this reports what is left, like any other run.
         let hits = find_pattern_in_files_rs(
             &rule.find,
-            &matching_files,
+            &scope,
             rule.inside.as_deref(),
             rule.not_inside.as_deref(),
-        )?;
+        )
+        .map_err(|e| format!("rule {}: {e}", rule.name))?;
         for h in hits {
-            violations.push(json!({
-                "rule": rule.name,
-                "severity": rule.severity,
-                "message": rule.message,
-                "file_path": h.file,
-                "line": h.line,
-                "col": h.column,
-                "matched_text": h.matched_text,
-            }));
+            let mut v = violation(&rule.name, "match", &rule.severity, &rule.message, &h.file, h.line, h.column);
+            v["matched_text"] = json!(h.matched_text);
+            violations.push(v);
         }
     }
 
-    if !doc.datalog.is_empty() {
-        if let Ok(mut db) = NativeFactDb::open_or_build(&root) {
-            for rule in &doc.datalog {
-                if let Some(ref want) = args.rule {
-                    if rule.name != *want {
-                        continue;
-                    }
-                }
-                if let Ok(res) = db.run_datalog(&rule.query, &FxHashMap::default()) {
-                    for row in res.rows {
-                        let cols: Vec<Value> = row.iter().map(|c| c.to_json()).collect();
-                        violations.push(json!({
-                            "rule": rule.name,
-                            "severity": rule.severity,
-                            "message": rule.message,
-                            "row": cols,
-                        }));
-                    }
-                }
+    let flow_rules: Vec<FlowRuleRs> = doc.flows.iter().filter(|r| wanted(&r.name)).cloned().collect();
+    // Lint flow rules follow calls, as the Python lint engine does.
+    for f in evaluate_flow_rules(&root, &files, &flow_rules, true, None)? {
+        let mut v = violation(
+            f["rule"].as_str().unwrap_or(""),
+            "flow",
+            f["severity"].as_str().unwrap_or("warning"),
+            f["message"].as_str().unwrap_or(""),
+            f["sink_file"].as_str().unwrap_or(""),
+            f["sink_line"].as_u64().unwrap_or(0) as usize,
+            f["sink_col"].as_u64().unwrap_or(0) as usize,
+        );
+        v["source_file"] = f["source_file"].clone();
+        v["source_line"] = f["source_line"].clone();
+        v["witness"] = f["witness"].clone();
+        violations.push(v);
+    }
+
+    let datalog_rules: Vec<_> = doc.datalog.iter().filter(|r| wanted(&r.name)).collect();
+    if !datalog_rules.is_empty() {
+        let mut db = NativeFactDb::open_or_build(&root)?;
+        for rule in datalog_rules {
+            // A query that fails was not evaluated; that is an error, not "no rows".
+            let res = db
+                .run_datalog(&rule.query, &FxHashMap::default())
+                .map_err(|e| format!("rule {}: datalog query failed: {e}", rule.name))?;
+            let column = |names: &[&str]| res.headers.iter().position(|h| names.contains(&h.as_str()));
+            let file_col = column(&["file_path", "file"]);
+            let line_col = column(&["line"]);
+            for row in &res.rows {
+                let cols: Vec<Value> = row.iter().map(|c| c.to_json()).collect();
+                let file = file_col
+                    .and_then(|i| cols.get(i))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let line = line_col
+                    .and_then(|i| cols.get(i))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let mut v = violation(&rule.name, "datalog", &rule.severity, &rule.message, file, line, 0);
+                v["row"] = json!(cols);
+                violations.push(v);
             }
         }
     }
 
-    if doc.check_deadcode {
-        if let Ok(mut db) = NativeFactDb::open_or_build(&root) {
-            if let Ok((dead, _)) = db.dead_code(None, false, &[], &[], &[]) {
-                for (fp, name, _qn, kind, line, _end, _p, _decs) in dead {
-                    violations.push(json!({
-                        "rule": "deadcode",
-                        "severity": "warning",
-                        "message": format!("unused {kind} '{name}'"),
-                        "file_path": fp,
-                        "line": line,
-                        "col": 1,
-                    }));
-                }
-            }
+    if let Some(rule) = doc.deadcode.as_ref().filter(|r| wanted(&r.name)) {
+        let mut db = NativeFactDb::open_or_build(&root)?;
+        // Like the Python rule: symbols nothing refers to, not also the
+        // symbols that only such dead code refers to.
+        let (dead, _) = db.dead_code_filtered(
+            rule.kind.as_deref(),
+            rule.include_private,
+            &rule.exclude_paths,
+            &rule.entry_point_decorators,
+            &rule.entry_point_names,
+            false,
+        )?;
+        for (fp, name, _qn, _kind, line, _end, _parent, _decorators) in dead {
+            let message = format!("{}: {name}", rule.message);
+            violations.push(violation(&rule.name, "deadcode", "warning", &message, &fp, line.max(0) as usize, 0));
         }
     }
 
-    if doc.check_duplicates {
-        let clusters = find_duplicates_in_files_rs(&files, "all", 5, 0.0, 50);
+    if let Some(rule) = doc.duplicates.as_ref().filter(|_| wanted("duplicate-code")) {
+        let clusters =
+            find_duplicates_in_files_rs(&files, &rule.mode, rule.min_lines, rule.min_score, 50);
         for c in clusters {
-            if let Some(first) = c.members.first() {
-                violations.push(json!({
-                    "rule": "duplicate-code",
-                    "severity": "warning",
-                    "message": c.explanation,
-                    "file_path": first.file,
-                    "line": first.start_line,
-                    "col": 1,
-                }));
+            let mut cluster_files: Vec<&str> = c.members.iter().map(|m| m.file.as_str()).collect();
+            cluster_files.sort_unstable();
+            cluster_files.dedup();
+            if rule.cross_file_only && cluster_files.len() < 2 {
+                continue;
+            }
+            for (idx, member) in c.members.iter().enumerate() {
+                let Some(other) = c.members.iter().enumerate().find(|(j, _)| *j != idx).map(|(_, m)| m)
+                else {
+                    continue;
+                };
+                let message = format!(
+                    "{}: {} (also at {}:{})",
+                    rule.message, c.explanation, other.file, other.start_line
+                );
+                violations.push(violation(
+                    "duplicate-code",
+                    "duplicate-code",
+                    "warning",
+                    &message,
+                    &member.file,
+                    member.start_line,
+                    0,
+                ));
             }
         }
     }
 
+    violations.sort_by(|a, b| {
+        let key = |v: &Value| {
+            (
+                v["file"].as_str().unwrap_or("").to_string(),
+                v["line"].as_u64().unwrap_or(0),
+                v["col"].as_u64().unwrap_or(0),
+                v["rule"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
     if args.json {
         println!("{}", serde_json::to_string_pretty(&violations).unwrap_or_default());
     } else {
         for v in &violations {
-            let fp = v["file_path"].as_str().unwrap_or("");
-            let line = v["line"].as_u64().unwrap_or(0);
-            let sev = v["severity"].as_str().unwrap_or("warning");
-            let rule = v["rule"].as_str().unwrap_or("");
-            let msg = v["message"].as_str().unwrap_or("");
-            println!("{fp}:{line}: [{sev}] ({rule}) {msg}");
+            println!(
+                "{}:{}:{}: [{}:{}] {}",
+                v["file"].as_str().unwrap_or(""),
+                v["line"].as_u64().unwrap_or(0),
+                v["col"].as_u64().unwrap_or(0),
+                v["kind"].as_str().unwrap_or(""),
+                v["rule"].as_str().unwrap_or(""),
+                v["message"].as_str().unwrap_or(""),
+            );
         }
+    }
+
+    // Anything that was not evaluated makes the run inconclusive, whatever
+    // the evaluated part found.
+    let mut unsupported = doc.unsupported_rules.clone();
+    if mode == CheckMode::Check {
+        unsupported.extend(doc.unsupported_policies.iter().cloned());
+    }
+    if !unsupported.is_empty() {
+        let command = if mode == CheckMode::Lint { "lint" } else { "check" };
+        return Err(unsupported_config_error(command, &cfg_path, &unsupported));
     }
     Ok(if violations.is_empty() { 0 } else { 1 })
 }
@@ -1607,7 +1759,9 @@ pub fn run_cli() -> i32 {
             EditSub::Rename(args) => run_rename(args),
         },
         Commands::Analyze { sub } => run_analyze(sub),
-        Commands::Lint(args) | Commands::Policy(args) | Commands::Check(args) => run_check(args),
+        Commands::Lint(args) => run_check(CheckMode::Lint, &args.check, args.fix),
+        Commands::Policy(args) => run_check(CheckMode::Policy, &args, false),
+        Commands::Check(args) => run_check(CheckMode::Check, &args, false),
         Commands::Map { sub } => run_map(sub),
         Commands::Tool { sub } => run_tool(sub),
         Commands::Replace(args) => run_replace(args),
@@ -1618,9 +1772,10 @@ pub fn run_cli() -> i32 {
     };
     match res {
         Ok(code) => code,
+        // 1 means "ran and found violations"; a failure to run is 2, as in the Python CLI.
         Err(msg) => {
             eprintln!("error: {msg}");
-            1
+            2
         }
     }
 }
