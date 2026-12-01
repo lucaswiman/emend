@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping
 
 from emend.checks.rule_model import CompiledEndpoint, CompiledFlowRule
 
@@ -279,8 +279,16 @@ def _multi_pattern_spans(
     patterns: list[str],
     file_pairs: list[tuple[str, str]],
     language: str | None,
+    pattern_files: Mapping[str, Collection[str]] | None = None,
 ) -> dict[str, list[_PatternSpan]]:
-    """Match all patterns against each file in a single tree-sitter parse."""
+    """Match all patterns against each file in a single tree-sitter parse.
+
+    ``pattern_files`` names, for each pattern, the files it is looked for in
+    (every file when omitted).  A pattern is compiled only for the languages
+    of its own files: a rule scoped to one language is written in that
+    language's syntax and need not be valid in another.  A pattern that does
+    not compile for a language it *is* looked for in is an error.
+    """
     from emend import emend_core
     from emend.language_registry import detect_language, get_extensions
     from emend.pattern import compile_pattern_to_rust_ir
@@ -299,18 +307,29 @@ def _multi_pattern_spans(
         groups[(lang, extension)].append((path, source))
 
     for (lang, extension), pairs in groups.items():
+        wanted = unique_patterns if pattern_files is None else [
+            pattern for pattern in unique_patterns
+            if any(path in pattern_files.get(pattern, ()) for path, _source in pairs)
+        ]
+        if not wanted:
+            continue
         irs = []
-        for pattern in unique_patterns:
+        for pattern in wanted:
             ir = compile_pattern_to_rust_ir(pattern, language=lang, extension=extension)
             if ir is None:
-                raise ValueError(f"Pattern {pattern!r} could not be compiled")
+                raise ValueError(
+                    f"Pattern {pattern!r} could not be compiled for {lang} (.{extension})"
+                )
             irs.append(ir)
         grouped_rows = emend_core.find_multi_pattern_spans_in_files(
             pairs, irs, extension=extension,
         )
-        for pattern, rows in zip(unique_patterns, grouped_rows):
+        for pattern, rows in zip(wanted, grouped_rows):
             bucket = result[pattern]
+            files = None if pattern_files is None else pattern_files.get(pattern, ())
             for row in rows:
+                if files is not None and row["file"] not in files:
+                    continue
                 captures = tuple(
                     (
                         str(name), int(position["start_byte"]), int(position["end_byte"]),
@@ -515,7 +534,8 @@ def evaluate_compiled_flow(
 
     # Filter rules first so we know which rules and files are active.
     active_rules: list[tuple[CompiledFlowRule, list[tuple[str, str]]]] = []
-    all_patterns: list[str] = []
+    # The files each pattern is matched in: those of the rules that use it.
+    pattern_files: dict[str, set[str]] = {}
     for rule in all_rules:
         if label_filter and label_filter not in {rule.label, rule.rule_id}:
             continue
@@ -526,7 +546,8 @@ def evaluate_compiled_flow(
         active_rules.append((rule, rule_pairs))
         for endpoint in (*rule.sources, *rule.sinks, *rule.sanitizers, *rule.scope_sanitizers):
             if endpoint.pattern:
-                all_patterns.append(endpoint.pattern)
+                pattern_files.setdefault(endpoint.pattern, set()).update(
+                    path for path, _source in rule_pairs)
     if not active_rules:
         return []
 
@@ -538,12 +559,15 @@ def evaluate_compiled_flow(
     if engine is None or engine.is_empty():
         return []
 
-    # Match ALL patterns across ALL rules in ONE tree-sitter parse per file.
+    # Match the patterns of all rules in one tree-sitter parse per file, each
+    # pattern only in the files (and so the languages) of the rules using it.
     needed_files: dict[str, str] = {}
     for _, rule_pairs in active_rules:
         for path, src in rule_pairs:
             needed_files[path] = src
-    all_pattern_spans = _multi_pattern_spans(all_patterns, list(needed_files.items()), language)
+    all_pattern_spans = _multi_pattern_spans(
+        list(pattern_files), list(needed_files.items()), language, pattern_files,
+    )
 
     def resolve_via_rust(
         endpoint: CompiledEndpoint,
