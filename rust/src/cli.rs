@@ -30,7 +30,6 @@ use crate::store::{
 };
 use crate::symbols::{collect_symbols_from_source, RustSymbol};
 use crate::syntax::parse_extended_selector_rs;
-use crate::type_oracle::{detect_type_engine_rs, infer_file_types_rs};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -526,13 +525,42 @@ fn print_symbols_tree(file: &str, syms: &[RustSymbol], indent: usize, max_depth:
     }
 }
 
+/// Reject a value this binary does not implement instead of silently
+/// treating it as the default.
+fn require_one_of(flag: &str, value: &str, supported: &[&str]) -> Result<(), String> {
+    if supported.contains(&value) {
+        return Ok(());
+    }
+    Err(format!(
+        "{flag} {value:?} is not supported by the native binary (supported: {})",
+        supported.join(", ")
+    ))
+}
+
 fn run_find(args: FindArgs) -> Result<i32, String> {
     let is_json = args.json || args.output == "json";
     let q = args.query.trim();
+    // Which output modes exist depends on what is searched for; each branch
+    // below names the ones it implements.
+    let output_in = |mode: &str, supported: &[&str]| -> Result<(), String> {
+        require_one_of(&format!("--output for a {mode} query:"), &args.output, supported)
+    };
+    let pattern_only = |mode: &str| -> Result<(), String> {
+        if args.within.is_some() || args.not_within.is_some() {
+            return Err(format!("--within / --not-within apply to pattern queries, not to a {mode} query"));
+        }
+        Ok(())
+    };
 
     // 1. Selector mode: contains `::`
     if q.contains("::") {
+        pattern_only("selector")?;
         let sel = parse_extended_selector_rs(q)?;
+        if sel.component.is_some() {
+            output_in("component", &["location", "code", "json"])?;
+        } else {
+            output_in("symbol", &["location", "summary", "code", "json"])?;
+        }
         let content = std::fs::read_to_string(&sel.file_path)
             .map_err(|e| format!("failed to read {}: {e}", sel.file_path))?;
         let ext = Path::new(&sel.file_path)
@@ -578,6 +606,8 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
     // 2. Summary mode: query is an existing file or directory and no paths were given
     let q_path = Path::new(q);
     if args.paths.is_empty() && q_path.exists() && !q.contains('$') {
+        pattern_only("file summary")?;
+        output_in("file summary", &["location", "summary", "json"])?;
         let files = collect_target_files_rs(q_path, &[]);
         let max_depth = args.depth.unwrap_or(usize::MAX);
         if is_json {
@@ -609,6 +639,7 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
     }
 
     // 3. Pattern mode
+    output_in("pattern", &["location", "code", "json", "count"])?;
     let files = resolve_input_files(&args.paths);
     let matches = find_pattern_in_files_rs(
         q,
@@ -799,6 +830,7 @@ fn run_analyze(sub: AnalyzeSub) -> Result<i32, String> {
         AnalyzeSub::Graph(args) => {
             let root = project_root_from(args.project.as_deref());
             let mut db = NativeFactDb::open_or_build(&root)?;
+            require_one_of("--format", &args.format, &["plain", "json", "dot"])?;
             let edges = db.graph_edges(args.path.as_deref())?;
             if args.json || args.format == "json" {
                 println!("{}", serde_json::to_string_pretty(&edges).unwrap_or_default());
@@ -868,6 +900,7 @@ fn run_analyze(sub: AnalyzeSub) -> Result<i32, String> {
             for s in &args.selectors {
                 seeds.push(db.resolve_selector_qn(&root, s)?);
             }
+            require_one_of("--output", &args.output, &["symbols", "graph"])?;
             let edges = db.impact_closure(&seeds, args.max_depth)?;
             if args.json {
                 println!(
@@ -890,28 +923,21 @@ fn run_analyze(sub: AnalyzeSub) -> Result<i32, String> {
             Ok(0)
         }
         AnalyzeSub::Types(args) => {
-            let p = Path::new(&args.path);
-            let root = find_project_root_rs(p);
-            let engine = if args.engine == "auto" {
-                detect_type_engine_rs(&root)
-            } else {
-                args.engine.as_str()
-            };
-            let mut bindings = infer_file_types_rs(p, engine)?;
-            if let Some(ref n) = args.name {
-                bindings.retain(|b| b.name == *n);
+            require_one_of(
+                "--engine",
+                &args.engine,
+                &["pyrefly", "pyright", "ty", "typescript", "rust-analyzer", "auto"],
+            )?;
+            if !Path::new(&args.path).exists() {
+                return Err(format!("{}: No such file or directory", args.path));
             }
-            if let Some(ref k) = args.kind {
-                bindings.retain(|b| b.binding_kind == *k);
-            }
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&bindings).unwrap_or_default());
-            } else {
-                for b in &bindings {
-                    println!("{}:{}: {} ({})", b.line, b.name, b.raw_type, b.binding_kind);
-                }
-            }
-            Ok(0)
+            // Type inference comes from an external engine (pyrefly, pyright,
+            // ty, tsc, rust-analyzer). This binary drives none of them, and
+            // printing the annotations written in the source as "inferred
+            // types" would misreport what was computed.
+            Err("`emend analyze types` is not supported by the native binary: it has no \
+                 type-engine integration. Use the Python CLI."
+                .to_string())
         }
         AnalyzeSub::Trace(args) => {
             let root = match args.project.as_deref().or(args.path.as_deref()) {
@@ -1044,6 +1070,7 @@ fn run_analyze(sub: AnalyzeSub) -> Result<i32, String> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("py");
+            require_one_of("--format", &args.format, &["text", "json", "dot"])?;
             let mut cfgs = build_cfgs_for_source(&content, ext);
             if let Some(ref want) = args.function {
                 cfgs.retain(|c| c.func_name == *want);
@@ -1160,6 +1187,7 @@ fn run_analyze(sub: AnalyzeSub) -> Result<i32, String> {
                 Some(p) => collect_target_files_rs(Path::new(p), &[]),
                 None => collect_source_files_rs(&project_root_from(None)),
             };
+            require_one_of("--mode", &args.mode, &["all", "exact", "sequence"])?;
             let clusters = find_duplicates_in_files_rs(
                 &files,
                 &args.mode,

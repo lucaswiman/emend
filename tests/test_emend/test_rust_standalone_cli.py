@@ -1336,3 +1336,49 @@ def test_facts_imports_query(tmp_path: Path) -> None:
     )
     assert res.returncode == 0, res.stderr
     assert json.loads(res.stdout) == []
+
+
+# ---------------------------------------------------------------------------
+# What the binary does not implement is an error, not a quiet fallback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        # Output modes of the Python CLI that this binary does not have.
+        ["find", "print($X)", "pkg", "--output", "selector"],
+        ["find", "print($X)", "pkg", "--output", "metadata"],
+        ["find", "print($X)", "pkg", "--output", "summary"],
+        ["find", "print($X)", "pkg", "--output", "code::dedent"],
+        ["find", "pkg/a.py::foo", "--output", "metadata"],
+        ["find", "pkg/a.py::foo", "--output", "count"],
+        ["find", "pkg/a.py", "--output", "code"],
+        ["find", "pkg/a.py", "--output", "summary::flat"],
+        ["find", "pkg/a.py::foo", "--within", "def"],
+        ["analyze", "impact", "pkg/c.py::foo", "--output", "tests"],
+        ["analyze", "graph", "--format", "mermaid"],
+        ["analyze", "cfg", "pkg/a.py", "--format", "svg"],
+        ["analyze", "dupes", ".", "--mode", "fuzzy"],
+        ["tool", "editor-search", "foo", "--mode", "bogus"],
+        # No type engine is driven: neither a known nor an unknown engine "works".
+        ["analyze", "types", "pkg/a.py"],
+        ["analyze", "types", "pkg/a.py", "--engine", "pyright"],
+        ["analyze", "types", "pkg/a.py", "--engine", "bogus"],
+    ],
+    ids=lambda args: " ".join(args),
+)
+def test_unsupported_modes_are_errors(tmp_path: Path, args: list[str]) -> None:
+    root = _project(tmp_path, RENAME_FILES)
+    res = _run(args, root)
+    assert res.returncode == 2, res.stdout
+    assert res.stdout == ""
+    assert "error" in res.stderr.lower()
+
+
+def test_analyze_types_names_the_reason(tmp_path: Path) -> None:
+    root = _project(tmp_path, RENAME_FILES)
+    res = _run(["analyze", "types", "pkg/a.py", "--engine", "bogus"], root)
+    assert "bogus" in res.stderr and "pyright" in res.stderr
+    res = _run(["analyze", "types", "pkg/a.py", "--engine", "pyright"], root)
+    assert "not supported by the native binary" in res.stderr

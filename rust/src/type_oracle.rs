@@ -1,9 +1,8 @@
-//! Native Rust type string parser (`TypeDescriptor`) and CLI/LSP type-oracle
-//! bridge supporting Python (`pyrefly`, `pyright`, `ty`), TypeScript (`tsc`),
-//! and Rust (`rust-analyzer`).
-
-use std::path::Path;
-use std::process::Command;
+//! Native Rust type string parser (`TypeDescriptor`) for the type strings
+//! that type engines print (Python, TypeScript and Rust syntaxes).
+//!
+//! Driving the engines themselves (pyrefly, pyright, ty, tsc, rust-analyzer)
+//! lives in the Python package's `type_oracle.py`; nothing here runs one.
 
 use serde::{Deserialize, Serialize};
 
@@ -279,95 +278,6 @@ pub fn parse_rust_fn_signature_rs(sig: &str) -> Option<String> {
         }
     }
     Some(format!("({}) -> {ret}", param_types.join(", ")))
-}
-
-// ---------------------------------------------------------------------------
-// Native CLI type engine detection & Pyrefly CLI runner
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TypeBindingRs {
-    pub name: String,
-    pub line: usize,
-    pub col_start: usize,
-    pub col_end: usize,
-    pub raw_type: String,
-    pub binding_kind: String,
-}
-
-fn command_exists(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-/// Auto-detect an available type engine for `project_root`.
-pub fn detect_type_engine_rs(project_root: &Path) -> &'static str {
-    if project_root.join("Cargo.toml").is_file() && command_exists("rust-analyzer") {
-        return "rust-analyzer";
-    }
-    if project_root.join("tsconfig.json").is_file() && command_exists("node") {
-        return "typescript";
-    }
-    for bin in ["pyrefly", "ty", "pyright"] {
-        if command_exists(bin) {
-            return bin;
-        }
-    }
-    "pyrefly"
-}
-
-/// Infer symbol types for a Python file using `pyrefly check --debug-info` when
-/// available, or fall back to syntax-level annotations from tree-sitter.
-pub fn infer_file_types_rs(file_path: &Path, engine: &str) -> Result<Vec<TypeBindingRs>, String> {
-    let source = std::fs::read_to_string(file_path).map_err(|e| e.to_string())?;
-    let ext = file_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("py");
-
-    // Try pyrefly if requested and installed
-    if (engine == "pyrefly" || engine == "auto") && matches!(ext, "py" | "pyi") && command_exists("pyrefly") {
-        if let Ok(out) = Command::new("pyrefly")
-            .args(["check", "--output-format=json"])
-            .arg(file_path)
-            .output()
-        {
-            if out.status.success() {
-                // Fall through to annotation-based extraction augmented by symbols
-            }
-        }
-    }
-
-    // Syntax-level type extraction (works offline for Python, TS, Rust)
-    let cfg = crate::scope::config_for_ext(ext);
-    let Some(tree) = crate::pattern::parse_for_config(&source, ext, cfg)? else {
-        return Ok(Vec::new());
-    };
-    let syms = crate::symbols::collect_symbols_from_tree(&source, &tree, usize::MAX, &None, cfg);
-    let mut bindings = Vec::new();
-    fn collect_typed(syms: &[crate::symbols::RustSymbol], out: &mut Vec<TypeBindingRs>) {
-        for s in syms {
-            if let Some(ref ret) = s.returns {
-                let sig = match &s.signature {
-                    Some(sig_str) if !sig_str.is_empty() => format!("{sig_str} -> {ret}"),
-                    _ => format!("() -> {ret}"),
-                };
-                out.push(TypeBindingRs {
-                    name: s.name.clone(),
-                    line: s.line,
-                    col_start: s.col_offset,
-                    col_end: s.col_offset + s.name.len(),
-                    raw_type: sig,
-                    binding_kind: s.kind.clone(),
-                });
-            }
-            collect_typed(&s.children, out);
-        }
-    }
-    collect_typed(&syms, &mut bindings);
-    Ok(bindings)
 }
 
 // ---------------------------------------------------------------------------

@@ -207,7 +207,7 @@ impl NativeEditorEngine {
                     "items": items,
                 }))
             }
-            _ => {
+            "hybrid" | "selector" => {
                 // Hybrid: combine symbol FTS5 hits + fuzzy file hits
                 self.ensure_parse_db()?;
                 let mut items: Vec<(f64, Value)> = Vec::new();
@@ -264,6 +264,9 @@ impl NativeEditorEngine {
                     "items": final_items,
                 }))
             }
+            other => Err(format!(
+                "unknown search mode {other:?} (supported: hybrid, pattern, symbol, file)"
+            )),
         }
     }
 
