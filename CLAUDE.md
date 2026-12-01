@@ -218,17 +218,25 @@ There is no active roadmap. Completed roadmaps (simplify-codebase, modularize, t
 
 If the Rust extension lacks a needed capability, extend it rather than working around the gap with Python-specific code.
 
-### Tree-sitter + Rust Backend & Standalone Zero-Python Binary
+### Tree-sitter + Rust Backend
 
-All core analysis, indexing, search, refactoring, Datalog/flow evaluation, editor RPC, and MCP server capabilities live in the Rust `emend_core` crate (`rust/src/`):
-- **Syntax & matching**: `syntax.rs` (native pattern & selector parsers), `pattern.rs`, `matcher.rs`, `refactor.rs` (pure-Rust pattern compiler, parallel find/replace, unified diff, scope-aware rename).
-- **Analysis engines**: `scope.rs`, `symbols.rs`, `cfg.rs`, `fact_db.rs` (`PyFactDb` + pure-Rust `NativeFactDb`), `fact_rows.rs`, `fact_linker.rs`, `datalog.rs`, `flow_blob.rs`, `flow_engine.rs` (`PyFlowEngine` + pure-Rust `NativeFlowEngine`), `duplicate.rs`, `dsl.rs`, `type_oracle.rs`, `rules_config.rs` (glob matcher + YAML rules/mappings loader).
-- **Store & servers**: `store.rs` (project root discovery, parallel `parse.db` + FTS5 indexing), `editor_search.rs`, `editor_server.rs` (JSON-RPC stdio server), `mcp.rs` (MCP JSON-RPC 2.0 stdio server), `cli.rs` + `bin/emend.rs` (`clap` CLI).
+The Python package (`src/emend/`) is the product: its CLI, MCP server and editor server are what users install, and it calls the Rust `emend_core` crate (`rust/src/`) for parsing, matching, facts, Datalog and flow evaluation:
+- **Syntax & matching**: `syntax.rs` (native pattern & selector parsers), `pattern.rs`, `matcher.rs`, `refactor.rs` (pattern compiler, parallel find/replace, unified diff, scope-aware rename).
+- **Analysis engines**: `scope.rs`, `symbols.rs`, `cfg.rs`, `fact_db.rs` (`PyFactDb` + pure-Rust `NativeFactDb`), `fact_rows.rs`, `fact_linker.rs`, `datalog.rs` (the CozoScript subset emend's queries and `datalog` policies use), `flow_blob.rs`, `flow_engine.rs` (`PyFlowEngine` + pure-Rust `NativeFlowEngine`), `duplicate.rs`, `dsl.rs`, `type_oracle.rs`, `rules_config.rs` (glob matcher + YAML rules/mappings loader).
 - Supported languages: Python, TypeScript/TSX/JS/JSX, Rust, HTML, CSS, SQL, Jinja2 (configs in `languages/<lang>/config.toml`).
 
 PyO3 bindings are gated behind the default `python` feature so the crate builds in two modes:
-- **Python extension (`maturin develop --release`)**: exports `emend_core` to Python (`src/emend/`).
-- **Standalone zero-Python binary**: `cargo build --manifest-path rust/Cargo.toml --release --no-default-features --features cli --bin emend` produces `rust/target/release/emend` with no `libpython` dependency.
+- **Python extension (`maturin develop --release`, `make venv`)**: exports `emend_core` to Python.
+- **Standalone binary (`make rust-bin`)**: `cargo build --manifest-path rust/Cargo.toml --release --no-default-features --features cli --bin emend` produces `rust/target/release/emend` with no `libpython` dependency.
+
+### Standalone binary (experimental)
+
+`cli.rs` + `bin/emend.rs` (`clap` CLI), `mcp.rs` (MCP JSON-RPC 2.0 stdio server), `editor_server.rs`, `store.rs` and `rules_config.rs` are a **second, partial implementation** of the commands, not the code the Python CLI runs. Rules for working on it:
+
+- Its contract is the Python CLI. `tests/test_emend/test_rust_standalone_cli.py` runs both on the same fixtures and compares; add a comparison there for anything the binary learns to do.
+- Where it cannot do what the Python CLI does, it must exit 2 with a message naming what is unsupported. It must never print a result the Python CLI would not (an empty `check`, a partial rename, a best-effort edit). Today it refuses, among others: `policies:` entries, flow rules with `not-through` / scope sanitizers / effects, `trace:` sections, files with `noqa` comments, whole-symbol `set`/`add`, `analyze types`, and several output modes.
+- `make test` and CI build the binary; a missing binary fails the suite (`EMEND_SKIP_RUST_CLI_TESTS=1` opts out locally).
+- It keeps its own `facts.db` revision records (`native_builder` in `facts_meta`), so a database published by the Python package is rebuilt by the binary and vice versa.
 
 ### Cross-Project Operations
 
