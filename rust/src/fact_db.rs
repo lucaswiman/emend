@@ -28,6 +28,9 @@ use crate::fact_rows::{self, Cell, FactBatch};
 
 pub(crate) const ID_BASE: i64 = 1 << 40;
 const ABSENT: i64 = -1;
+/// Ids are dense from `ID_BASE`; none is ever stored at or above this, which
+/// leaves the counter room it cannot use up.
+const ID_LIMIT: i64 = ID_BASE << 1;
 
 // ---------------------------------------------------------------------------
 // Schema definitions
@@ -329,6 +332,11 @@ impl Dictionary {
         while let State::Row = stmt.next().map_err(|e| e.to_string())? {
             let id: i64 = stmt.read(0).map_err(|e| e.to_string())?;
             let text: String = stmt.read(1).map_err(|e| e.to_string())?;
+            // The table is a row of an untrusted cache.  An id outside the
+            // range would wrap the counter or be read back as a number.
+            if !(ID_BASE..ID_LIMIT).contains(&id) {
+                return Err(format!("intern table holds id {id}, outside the id range"));
+            }
             if id > max_id {
                 max_id = id;
             }

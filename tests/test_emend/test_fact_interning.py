@@ -654,6 +654,29 @@ def test_failed_transaction_stores_no_dictionary_rows():
         graph.close()
 
 
+@pytest.mark.parametrize("stored_id", [2**63 - 1, 2**62, 5, -7])
+def test_dictionary_ids_outside_the_id_range_are_refused(tmp_path, stored_id):
+    """A cache row cannot move the id counter out of the id range.
+
+    Ids are dense from ``ID_BASE``.  A stored id near the top of the integer
+    range would wrap the counter, so the next name would get a negative id
+    that every query treats as "never seen"; one below ``ID_BASE`` would be
+    read back as an ordinary number.
+    """
+    path = str(tmp_path / "facts.db")
+    db = PyFactDb(path)
+    db.put_relations({"symbol": [["m.f", "a.py", "f", "function", 1, 2, ""]]})
+    db.close()
+    with closing(sqlite3.connect(path)) as raw:
+        raw.execute("INSERT INTO intern (id, text) VALUES (?, ?)", (stored_id, "hostile"))
+        raw.commit()
+
+    db = PyFactDb(path, initialize_schema=False)
+    with pytest.raises(RuntimeError, match="intern"):
+        db.intern_ids(["m.f"])
+    db.close()
+
+
 def test_persisted_copy_carries_its_dictionary(project_graph, tmp_path):
     """A generation copied with SQLite alone still decodes."""
     copy = tmp_path / "copy.db"
