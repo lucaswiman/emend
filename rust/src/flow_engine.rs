@@ -2093,17 +2093,37 @@ impl FlowEngineInner {
             found
         }
 
-        let mut to_discard = Vec::new();
-        let mut active = FxHashSet::default();
+        // Every call of a constructor, with the constructor it runs: the
+        // receiver's `param_out` returns into the call's result.
+        let mut constructions: Vec<(u32, (u32, u32))> = Vec::new();
         for (idx, ev) in events.iter().enumerate() {
             if ev.role != Role::ParamOut || ev.arg_index().is_some() {
                 continue;
             }
             for (tgt, kind) in &value_adj[idx] {
-                if matches!(kind, EdgeKind::ArgReturn)
-                    && events[*tgt as usize].role == Role::CallResult
+                let tev = &events[*tgt as usize];
+                if matches!(kind, EdgeKind::ArgReturn) && tev.role == Role::CallResult {
+                    if let Some(cid) = tev.call_id() {
+                        constructions.push((ev.func_idx, (tev.file_idx, cid)));
+                    }
+                }
+            }
+        }
+        // A call of an escaping constructor is itself a call nothing resolves,
+        // so a constructor that hands its object to one escapes too.  Repeat
+        // until no more calls are discarded.  Each pass reads `resolved_calls`
+        // as the previous pass left it, so the outcome does not depend on the
+        // order the constructors (or their classes) appear in.  The set only
+        // shrinks, so this ends.
+        loop {
+            // A verdict holds only for the `resolved_calls` it was reached with.
+            escapes.clear();
+            let mut active = FxHashSet::default();
+            let mut to_discard = Vec::new();
+            for &(func_idx, call) in &constructions {
+                if resolved_calls.contains(&call)
                     && object_escapes(
-                        ev.func_idx,
+                        func_idx,
                         None,
                         &mut active,
                         &mut escapes,
@@ -2115,15 +2135,15 @@ impl FlowEngineInner {
                         &is_parent_proxy_call,
                     )
                 {
-                    let tev = &events[*tgt as usize];
-                    if let Some(cid) = tev.call_id() {
-                        to_discard.push((tev.file_idx, cid));
-                    }
+                    to_discard.push(call);
                 }
             }
-        }
-        for key in to_discard {
-            resolved_calls.remove(&key);
+            if to_discard.is_empty() {
+                break;
+            }
+            for call in to_discard {
+                resolved_calls.remove(&call);
+            }
         }
 
         resolved_calls
