@@ -255,6 +255,27 @@ pub fn encode(mut events: Vec<FlowEvent>, mut edges: Vec<FlowEdge>) -> Vec<u8> {
     blob
 }
 
+/// LZ4 output is never more than this many times its input.
+const LZ4_MAX_EXPANSION: usize = 255;
+
+/// Decompress an LZ4 body that carries its decompressed size in front.
+///
+/// The decoder reserves the declared size before it reads any data, and the
+/// blob is a row of a cache database, which is untrusted input.  A size no
+/// LZ4 stream of this length can produce is therefore refused first.
+fn decompress_lz4(compressed: &[u8]) -> Result<Vec<u8>, String> {
+    let (size, data) = lz4_flex::block::uncompressed_size(compressed)
+        .map_err(|error| format!("flow blob is not readable: {error:?}"))?;
+    if size > data.len().saturating_mul(LZ4_MAX_EXPANSION) {
+        return Err(format!(
+            "flow blob is not readable: {} bytes cannot hold the {size} bytes it declares",
+            data.len()
+        ));
+    }
+    lz4_flex::block::decompress(data, size)
+        .map_err(|error| format!("flow blob is not readable: {error:?}"))
+}
+
 /// The decompressed sections of one blob.
 struct Sections {
     body: Vec<u8>,
@@ -270,8 +291,7 @@ impl Sections {
         let body = match *format {
             FORMAT_ZLIB => decompress_to_vec_zlib(compressed)
                 .map_err(|error| format!("flow blob is not readable: {error:?}"))?,
-            FORMAT_LZ4 => lz4_flex::decompress_size_prepended(compressed)
-                .map_err(|error| format!("flow blob is not readable: {error:?}"))?,
+            FORMAT_LZ4 => decompress_lz4(compressed)?,
             other => return Err(format!("unknown flow blob format {other}")),
         };
         let mut reader = Reader::new(&body);
