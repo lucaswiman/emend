@@ -488,10 +488,30 @@ pub fn run_editor_server_rs(project_root: &Path) -> Result<(), String> {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line_res in stdin.lock().lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(_) => break,
+    let mut input = stdin.lock();
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        // Read bytes: `lines()` ends the loop on the first line that is not
+        // valid UTF-8, which silently shut the server down.
+        match input.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let parse_error = |message: String| {
+            json!({
+                "id": Value::Null,
+                "error": { "code": -32700, "message": message }
+            })
+        };
+        let line = match std::str::from_utf8(&raw) {
+            Ok(text) => text,
+            Err(_) => {
+                let resp = parse_error("parse error: request is not valid UTF-8".to_string());
+                let _ = writeln!(out, "{resp}");
+                let _ = out.flush();
+                continue;
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -500,10 +520,7 @@ pub fn run_editor_server_rs(project_root: &Path) -> Result<(), String> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let resp = json!({
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {e}") }
-                });
+                let resp = parse_error(format!("parse error: {e}"));
                 let _ = writeln!(out, "{resp}");
                 let _ = out.flush();
                 continue;

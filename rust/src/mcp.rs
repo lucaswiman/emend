@@ -38,19 +38,30 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "transform",
-            "description": "Run structural pattern replacement or scope-aware symbol rename (dry-run by default).",
+            "description": "Edit code: pattern replace, component edit/add/remove, or scope-aware rename. Dry-run unless apply is true. Argument names are those of the Python server's transform tool; operations and options the native binary does not implement are rejected.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "operation": { "type": "string", "enum": ["replace", "rename"] },
-                    "pattern": { "type": "string" },
-                    "replacement": { "type": "string" },
-                    "file": { "type": "string" },
-                    "old_name": { "type": "string" },
-                    "new_name": { "type": "string" },
-                    "within": { "type": "string" },
-                    "not_within": { "type": "string" },
-                    "apply": { "type": "boolean", "default": false }
+                    "operation": { "type": "string", "enum": ["replace", "edit", "add", "remove", "rename", "move"], "description": "replace, edit, add, remove, rename (move is not implemented natively)." },
+                    "apply": { "type": "boolean", "default": false, "description": "Write changes to disk. Default is dry-run." },
+                    "selector": { "type": "string", "description": "Symbol selector (file.py::Symbol[component]) for edit/add/remove/rename." },
+                    "value": { "type": "string", "description": "New component value for edit/add." },
+                    "before": { "type": "string", "description": "Not implemented natively." },
+                    "after": { "type": "string", "description": "Not implemented natively." },
+                    "at": { "type": "integer", "description": "Not implemented natively." },
+                    "pattern": { "type": "string", "description": "Code pattern for replace." },
+                    "replacement": { "type": "string", "description": "Replacement pattern for replace." },
+                    "path": { "type": "string", "description": "File or directory to replace in (required for replace)." },
+                    "destination": { "type": "string", "description": "Not implemented natively (move)." },
+                    "to": { "type": "string", "description": "New name for rename." },
+                    "where": { "type": "string", "description": "Not implemented natively." },
+                    "docs": { "type": "boolean", "default": false, "description": "Not implemented natively." },
+                    "no_hierarchy": { "type": "boolean", "default": false, "description": "Not implemented natively." },
+                    "unsure": { "type": "boolean", "default": false, "description": "Not implemented natively." },
+                    "copy_only": { "type": "boolean", "default": false, "description": "Not implemented natively." },
+                    "dedent": { "type": "boolean", "default": false, "description": "Not implemented natively." },
+                    "no_update_imports": { "type": "boolean", "default": false, "description": "Not implemented natively." },
+                    "project": { "type": "string", "description": "Project root for rename (defaults to the server's project)." }
                 },
                 "required": ["operation"]
             }
@@ -93,8 +104,7 @@ pub fn mcp_tools_schema() -> Value {
                 "type": "object",
                 "properties": {
                     "config": { "type": "string" },
-                    "rule": { "type": "string" },
-                    "fix": { "type": "boolean", "default": false }
+                    "rule": { "type": "string" }
                 }
             }
         },
@@ -123,73 +133,187 @@ pub fn mcp_tools_schema() -> Value {
     ])
 }
 
+/// Check `args` against a tool's input schema: every argument must be one
+/// the tool declares and have the declared JSON type, and required ones must
+/// be present. An argument the tool does not know is an error rather than
+/// something to ignore: a caller that passes `path` expects it to matter.
+fn validate_tool_args(name: &str, args: &Value) -> Result<(), String> {
+    let schema = mcp_tools_schema();
+    let tool = schema
+        .as_array()
+        .and_then(|tools| tools.iter().find(|t| t["name"] == name))
+        .ok_or_else(|| format!("unknown MCP tool: {name}"))?;
+    let properties = tool["inputSchema"]["properties"].as_object();
+    let Some(given) = args.as_object() else {
+        return Err(format!("arguments for {name} must be an object"));
+    };
+    let mut unknown: Vec<&str> = Vec::new();
+    for (key, value) in given {
+        let Some(property) = properties.and_then(|p| p.get(key)) else {
+            unknown.push(key);
+            continue;
+        };
+        let ok = match property["type"].as_str() {
+            _ if value.is_null() => true,
+            Some("string") => value.is_string(),
+            Some("boolean") => value.is_boolean(),
+            Some("integer") => value.is_i64() || value.is_u64(),
+            Some("array") => value.is_array(),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!(
+                "argument '{key}' of {name} must be {}",
+                property["type"].as_str().unwrap_or("of the declared type")
+            ));
+        }
+        if let (Some(allowed), Some(text)) = (property["enum"].as_array(), value.as_str()) {
+            if !allowed.iter().any(|a| a == text) {
+                return Err(format!("argument '{key}' of {name}: unknown value {text:?}"));
+            }
+        }
+    }
+    if !unknown.is_empty() {
+        let mut known: Vec<&str> = properties
+            .map(|p| p.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        known.sort_unstable();
+        return Err(format!(
+            "unknown argument(s) for {name}: {} (accepted: {})",
+            unknown.join(", "),
+            known.join(", ")
+        ));
+    }
+    for required in tool["inputSchema"]["required"].as_array().into_iter().flatten() {
+        let key = required.as_str().unwrap_or("");
+        if given.get(key).is_none_or(Value::is_null) {
+            return Err(format!("missing '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+/// A path argument, taken relative to the project root unless absolute.
+fn project_path(root: &Path, path: &str) -> std::path::PathBuf {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    }
+}
+
+/// `transform`, with the Python server's argument names.
+fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
+    let text = |key: &str| args.get(key).and_then(|v| v.as_str());
+    let flag = |key: &str| args.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let op = text("operation").ok_or("missing 'operation'")?;
+    let apply = flag("apply");
+
+    // Arguments each operation implements here. Anything else that is set
+    // would change the Python server's result, so it is refused, not dropped.
+    let implemented: &[&str] = match op {
+        "replace" => &["pattern", "replacement", "path"],
+        "edit" | "add" => &["selector", "value"],
+        "remove" => &["selector"],
+        "rename" => &["selector", "to", "project"],
+        "move" => {
+            return Err("transform operation 'move' is not implemented by the native binary".to_string())
+        }
+        other => return Err(format!("unknown transform operation: {other}")),
+    };
+    let set_but_unused: Vec<&str> = args
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| {
+            !matches!(key.as_str(), "operation" | "apply")
+                && !implemented.contains(&key.as_str())
+                && !value.is_null()
+                && value.as_bool() != Some(false)
+        })
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if !set_but_unused.is_empty() {
+        return Err(format!(
+            "transform '{op}' in the native binary does not implement: {}",
+            set_but_unused.join(", ")
+        ));
+    }
+
+    let selector_edit = |edit: crate::refactor::SelectorEdit<'_>| -> Result<Value, String> {
+        let selector = text("selector").ok_or("missing 'selector'")?;
+        let mut sel = crate::syntax::parse_extended_selector_rs(selector)?;
+        let file = project_path(root, &sel.file_path);
+        sel.file_path = file.to_string_lossy().into_owned();
+        let content = std::fs::read_to_string(&file)
+            .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("py");
+        let updated = crate::refactor::edit_selector_rs(&content, &sel, ext, edit)?;
+        let diff = crate::refactor::unified_diff_rs(&sel.file_path, &content, &updated);
+        if apply && updated != content {
+            crate::refactor::write_file_atomic_rs(&file, &updated)?;
+        }
+        Ok(json!({ "applied": apply, "files": [{ "file": sel.file_path, "diff": diff }] }))
+    };
+
+    match op {
+        "replace" => {
+            let pattern = text("pattern").ok_or("missing 'pattern'")?;
+            let replacement = text("replacement").ok_or("missing 'replacement'")?;
+            // No implicit "whole project": the caller names what to rewrite.
+            let path = text("path").ok_or("missing 'path' (file or directory to replace in)")?;
+            let target = project_path(root, path);
+            if !target.exists() {
+                return Err(format!(
+                    "path {} does not exist (glob paths are not implemented by the native binary)",
+                    target.display()
+                ));
+            }
+            let files = crate::store::collect_target_files_rs(&target, &[]);
+            let diffs = replace_pattern_in_files_rs(pattern, replacement, &files, None, None, apply)?;
+            Ok(json!({ "applied": apply, "files": diffs }))
+        }
+        "edit" => selector_edit(crate::refactor::SelectorEdit::Set(
+            text("value").ok_or("missing 'value'")?,
+        )),
+        "add" => selector_edit(crate::refactor::SelectorEdit::Add(
+            text("value").ok_or("missing 'value'")?,
+        )),
+        "remove" => selector_edit(crate::refactor::SelectorEdit::Remove),
+        _ => {
+            let selector = text("selector").ok_or("missing 'selector'")?;
+            let new_name = text("to").ok_or("missing 'to'")?;
+            let sel = crate::syntax::parse_extended_selector_rs(selector)?;
+            if sel.component.is_some() {
+                return Err("rename takes a symbol selector without a [component]".to_string());
+            }
+            let rename_root = match text("project") {
+                Some(project) => find_project_root_rs(Path::new(project)),
+                None => root.to_path_buf(),
+            };
+            let diffs = rename_symbol_in_project_rs(
+                &rename_root,
+                &project_path(root, &sel.file_path),
+                &sel.symbol_path,
+                new_name,
+                apply,
+            )?;
+            Ok(json!({ "applied": apply, "files": diffs }))
+        }
+    }
+}
+
 fn dispatch_tool_call(
     engine: &mut NativeEditorEngine,
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    validate_tool_args(name, args)?;
     let root = engine.project_root.clone();
     match name {
         "search" => engine.dispatch("search", args),
-        "transform" => {
-            let op = args
-                .get("operation")
-                .and_then(|v| v.as_str())
-                .ok_or("missing 'operation'")?;
-            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
-            let files = collect_source_files_rs(&root);
-            match op {
-                "replace" => {
-                    let pat = args
-                        .get("pattern")
-                        .and_then(|v| v.as_str())
-                        .ok_or("missing 'pattern'")?;
-                    let repl = args
-                        .get("replacement")
-                        .and_then(|v| v.as_str())
-                        .ok_or("missing 'replacement'")?;
-                    let within = args.get("within").and_then(|v| v.as_str());
-                    let not_within = args.get("not_within").and_then(|v| v.as_str());
-                    let target_files = match args.get("file").and_then(|v| v.as_str()) {
-                        Some(f) => vec![f.to_string()],
-                        None => files,
-                    };
-                    let diffs = replace_pattern_in_files_rs(
-                        pat,
-                        repl,
-                        &target_files,
-                        within,
-                        not_within,
-                        apply,
-                    )?;
-                    Ok(json!({ "applied": apply, "files": diffs }))
-                }
-                "rename" => {
-                    let target_file = args
-                        .get("file")
-                        .and_then(|v| v.as_str())
-                        .ok_or("missing 'file'")?;
-                    let old_name = args
-                        .get("old_name")
-                        .and_then(|v| v.as_str())
-                        .ok_or("missing 'old_name'")?;
-                    let new_name = args
-                        .get("new_name")
-                        .and_then(|v| v.as_str())
-                        .ok_or("missing 'new_name'")?;
-                    let sym_path: Vec<String> = old_name.split('.').map(str::to_string).collect();
-                    let diffs = rename_symbol_in_project_rs(
-                        &root,
-                        Path::new(target_file),
-                        &sym_path,
-                        new_name,
-                        apply,
-                    )?;
-                    Ok(json!({ "applied": apply, "files": diffs }))
-                }
-                other => Err(format!("unknown transform operation: {other}")),
-            }
-        }
+        "transform" => transform_tool(&root, args),
         "references" => {
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("refs");
             match mode {
@@ -405,10 +529,31 @@ pub fn run_mcp_server_rs(project_root: &Path) -> Result<(), String> {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line_res in stdin.lock().lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(_) => break,
+    let mut input = stdin.lock();
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        // Read bytes: `lines()` ends the loop on the first line that is not
+        // valid UTF-8, which silently shut the server down.
+        match input.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let parse_error = |message: String| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": message }
+            })
+        };
+        let line = match std::str::from_utf8(&raw) {
+            Ok(text) => text,
+            Err(_) => {
+                let resp = parse_error("parse error: request is not valid UTF-8".to_string());
+                let _ = writeln!(out, "{resp}");
+                let _ = out.flush();
+                continue;
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -417,16 +562,23 @@ pub fn run_mcp_server_rs(project_root: &Path) -> Result<(), String> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {e}") }
-                });
+                let resp = parse_error(format!("parse error: {e}"));
                 let _ = writeln!(out, "{resp}");
                 let _ = out.flush();
                 continue;
             }
         };
+        if !req.is_object() {
+            // Batches are not implemented; say so rather than staying silent.
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "invalid request: expected a JSON object (batch requests are not supported)" }
+            });
+            let _ = writeln!(out, "{resp}");
+            let _ = out.flush();
+            continue;
+        }
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));

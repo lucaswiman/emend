@@ -25,8 +25,14 @@ pub const DEFAULT_SOURCE_EXTENSIONS: &[&str] = &["py", "pyi", "ts", "tsx", "js",
 // Project root & shared data root discovery
 // ---------------------------------------------------------------------------
 
-/// Find the project root for `path` by walking upward looking for project markers
-/// (`.emend`, `.git`, `pyproject.toml`, `Cargo.toml`, `package.json`, `setup.py`, `setup.cfg`).
+/// Find the project root for `path`: the nearest directory, walking upward,
+/// that is a Git checkout or holds a project file.
+///
+/// The rules are those of `project_config.py::find_project_root`, so both
+/// CLIs agree on the root (and therefore on module names and on which files
+/// a rename covers): a `.git` file or a `.git/HEAD`, an emend config file, or
+/// a language project file. A bare `.emend/` directory (only a cache) and an
+/// empty `.git/` directory are not markers.
 pub fn find_project_root_rs(path: &Path) -> PathBuf {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let start = if abs.is_file() {
@@ -36,21 +42,25 @@ pub fn find_project_root_rs(path: &Path) -> PathBuf {
     };
 
     const MARKERS: &[&str] = &[
-        ".emend",
-        ".git",
+        ".emend/config.toml",
+        ".emend/rules.yaml",
+        ".emend/mappings.yaml",
         "pyproject.toml",
-        "Cargo.toml",
-        "package.json",
         "setup.py",
         "setup.cfg",
+        "package.json",
+        "tsconfig.json",
+        "Cargo.toml",
     ];
 
     let mut cur = start.as_path();
     loop {
-        for marker in MARKERS {
-            if cur.join(marker).exists() {
-                return cur.to_path_buf();
-            }
+        let git = cur.join(".git");
+        if git.is_file() || git.join("HEAD").is_file() {
+            return cur.to_path_buf();
+        }
+        if MARKERS.iter().any(|marker| cur.join(marker).exists()) {
+            return cur.to_path_buf();
         }
         match cur.parent() {
             Some(parent) => cur = parent,

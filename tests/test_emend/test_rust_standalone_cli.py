@@ -1382,3 +1382,168 @@ def test_analyze_types_names_the_reason(tmp_path: Path) -> None:
     assert "bogus" in res.stderr and "pyright" in res.stderr
     res = _run(["analyze", "types", "pkg/a.py", "--engine", "pyright"], root)
     assert "not supported by the native binary" in res.stderr
+
+
+# ---------------------------------------------------------------------------
+# MCP transform, project root rules, server input handling
+# ---------------------------------------------------------------------------
+
+MCP_FILES = {
+    "pkg/__init__.py": "",
+    "pkg/api.py": "from pkg.core import compute\n\n\ndef endpoint(n):\n    print(n)\n    return compute(n)\n",
+    "pkg/core.py": "def compute(a):\n    print(a)\n    return a\n",
+}
+
+
+def _mcp_calls(root: Path, calls: list[tuple[str, dict]]) -> list[tuple[bool, str]]:
+    """Run tool calls through `emend tool mcp`; return (isError, text) per call."""
+    requests = "".join(
+        json.dumps({
+            "jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }) + "\n"
+        for i, (name, arguments) in enumerate(calls)
+    )
+    res = _run(["tool", "mcp", "--project", str(root)], root, input_text=requests)
+    assert res.returncode == 0, res.stderr
+    responses = [json.loads(line) for line in res.stdout.splitlines()]
+    assert [r["id"] for r in responses] == list(range(1, len(calls) + 1))
+    return [(r["result"]["isError"], r["result"]["content"][0]["text"]) for r in responses]
+
+
+def test_mcp_transform_schema_has_the_python_servers_arguments() -> None:
+    source = (REPO_ROOT / "src" / "emend" / "mcp" / "edit.py").read_text(encoding="utf-8")
+    transform = next(
+        node for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef) and node.name == "transform"
+    )
+    python_arguments = {arg.arg for arg in transform.args.args + transform.args.kwonlyargs}
+    res = _run(["tool", "mcp", "--schema"], REPO_ROOT)
+    assert res.returncode == 0, res.stderr
+    tool = next(t for t in json.loads(res.stdout) if t["name"] == "transform")
+    assert set(tool["inputSchema"]["properties"]) == python_arguments
+
+
+def test_mcp_transform_replace_touches_only_the_given_path(tmp_path: Path) -> None:
+    root = _project(tmp_path, MCP_FILES)
+    replace = {"operation": "replace", "pattern": "print($X)", "replacement": "log($X)", "apply": True}
+    results = _mcp_calls(root, [
+        ("transform", {**replace, "file": "pkg/api.py"}),  # not an argument of this tool
+        ("transform", replace),  # no path: no implicit whole-project rewrite
+        ("transform", {**replace, "path": "pkg/nosuch.py"}),
+        ("transform", {**replace, "path": "pkg/api.py", "where": "def endpoint"}),
+    ])
+    assert [is_error for is_error, _ in results] == [True, True, True, True]
+    assert "unknown argument" in results[0][1] and "file" in results[0][1]
+    assert "path" in results[1][1]
+    assert "where" in results[3][1]
+    for rel, text in MCP_FILES.items():
+        assert (root / rel).read_text(encoding="utf-8") == text
+
+    (is_error, text), = _mcp_calls(root, [("transform", {**replace, "path": "pkg/api.py"})])
+    assert not is_error, text
+    assert [Path(f["file"]).name for f in json.loads(text)["files"]] == ["api.py"]
+    assert "log(n)" in (root / "pkg/api.py").read_text(encoding="utf-8")
+    assert (root / "pkg/core.py").read_text(encoding="utf-8") == MCP_FILES["pkg/core.py"]
+
+
+def test_mcp_transform_operations(tmp_path: Path) -> None:
+    root = _project(tmp_path, MCP_FILES)
+    results = _mcp_calls(root, [
+        ("transform", {"operation": "rename", "selector": "pkg/core.py::compute", "to": "calc", "apply": True}),
+        ("transform", {"operation": "add", "selector": "pkg/core.py::calc[params]", "value": "b=0", "apply": True}),
+        ("transform", {"operation": "edit", "selector": "pkg/core.py::calc[returns]", "value": "int", "apply": True}),
+        ("transform", {"operation": "remove", "selector": "pkg/api.py::endpoint", "apply": False}),
+        ("transform", {"operation": "move", "selector": "pkg/core.py::calc", "destination": "pkg/api.py"}),
+        ("transform", {"operation": "rename", "selector": "pkg/core.py::calc", "to": "x", "docs": True}),
+        ("transform", {"operation": "add", "selector": "pkg/core.py::calc[params]", "value": "c", "before": "a"}),
+        ("transform", {"operation": "rename", "selector": "pkg/core.py::nosuch", "to": "x"}),
+    ])
+    assert [is_error for is_error, _ in results] == [False, False, False, False, True, True, True, True]
+    assert "def calc(a, b=0) -> int:" in (root / "pkg/core.py").read_text(encoding="utf-8")
+    api = (root / "pkg/api.py").read_text(encoding="utf-8")
+    assert "from pkg.core import calc" in api and "def endpoint(n):" in api  # remove was a dry run
+    assert "move" in results[4][1] and "docs" in results[5][1] and "before" in results[6][1]
+
+
+def test_mcp_tools_reject_unknown_arguments_and_wrong_types(tmp_path: Path) -> None:
+    root = _project(tmp_path, MCP_FILES)
+    results = _mcp_calls(root, [
+        ("search", {"query": 123}),
+        ("search", {"query": "compute", "bogus": True}),
+        ("references", {"symbol": "pkg/core.py::compute", "selector": "x"}),
+        ("check", {"fix": True}),
+        ("mappings", {"action": "delete"}),
+        ("search", {"query": "print($X)", "mode": "pattern"}),
+    ])
+    assert [is_error for is_error, _ in results] == [True, True, True, True, True, False]
+    assert json.loads(results[5][1])["count"] == 2
+
+
+def _raw_server_session(args: list[str], root: Path, payload: bytes) -> list[dict]:
+    res = subprocess.run([str(RUST_BIN), *args], cwd=str(root), input=payload, capture_output=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    return [json.loads(line) for line in res.stdout.decode("utf-8").splitlines()]
+
+
+def test_mcp_server_survives_malformed_input(tmp_path: Path) -> None:
+    root = _project(tmp_path, MCP_FILES)
+    payload = b"".join([
+        b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n',
+        b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"caf\xe9"}}}\n',
+        b"not json\n",
+        b'[{"jsonrpc":"2.0","id":3,"method":"ping"}]\n',
+        b'{"jsonrpc":"2.0","id":4,"method":"ping"}\n',
+    ])
+    responses = _raw_server_session(["tool", "mcp", "--project", str(root)], root, payload)
+    assert [r.get("id") for r in responses] == [1, None, None, None, 4]
+    assert [r.get("error", {}).get("code") for r in responses] == [None, -32700, -32700, -32600, None]
+
+
+def test_editor_server_survives_malformed_input(tmp_path: Path) -> None:
+    root = _project(tmp_path, MCP_FILES)
+    payload = b"".join([
+        b'{"id":1,"method":"status","params":{}}\n',
+        b'{"id":2,"method":"search","params":{"query":"caf\xe9"}}\n',
+        b"not json\n",
+        b'{"id":3,"method":"status","params":{}}\n',
+        b'{"id":4,"method":"shutdown","params":{}}\n',
+    ])
+    responses = _raw_server_session(["tool", "editor-server", "--project", str(root)], root, payload)
+    assert [r.get("id") for r in responses] == [1, None, None, 3, 4]
+    assert responses[1]["error"]["code"] == responses[2]["error"]["code"] == -32700
+    assert responses[3]["result"]["backend"] == "rust"
+
+
+def test_project_root_rules_match_the_python_cli(tmp_path: Path) -> None:
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/a.py": "def foo():\n    return 1\n",
+        "app/main.py": "from pkg.a import foo\n\n\ndef main():\n    return foo()\n",
+    }
+    rust_root = _project(tmp_path / "rust" / "proj", files)
+    py_root = _project(tmp_path / "python" / "proj", files)
+    for root in (rust_root, py_root):
+        # A stray cache directory and an empty `.git` are not project markers.
+        (root / "pkg" / ".emend" / "cache").mkdir(parents=True)
+        (root / "pkg" / ".git").mkdir()
+    rust = _run(["edit", "rename", "pkg/a.py::foo", "bar", "--apply"], rust_root)
+    py = _py(["edit", "rename", "pkg/a.py::foo", "--to", "bar", "--apply"], py_root)
+    assert rust.returncode == 0, rust.stderr
+    assert py.returncode == 0, py.stderr
+    for rel in files:
+        assert (rust_root / rel).read_text(encoding="utf-8") == (py_root / rel).read_text(encoding="utf-8"), rel
+    assert "from pkg.a import bar" in (rust_root / "app/main.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("marker", ["tsconfig.json", ".emend/rules.yaml", ".git/HEAD", "Cargo.toml"])
+def test_project_root_markers(tmp_path: Path, marker: str) -> None:
+    root = tmp_path / "proj"
+    (root / "src" / "deep").mkdir(parents=True)
+    (root / "src" / "deep" / "m.py").write_text("x = 1\n", encoding="utf-8")
+    path = root / marker
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("rules: {}\n" if marker.endswith(".yaml") else "", encoding="utf-8")
+    res = _run(["tool", "index", "src/deep", "--json"], root)
+    assert res.returncode == 0, res.stderr
+    assert Path(json.loads(res.stdout)["project_root"]) == root.resolve()
