@@ -2054,20 +2054,49 @@ class TestExports:
 
 
 def _count_dead_code_queries(monkeypatch):
-    """Record, per namespace, how the unified query was asked to run."""
+    """Record, per namespace, the unified passes and the native scans scoped to it.
+
+    ``passes`` counts ``FactGraph.dead_code_unified`` calls.  ``scoped_queries``
+    counts every call that reaches the native fact database with a
+    ``namespace=``, whichever method it is: the per-language work the Python
+    side asks for.  (How many relations one such call scans is decided inside
+    ``emend_core`` and cannot be observed from here.)
+    """
     from collections import Counter
 
+    from emend import emend_core
     from emend.fact_graph import FactGraph
 
-    passes = Counter()
+    passes, scoped_queries = Counter(), Counter()
     unified = FactGraph.dead_code_unified
 
     def counted_unified(self, **options):
         passes[options["namespace"]] += 1
         return unified(self, **options)
 
+    native_fact_db = emend_core.PyFactDb
+
+    class CountingFactDb:
+        """Forwards everything to the native database, counting scoped calls."""
+
+        def __init__(self, *args, **kwargs):
+            self._native = native_fact_db(*args, **kwargs)
+
+        def __getattr__(self, name):
+            attribute = getattr(self._native, name)
+            if not callable(attribute):
+                return attribute
+
+            def call(*args, **kwargs):
+                if kwargs.get("namespace") is not None:
+                    scoped_queries[kwargs["namespace"]] += 1
+                return attribute(*args, **kwargs)
+
+            return call
+
     monkeypatch.setattr(FactGraph, "dead_code_unified", counted_unified)
-    return passes
+    monkeypatch.setattr(emend_core, "PyFactDb", CountingFactDb)
+    return passes, scoped_queries
 
 
 def test_dead_code_skips_work_that_cannot_change_the_answer(tmp_path, monkeypatch):
@@ -2090,7 +2119,7 @@ def test_dead_code_skips_work_that_cannot_change_the_answer(tmp_path, monkeypatc
         ),
         "site.css": "body { color: red; }\n",
     })
-    passes = _count_dead_code_queries(monkeypatch)
+    passes, scoped_queries = _count_dead_code_queries(monkeypatch)
 
     names = {item.name for item in find_dead_code(str(project), include_transitive=True)}
 
@@ -2099,3 +2128,8 @@ def test_dead_code_skips_work_that_cannot_change_the_answer(tmp_path, monkeypatc
     assert not {"helper", "kept"} & names
     # Python needed the second pass; CSS only ran the initial pass.
     assert passes == {"python": 2, "css": 1}
+    # Each pass is a single native query scoped to its language and nothing
+    # else is asked per language: one scan for CSS, two for Python.
+    assert scoped_queries["css"] == 1
+    assert scoped_queries["python"] == 2
+    assert set(scoped_queries) == {"css", "python"}
