@@ -71,29 +71,41 @@ def test_batched_fact_mutations_use_streaming_transaction():
     assert len(client.calls[0][0]["symbol"]) == 2
 
 
-def test_native_transaction_reports_commit_failure_and_releases_locks(tmp_path):
+@pytest.mark.parametrize("holder_begin", ["BEGIN", "BEGIN IMMEDIATE"])
+def test_native_transaction_reports_commit_failure_and_releases_locks(tmp_path, holder_begin):
+    """A write that cannot finish leaves nothing behind on the handle.
+
+    A reader in another process (``BEGIN``) lets the write run and refuses its
+    ``COMMIT``; a writer (``BEGIN IMMEDIATE``) refuses it at ``BEGIN``.  Either
+    way the rows are gone, the ids interned for them are forgotten, and the
+    next write starts a transaction of its own.
+    """
     import subprocess
     import sys
     from emend.emend_core import PyFactDb
 
     path = str(tmp_path / "facts.db")
     db = PyFactDb(path, busy_timeout_ms=50)
-    # A separate process holds a write lock so our transaction fails cleanly.
+    stored = "?[qn] := *symbol[qn, _, _, _, _, _, _]"
+    # A separate process also avoids mixing Python's and Rust's SQLite builds.
     with subprocess.Popen(
         [sys.executable, "-c", "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); "
-         "db.execute('BEGIN IMMEDIATE'); db.execute('SELECT * FROM symbol').fetchall(); "
+         f"db.execute({holder_begin!r}); db.execute('SELECT * FROM symbol').fetchall(); "
          "print('ready', flush=True); sys.stdin.read()", path],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     ) as holder:
         try:
             assert holder.stdout.readline() == "ready\n"
             with pytest.raises(RuntimeError, match="locked|busy"):
-                db.put_relations({"entry_point_name": [["blocked"]]})
+                db.put_relations(
+                    {"symbol": [["m.blocked", "new.py", "blocked", "function", 1, 1, ""]]}
+                )
         finally:
             holder.communicate(timeout=5)
-    assert db.run("?[name] := *entry_point_name[name]")["rows"] == []
-    db.put_relations({"entry_point_name": [["after"]]})
-    assert db.run("?[name] := *entry_point_name[name]")["rows"] == [["after"]]
+    assert db.run(stored)["rows"] == []
+    assert db.intern_ids(["m.blocked", "new.py"]) == [-1, -1]
+    db.put_relations({"symbol": [["m.after", "new.py", "after", "function", 2, 2, ""]]})
+    assert db.run(stored)["rows"] == [["m.after"]]
     db.close()
 
 

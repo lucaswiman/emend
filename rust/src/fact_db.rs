@@ -460,6 +460,31 @@ impl FactDbInner {
         self.dict.ensure_loaded(conn)
     }
 
+    /// End a write transaction: commit when `outcome` is `Ok`, else undo it.
+    ///
+    /// A `COMMIT` that fails (another connection still holds a read lock)
+    /// leaves the transaction open, so it is rolled back like a failed body.
+    /// Either failure also forgets the ids interned for the transaction
+    /// (`pending`): they were never stored, and the next write must be able
+    /// to begin a transaction of its own.
+    fn finish_tx<T>(
+        &mut self,
+        outcome: Result<T, String>,
+        pending: &[(i64, String)],
+    ) -> Result<T, String> {
+        let outcome = outcome.and_then(|value| {
+            self.conn()?.execute("COMMIT").map_err(|e| e.to_string())?;
+            Ok(value)
+        });
+        if outcome.is_err() {
+            self.dict.rollback_intern(pending);
+            if let Ok(conn) = self.conn() {
+                let _ = conn.execute("ROLLBACK");
+            }
+        }
+        outcome
+    }
+
     fn flush_intern(&self, pending: &[(i64, String)]) -> Result<(), String> {
         if pending.is_empty() {
             return Ok(());
@@ -2534,18 +2559,11 @@ impl PyFactDb {
                 Ok(())
             })();
 
-            match res {
-                Ok(()) => {
-                    inner.conn()?.execute("COMMIT").map_err(|e| e.to_string())?;
+            if let Err(err) = inner.finish_tx(res, &new_interns) {
+                if bulk_cold {
+                    let _ = inner.conn().and_then(|c| c.execute("PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;").map_err(|e| e.to_string()));
                 }
-                Err(err) => {
-                    inner.dict.rollback_intern(&new_interns);
-                    let _ = inner.conn().and_then(|c| c.execute("ROLLBACK").map_err(|e| e.to_string()));
-                    if bulk_cold {
-                        let _ = inner.conn().and_then(|c| c.execute("PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;").map_err(|e| e.to_string()));
-                    }
-                    return Err(err);
-                }
+                return Err(err);
             }
 
             if bulk_cold {
@@ -2569,13 +2587,7 @@ impl PyFactDb {
             inner.ensure_writable()?;
             inner.conn()?.execute("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
             let res = inner.remove_files_in_tx(&stored_paths);
-            match res {
-                Ok(()) => inner.conn()?.execute("COMMIT").map_err(|e| e.to_string()),
-                Err(e) => {
-                    let _ = inner.conn().and_then(|c| c.execute("ROLLBACK").map_err(|e2| e2.to_string()));
-                    Err(e)
-                }
-            }
+            inner.finish_tx(res, &[])
         })
         .map_err(runtime_err)
     }
@@ -2640,14 +2652,7 @@ impl PyFactDb {
                 inner.flush_intern(&new_interns)?;
                 Ok(())
             })();
-            match res {
-                Ok(()) => inner.conn()?.execute("COMMIT").map_err(|e| e.to_string()),
-                Err(e) => {
-                    inner.dict.rollback_intern(&new_interns);
-                    let _ = inner.conn().and_then(|c| c.execute("ROLLBACK").map_err(|e2| e2.to_string()));
-                    Err(e)
-                }
-            }
+            inner.finish_tx(res, &new_interns)
         })
         .map_err(|msg| {
             if let Some(rest) = msg.strip_prefix("TYPE:") {
@@ -2664,9 +2669,9 @@ impl PyFactDb {
             inner.ensure_writable()?;
             inner.ensure_dict()?;
             inner.conn()?.execute("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+            let mut new_interns = Vec::new();
             let res: Result<(), String> = (|| {
                 inner.conn()?.execute("DELETE FROM type_binding").map_err(|e| e.to_string())?;
-                let mut new_interns = Vec::new();
                 {
                     let FactDbInner { conn, dict, .. } = &mut *inner;
                     let conn = conn.as_ref().ok_or("closed")?;
@@ -2688,13 +2693,7 @@ impl PyFactDb {
                 inner.flush_intern(&new_interns)?;
                 Ok(())
             })();
-            match res {
-                Ok(()) => inner.conn()?.execute("COMMIT").map_err(|e| e.to_string()),
-                Err(e) => {
-                    let _ = inner.conn().and_then(|c| c.execute("ROLLBACK").map_err(|e2| e2.to_string()));
-                    Err(e)
-                }
-            }
+            inner.finish_tx(res, &new_interns)
         })
         .map_err(runtime_err)
     }
@@ -2780,7 +2779,7 @@ impl PyFactDb {
         let sid = snapshot_id.to_owned();
         let cid = analysis_context_id.to_owned();
         py.detach(|| {
-            let inner = self.inner.lock().map_err(|e| e.to_string())?;
+            let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
             inner.ensure_writable()?;
             let conn = inner.conn()?;
             conn.execute("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
@@ -2819,13 +2818,7 @@ impl PyFactDb {
                 }
                 Ok(())
             })();
-            match res {
-                Ok(()) => conn.execute("COMMIT").map_err(|e| e.to_string()),
-                Err(e) => {
-                    let _ = conn.execute("ROLLBACK");
-                    Err(e)
-                }
-            }
+            inner.finish_tx(res, &[])
         })
         .map_err(runtime_err)
     }
