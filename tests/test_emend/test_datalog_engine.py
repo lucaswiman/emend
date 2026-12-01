@@ -673,3 +673,58 @@ class TestGenerators:
 
     def test_or_with_a_generator(self, db):
         assert rows(db, "v[a] <- [[1], [2]]\n?[a] := v[a], a in [1] or a == 2") == [[1], [2]]
+
+
+class TestFunctions:
+    def test_regex_matches(self, db):
+        row, = rows(db, "?[a, b, c] := a = regex_matches('abc', 'b'), "
+                        "b = regex_matches('abc', '^b'), c = regex_matches('abc', '^a.c$')")
+        assert row == [True, False, True]
+
+    def test_regex_matches_as_a_filter(self, db):
+        query = 'v[n] <- [["test_one"], ["helper"], ["test_2"]]\n?[n] := v[n], regex_matches(n, "^test_' + BS + 'd+$")'
+        assert rows(db, query) == [["test_2"]]
+
+    def test_regex_errors_are_rejected(self, db):
+        rejected(db, "?[a] := a = regex_matches('abc', '(')", match="regex|regular")
+        rejected(db, "v[a] <- [[1]]\n?[a] := v[a], regex_matches(a, '^p')")
+
+    def test_type_predicates(self, db):
+        row, = rows(db, "?[a, b, c, d, e, f] := a = is_null(null), b = is_null(1), c = is_string('a'), "
+                        "d = is_int(1), e = is_float(1), f = is_list([1])")
+        assert row == [True, False, True, True, False, True]
+
+    def test_coalesce_and_if(self, db):
+        assert rows(db, "?[a, b, c] := a = coalesce(null, 1), b = if(true, 1, 2), c = if(1 > 2, 1, 2)") == [[1, 1, 2]]
+
+    def test_is_in(self, db):
+        assert rows(db, "?[a, b] := a = is_in(1, [1, 2]), b = is_in(3, [1, 2])") == [[True, False]]
+        rejected(db, "?[a] := a = is_in(1, 5)")
+
+    def test_expressions_in_inline_rows(self, db):
+        assert rows(db, "?[a] <- [[1 + 1], [lowercase('A')]]") == [[2], ["a"]]
+
+
+class TestOptions:
+    V = "v[a, b] <- [[1, 2], [2, 1], [3, 1]]\n"
+
+    def test_order_limit_offset(self, db):
+        assert rows(db, self.V + "?[a, b] := v[a, b] :order -b, a") == [[1, 2], [2, 1], [3, 1]]
+        assert rows(db, self.V + "?[a, b] := v[a, b] :sort +b, -a") == [[3, 1], [2, 1], [1, 2]]
+        assert rows(db, self.V + "?[a] := v[a, _] :limit 1 :offset 1 :order -a") == [[2]]
+        assert rows(db, self.V + "?[a] := v[a, _] :limit 2") == [[1], [2]]
+
+    def test_assert(self, db):
+        assert rows(db, self.V + "?[a] := v[a, _] :assert some") == [[1], [2], [3]]
+        assert rows(db, self.V + "?[a] := v[a, _], a > 5 :assert none") == []
+        rejected(db, self.V + "?[a] := v[a, _] :assert none", match="assert")
+        rejected(db, self.V + "?[a] := v[a, _], a > 5 :assert some", match="assert")
+
+    def test_timeout_is_accepted(self, db):
+        assert rows(db, self.V + "?[a] := v[a, _] :timeout 5") == [[1], [2], [3]]
+
+    def test_timeout_stops_a_runaway_query(self, db):
+        started = time.monotonic()
+        rejected(db, "n[x] := x = 0\nn[x] := n[y], x = y + 1\n?[count(x)] := n[x]\n:timeout 0.3",
+                 match="tim")
+        assert time.monotonic() - started < 20

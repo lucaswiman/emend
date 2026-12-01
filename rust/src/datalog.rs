@@ -913,6 +913,10 @@ struct Program {
     order_by: Vec<(String, bool)>,
     limit: Option<usize>,
     offset: Option<usize>,
+    /// `:timeout seconds`
+    timeout: Option<f64>,
+    /// `:assert some` (true) or `:assert none` (false)
+    assertion: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -953,6 +957,12 @@ fn deeper(depth: usize) -> Result<usize, String> {
         ));
     }
     Ok(depth + 1)
+}
+
+/// An option that is not a sort key or a row range.
+enum QueryOption {
+    Timeout(f64),
+    Assert(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -1051,6 +1061,8 @@ impl Parser {
                         order_by: Vec::new(),
                         limit: None,
                         offset: None,
+                        timeout: None,
+                        assertion: None,
                     });
                 }
                 return Err(format!("unsupported system command ::{cmd}"));
@@ -1063,12 +1075,18 @@ impl Parser {
         let mut order_by = Vec::new();
         let mut limit = None;
         let mut offset = None;
+        let mut timeout = None;
+        let mut assertion = None;
 
         loop {
             match self.peek() {
                 Tok::Eof => break,
                 Tok::Colon => {
-                    self.parse_directive(read_only, &mut order_by, &mut limit, &mut offset)?;
+                    match self.parse_directive(read_only, &mut order_by, &mut limit, &mut offset)? {
+                        Some(QueryOption::Timeout(seconds)) => timeout = Some(seconds),
+                        Some(QueryOption::Assert(some)) => assertion = Some(some),
+                        None => {}
+                    }
                 }
                 Tok::Question | Tok::Ident(_) => {
                     let name = match self.next() {
@@ -1116,6 +1134,8 @@ impl Parser {
             order_by,
             limit,
             offset,
+            timeout,
+            assertion,
         })
     }
 
@@ -1130,7 +1150,7 @@ impl Parser {
         order_by: &mut Vec<(String, bool)>,
         limit: &mut Option<usize>,
         offset: &mut Option<usize>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<QueryOption>, String> {
         self.expect(&Tok::Colon)?;
         let Tok::Ident(kw) = self.next() else {
             return Err("expected directive name after ':'".into());
@@ -1177,6 +1197,25 @@ impl Parser {
                 };
                 *offset = Some(n.max(0) as usize);
             }
+            // `:timeout seconds`: stop the query with an error after that long.
+            "timeout" => {
+                let seconds = match self.next() {
+                    Tok::Int(n) => n as f64,
+                    Tok::Float(f) => f,
+                    _ => return Err("expected a number of seconds after :timeout".into()),
+                };
+                // Zero means no limit, as in CozoScript.
+                let limited = seconds > 0.0 && seconds.is_finite() && seconds < 1e9;
+                return Ok(limited.then_some(QueryOption::Timeout(seconds)));
+            }
+            // `:assert none` / `:assert some`: fail unless the result is empty / not empty.
+            "assert" => {
+                return match self.next() {
+                    Tok::Ident(word) if word == "none" => Ok(Some(QueryOption::Assert(false))),
+                    Tok::Ident(word) if word == "some" => Ok(Some(QueryOption::Assert(true))),
+                    _ => Err("expected `none` or `some` after :assert".into()),
+                };
+            }
             "put" | "rm" | "replace" | "create" | "remove" | "update" | "insert" | "delete"
             | "ensure" | "ensure_not" => {
                 return Err(if read_only {
@@ -1189,7 +1228,7 @@ impl Parser {
                 return Err(format!("unsupported Datalog directive :{other}"));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn parse_head_cols(&mut self) -> Result<Vec<HeadCol>, String> {
@@ -1238,7 +1277,7 @@ impl Parser {
                     self.expect(&Tok::LBracket)?;
                     let mut row = Vec::new();
                     while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
-                        row.push(self.parse_literal()?);
+                        row.push(self.parse_expr()?);
                         if matches!(self.peek(), Tok::Comma) {
                             self.next();
                         } else {
@@ -1257,40 +1296,6 @@ impl Parser {
                 Ok(InlineSource::Rows(rows))
             }
             other => Err(format!("expected '[' or '$param' after '<-', got {other:?}")),
-        }
-    }
-
-    fn parse_literal(&mut self) -> Result<Expr, String> {
-        match self.next() {
-            Tok::Str(s) => Ok(Expr::Lit(DValue::Str(s))),
-            Tok::Int(n) => Ok(Expr::Lit(DValue::Int(n))),
-            Tok::Float(f) => Ok(Expr::Lit(DValue::Float(f))),
-            Tok::Param(p) => Ok(Expr::Param(p)),
-            Tok::Minus => match self.next() {
-                Tok::Int(n) => Ok(Expr::Lit(DValue::Int(-n))),
-                Tok::Float(f) => Ok(Expr::Lit(DValue::Float(-f))),
-                other => Err(format!("expected number after '-', got {other:?}")),
-            },
-            Tok::Ident(s) => match s.as_str() {
-                "true" => Ok(Expr::Lit(DValue::Bool(true))),
-                "false" => Ok(Expr::Lit(DValue::Bool(false))),
-                "null" => Ok(Expr::Lit(DValue::Null)),
-                other => Err(format!("unexpected identifier {other:?} in inline literal")),
-            },
-            Tok::LBracket => {
-                let mut items = Vec::new();
-                while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
-                    items.push(self.nested(|parser| parser.parse_literal())?);
-                    if matches!(self.peek(), Tok::Comma) {
-                        self.next();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect(&Tok::RBracket)?;
-                Ok(Expr::List(items))
-            }
-            other => Err(format!("expected literal, got {other:?}")),
         }
     }
 
@@ -1639,10 +1644,48 @@ impl Parser {
 // Expression evaluator
 // ---------------------------------------------------------------------------
 
+/// What evaluation needs besides the rows: the query's parameters, when it
+/// has to stop, and the regular expressions compiled so far.
+struct Context<'a> {
+    params: &'a FxHashMap<String, DValue>,
+    /// When the query times out, and the `:timeout` it was given.
+    deadline: Option<(std::time::Instant, f64)>,
+    regexes: std::cell::RefCell<FxHashMap<String, regex::Regex>>,
+}
+
+/// The most compiled patterns kept; a query that computes its patterns from
+/// data compiles the rest each time.
+const MAX_CACHED_REGEXES: usize = 256;
+
+impl Context<'_> {
+    fn check_deadline(&self) -> Result<(), String> {
+        match self.deadline {
+            Some((deadline, seconds)) if std::time::Instant::now() >= deadline => Err(format!(
+                "the query timed out: it ran longer than its `:timeout {seconds}` seconds"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn regex_matches(&self, text: &str, pattern: &str) -> Result<bool, String> {
+        if let Some(regex) = self.regexes.borrow().get(pattern) {
+            return Ok(regex.is_match(text));
+        }
+        let regex = regex::Regex::new(pattern)
+            .map_err(|error| format!("invalid regular expression {pattern:?}: {error}"))?;
+        let matched = regex.is_match(text);
+        let mut cache = self.regexes.borrow_mut();
+        if cache.len() < MAX_CACHED_REGEXES {
+            cache.insert(pattern.to_owned(), regex);
+        }
+        Ok(matched)
+    }
+}
+
 fn eval_expr(
     expr: &Expr,
     env: &FxHashMap<String, DValue>,
-    params: &FxHashMap<String, DValue>,
+    ctx: &Context<'_>,
 ) -> Result<DValue, String> {
     match expr {
         Expr::Lit(v) => Ok(v.clone()),
@@ -1650,22 +1693,23 @@ fn eval_expr(
             .get(name)
             .cloned()
             .ok_or_else(|| format!("unbound variable {name:?} in Datalog expression")),
-        Expr::Param(name) => params
+        Expr::Param(name) => ctx
+            .params
             .get(name)
             .cloned()
             .ok_or_else(|| format!("missing parameter ${name} in Datalog query")),
         Expr::List(items) => {
             let vals = items
                 .iter()
-                .map(|e| eval_expr(e, env, params))
+                .map(|e| eval_expr(e, env, ctx))
                 .collect::<Result<Vec<_>, _>>()?;
             checked_list(vals)
         }
         Expr::Not(inner) => {
-            let value = eval_expr(inner, env, params)?;
+            let value = eval_expr(inner, env, ctx)?;
             Ok(DValue::Bool(!expect_bool(&value, "'negate' (`!`)")?))
         }
-        Expr::Neg(inner) => match eval_expr(inner, env, params)? {
+        Expr::Neg(inner) => match eval_expr(inner, env, ctx)? {
             DValue::Int(i) => Ok(DValue::Int(i.wrapping_neg())),
             DValue::Float(f) => Ok(DValue::Float(-f)),
             other => Err(format!(
@@ -1678,20 +1722,20 @@ fn eval_expr(
         Expr::And(items) => {
             let mut all = true;
             for item in items {
-                all &= expect_bool(&eval_expr(item, env, params)?, "'and' (`&&`)")?;
+                all &= expect_bool(&eval_expr(item, env, ctx)?, "'and' (`&&`)")?;
             }
             Ok(DValue::Bool(all))
         }
         Expr::Or(items) => {
             let mut any = false;
             for item in items {
-                any |= expect_bool(&eval_expr(item, env, params)?, "'or' (`||`)")?;
+                any |= expect_bool(&eval_expr(item, env, ctx)?, "'or' (`||`)")?;
             }
             Ok(DValue::Bool(any))
         }
         Expr::Bin { op, left, right } => {
-            let l = eval_expr(left, env, params)?;
-            let r = eval_expr(right, env, params)?;
+            let l = eval_expr(left, env, ctx)?;
+            let r = eval_expr(right, env, ctx)?;
             Ok(match op {
                 BinOp::Eq => DValue::Bool(values_equal(&l, &r)),
                 BinOp::Ne => DValue::Bool(!values_equal(&l, &r)),
@@ -1726,12 +1770,22 @@ fn eval_expr(
                 BinOp::Concat => concatenate("`++`", vec![l, r])?,
             })
         }
+        // `if` evaluates only the branch it takes, so that a guard such as
+        // `if(is_string(x), length(x), 0)` works.
+        Expr::Call { func, args } if func == "if" => {
+            let condition = eval_expr(&args[0], env, ctx)?;
+            if expect_bool(&condition, "the condition of 'if'")? {
+                eval_expr(&args[1], env, ctx)
+            } else {
+                eval_expr(&args[2], env, ctx)
+            }
+        }
         Expr::Call { func, args } => {
             let vals = args
                 .iter()
-                .map(|a| eval_expr(a, env, params))
+                .map(|a| eval_expr(a, env, ctx))
                 .collect::<Result<Vec<_>, _>>()?;
-            call_function(func, vals)
+            call_function(func, vals, ctx)
         }
     }
 }
@@ -1893,8 +1947,24 @@ fn value_text(value: &DValue, nested: bool) -> String {
 /// Apply a function from [`function_arity`]; the argument count is checked
 /// when the query is planned.  Functions are strict about types: applied to
 /// the wrong type they are an error, not `false` or an empty string.
-fn call_function(func: &str, vals: Vec<DValue>) -> Result<DValue, String> {
+fn call_function(func: &str, vals: Vec<DValue>, ctx: &Context<'_>) -> Result<DValue, String> {
     match func {
+        // The pattern may match anywhere in the text; anchor it with ^ and $.
+        "regex_matches" => Ok(DValue::Bool(ctx.regex_matches(
+            expect_str(&vals[0], func)?,
+            expect_str(&vals[1], func)?,
+        )?)),
+        "is_null" => Ok(DValue::Bool(matches!(vals[0], DValue::Null))),
+        "is_int" => Ok(DValue::Bool(matches!(vals[0], DValue::Int(_)))),
+        "is_float" => Ok(DValue::Bool(matches!(vals[0], DValue::Float(_)))),
+        "is_num" => Ok(DValue::Bool(as_number(&vals[0]).is_some())),
+        "is_string" => Ok(DValue::Bool(matches!(vals[0], DValue::Str(_)))),
+        "is_list" => Ok(DValue::Bool(matches!(vals[0], DValue::List(_)))),
+        "is_bytes" => Ok(DValue::Bool(matches!(vals[0], DValue::Bytes(_)))),
+        "coalesce" => Ok(vals
+            .into_iter()
+            .find(|value| !matches!(value, DValue::Null))
+            .unwrap_or(DValue::Null)),
         "starts_with" => Ok(DValue::Bool(
             expect_str(&vals[0], func)?.starts_with(expect_str(&vals[1], func)?),
         )),
@@ -2030,9 +2100,13 @@ fn check_definitions(program: &Program) -> Result<(), String> {
 /// The functions an expression may call: name to (fewest, most) arguments.
 fn function_arity(name: &str) -> Option<(usize, usize)> {
     Some(match name {
-        "starts_with" | "ends_with" | "str_includes" | "is_in" => (2, 2),
+        "starts_with" | "ends_with" | "str_includes" | "is_in" | "regex_matches" => (2, 2),
         "lowercase" | "uppercase" | "length" | "to_string" => (1, 1),
-        "concat" | "max" | "min" => (1, usize::MAX),
+        "is_null" | "is_int" | "is_float" | "is_num" | "is_string" | "is_list" | "is_bytes" => {
+            (1, 1)
+        }
+        "concat" | "max" | "min" | "coalesce" => (1, usize::MAX),
+        "if" => (3, 3),
         _ => return None,
     })
 }
@@ -2126,8 +2200,11 @@ fn check_program(
         match &inline.source {
             InlineSource::Param(name) => check_param(name, params)?,
             InlineSource::Rows(rows) => {
+                // A row is made of constants: there is nothing to bind a variable.
+                let nothing_bound = FxHashSet::default();
                 for cell in rows.iter().flatten() {
                     check_expr(cell, params)?;
+                    check_all_bound(cell, &nothing_bound, "a row", &inline.name)?;
                 }
             }
         }
@@ -2248,6 +2325,13 @@ fn evaluate(
 
     check_definitions(&program)?;
     check_program(db, &program, params)?;
+    let ctx = Context {
+        params,
+        deadline: program.timeout.map(|seconds| {
+            (std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds), seconds)
+        }),
+        regexes: std::cell::RefCell::default(),
+    };
 
     // Materialized derived & inline relations
     let mut relations: FxHashMap<String, FxHashSet<Vec<DValue>>> = FxHashMap::default();
@@ -2272,7 +2356,7 @@ fn evaluate(
                     }
                     let evaluated: Vec<DValue> = row
                         .iter()
-                        .map(|expr| eval_expr(expr, &empty_env, params))
+                        .map(|expr| eval_expr(expr, &empty_env, &ctx))
                         .collect::<Result<_, _>>()?;
                     entry.insert(evaluated);
                 }
@@ -2322,6 +2406,7 @@ fn evaluate(
         loop {
             let mut any_added = false;
             for pred in &preds {
+                ctx.check_deadline()?;
                 let Some(pred_rules) = rules_by_pred.get(pred) else {
                     continue;
                 };
@@ -2332,7 +2417,7 @@ fn evaluate(
                     // Collect all raw bindings across all rules for this predicate
                     let mut all_envs: Vec<(&Rule, FxHashMap<String, DValue>)> = Vec::new();
                     for rule in pred_rules {
-                        let envs = eval_rule_body(db, &rule.body, &relations, params)?;
+                        let envs = eval_rule_body(db, &rule.body, &relations, &ctx)?;
                         for env in envs {
                             all_envs.push((rule, env));
                         }
@@ -2347,7 +2432,7 @@ fn evaluate(
                 } else {
                     let mut additions: Vec<Vec<DValue>> = Vec::new();
                     for rule in pred_rules {
-                        let envs = eval_rule_body(db, &rule.body, &relations, params)?;
+                        let envs = eval_rule_body(db, &rule.body, &relations, &ctx)?;
                         for env in envs {
                             let mut row = Vec::with_capacity(rule.head.len());
                             for col in &rule.head {
@@ -2420,6 +2505,22 @@ fn evaluate(
             }
         }
         rows.sort_unstable();
+    }
+
+    match program.assertion {
+        Some(false) if !rows.is_empty() => {
+            return Err(format!(
+                "assertion failed: the query is asserted to return no result (:assert none), \
+                 but returned {} row(s)",
+                rows.len()
+            ));
+        }
+        Some(true) if rows.is_empty() => {
+            return Err("assertion failed: the query is asserted to return some results \
+                        (:assert some), but returned none"
+                .into());
+        }
+        _ => {}
     }
 
     if let Some(off) = program.offset {
@@ -2636,8 +2737,9 @@ fn eval_rule_body(
     db: &mut FactDbInner,
     body: &[BodyItem],
     relations: &FxHashMap<String, FxHashSet<Vec<DValue>>>,
-    params: &FxHashMap<String, DValue>,
+    ctx: &Context<'_>,
 ) -> Result<Vec<FxHashMap<String, DValue>>, String> {
+    let params = ctx.params;
     // Schedule body items: a positive atom can always run; a condition, a
     // unification, a `var in list` and a negation run once the variables they
     // read are bound.
@@ -2710,6 +2812,7 @@ fn eval_rule_body(
         // Nothing is ready only if a variable is never bound, which planning
         // rejects; run the first item so that it reports the variable.
         let pos = pick_pos.unwrap_or(0);
+        ctx.check_deadline()?;
         let item_idx = remaining.remove(pos);
         let item = &body[item_idx];
 
@@ -2717,7 +2820,7 @@ fn eval_rule_body(
             BodyItem::Filter(expr) => {
                 let mut next_envs = Vec::new();
                 for env in envs {
-                    match eval_expr(expr, &env, params)? {
+                    match eval_expr(expr, &env, ctx)? {
                         DValue::Bool(true) => next_envs.push(env),
                         DValue::Bool(false) => {}
                         other => {
@@ -2734,7 +2837,7 @@ fn eval_rule_body(
             BodyItem::Bind { var, expr } => {
                 let mut next_envs = Vec::with_capacity(envs.len());
                 for mut env in envs {
-                    let val = eval_expr(expr, &env, params)?;
+                    let val = eval_expr(expr, &env, ctx)?;
                     if let Some(existing) = env.get(var) {
                         // A bound variable is compared, as `==` compares.
                         if !values_equal(existing, &val) {
@@ -2751,7 +2854,7 @@ fn eval_rule_body(
             BodyItem::Each { var, expr } => {
                 let mut next_envs = Vec::with_capacity(envs.len());
                 for env in envs {
-                    let DValue::List(items) = eval_expr(expr, &env, params)? else {
+                    let DValue::List(items) = eval_expr(expr, &env, ctx)? else {
                         return Err(format!(
                             "Invalid spread unification: the right side of `{var} in ...` \
                              has to be a list"
