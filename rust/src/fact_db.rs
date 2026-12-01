@@ -5182,25 +5182,13 @@ impl NativeFactDb {
             Ok(())
         })();
 
-        match res {
-            Ok(()) => {
-                self.inner
-                    .conn()?
-                    .execute("COMMIT")
-                    .map_err(|e| e.to_string())?;
-                self.inner
-                    .conn()?
-                    .execute(SCHEMA_INDEXES)
-                    .map_err(|e| e.to_string())?;
-                let _ = self.inner.conn()?.execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-                Ok(indexed)
-            }
-            Err(err) => {
-                self.inner.dict.rollback_intern(&new_interns);
-                let _ = self.inner.conn().and_then(|c| c.execute("ROLLBACK").map_err(|e| e.to_string()));
-                Err(err)
-            }
-        }
+        self.inner.finish_tx(res, &new_interns)?;
+        self.inner
+            .conn()?
+            .execute(SCHEMA_INDEXES)
+            .map_err(|e| e.to_string())?;
+        let _ = self.inner.conn()?.execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        Ok(indexed)
     }
 
     pub fn symbol_count(&mut self) -> Result<i64, String> {
