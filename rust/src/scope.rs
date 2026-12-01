@@ -4629,6 +4629,8 @@ impl ScopeResolver {
             if reference.qn.name != target {
                 continue;
             }
+            // Aggregate references end at their final name token. Never infer
+            // token boundaries from a textual suffix (aliases can share it).
             let Some(token) = tree.root_node().descendant_for_byte_range(
                 reference.end_byte.saturating_sub(1),
                 reference.end_byte,
@@ -4684,8 +4686,10 @@ impl ScopeResolver {
             let expected = mapped(&reference.qn.name);
             if !references.contains(&(offset as usize, expected.as_str())) {
                 return Err(format!(
-                    "Rename would change reference binding for {}",
-                    reference.qn.name
+                    "Rename would change binding at {}:{} ({})",
+                    path.display(),
+                    reference.line,
+                    reference.lexical_qn,
                 ));
             }
         }

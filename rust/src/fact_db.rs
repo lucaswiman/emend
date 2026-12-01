@@ -5010,6 +5010,8 @@ impl NativeFactDb {
             }
             match std::fs::read(file) {
                 Ok(bytes) if native_content_hash(&bytes) == *hash => {}
+                // Unreadable when the facts were built and still unreadable.
+                Err(_) if hash.is_empty() => {}
                 _ => return Ok(false),
             }
         }

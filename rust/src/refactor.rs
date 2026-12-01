@@ -1362,7 +1362,7 @@ pub fn rename_symbol_in_project_rs(
         r.index_file(&f, &content, &ftree);
         let updated = r
             .rename_symbol_content_rs(&f, &content, &target_qn, new_name)
-            .map_err(|e| format!("{e} (in {}); nothing written", f.display()))?;
+            .map_err(|e| format!("{e}; rename aborted, nothing written"))?;
         if updated == content {
             continue;
         }
