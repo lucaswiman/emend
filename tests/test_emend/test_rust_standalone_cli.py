@@ -10,12 +10,26 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-RUST_BIN = REPO_ROOT / "rust" / "target" / "release" / "emend"
+# `make test` / `make test-ci` build this binary (`make rust-bin`) before pytest.
+RUST_BIN = Path(os.environ.get("EMEND_RUST_BIN") or REPO_ROOT / "rust" / "target" / "release" / "emend")
+SKIP_ENV = "EMEND_SKIP_RUST_CLI_TESTS"
 
+# A missing binary is a failure, not a skip: a skip here once hid every test in
+# this file from CI. Opt out explicitly (e.g. on a machine without cargo).
 pytestmark = pytest.mark.skipif(
-    not RUST_BIN.is_file(),
-    reason="Standalone Rust binary not built (run cargo build --release --no-default-features --features cli --bin emend)",
+    bool(os.environ.get(SKIP_ENV)),
+    reason=f"{SKIP_ENV} is set",
 )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _require_rust_binary() -> None:
+    if not RUST_BIN.is_file():
+        pytest.fail(
+            f"Standalone Rust binary not found at {RUST_BIN}. Build it with `make rust-bin` "
+            f"(or set {SKIP_ENV}=1 to skip these tests).",
+            pytrace=False,
+        )
 
 
 def _run(args: list[str], cwd: Path, input_text: str | None = None) -> subprocess.CompletedProcess[str]:

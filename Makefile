@@ -3,9 +3,11 @@ PYTHON_VERSION ?= 3.14t
 PYTHON := $(VENV)/bin/python
 TESTS ?=
 
-.PHONY: venv test test-ci test-mcp test-package deadcode docs docs-html benchmark clean
+.PHONY: venv rust-bin test test-ci test-mcp test-package deadcode docs docs-html benchmark clean
 
-RUST_SOURCES := $(wildcard rust/src/*.rs)
+RUST_SOURCES := $(wildcard rust/src/*.rs) $(wildcard rust/src/bin/*.rs)
+# Standalone zero-Python binary (see rust/src/bin/emend.rs).
+RUST_BIN := rust/target/release/emend
 LANGUAGE_CONFIGS := $(wildcard src/emend/languages/*/config.toml)
 
 # Use local caches for sandboxed environments
@@ -27,13 +29,22 @@ $(VENV)/lib/emend_core: Makefile pyproject.toml $(RUST_SOURCES) $(LANGUAGE_CONFI
 
 venv: $(VENV)/lib/emend_core
 
-test: $(VENV)/bin/activate $(VENV)/lib/emend_core
+# The standalone binary is a separate cargo feature set (`cli`, no PyO3), so
+# the extension build above never compiles it. Build it here so that
+# tests/test_emend/test_rust_standalone_cli.py runs against current sources.
+$(RUST_BIN): Makefile $(RUST_SOURCES) $(LANGUAGE_CONFIGS) rust/Cargo.toml
+	cargo build --manifest-path rust/Cargo.toml --release --no-default-features --features cli --bin emend
+	@touch $@
+
+rust-bin: $(RUST_BIN)
+
+test: $(VENV)/bin/activate $(VENV)/lib/emend_core $(RUST_BIN)
 	cargo test --manifest-path rust/Cargo.toml
 	$(VENV)/bin/pytest --tb=short $(if $(TESTS),$(TESTS),tests/)
 
 
 
-test-ci: $(VENV)/bin/activate $(VENV)/lib/emend_core
+test-ci: $(VENV)/bin/activate $(VENV)/lib/emend_core $(RUST_BIN)
 	cargo test --manifest-path rust/Cargo.toml
 	$(VENV)/bin/pytest -n 8 --tb=short $(if $(TESTS),$(TESTS),tests/)
 
