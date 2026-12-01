@@ -2304,6 +2304,94 @@ fn check_program(
     Ok(())
 }
 
+/// The columns of a stored relation that hold interned ids: every file path
+/// and every qualified name.  (The dictionary relations `intern` and
+/// `interned` hold the ids themselves and are not listed.)
+fn id_columns(relation: &str) -> &'static [&'static str] {
+    match relation {
+        "symbol" => &["qualified_name", "file_path", "parent"],
+        "search_symbol" => &["file_path", "module_qualified_name", "parent"],
+        "call" | "call_by_callee" | "call_by_file" => {
+            &["caller_qn", "callee_qn", "file_path", "func_qn"]
+        }
+        "reference" => &["symbol_qn", "file_path", "func_qn"],
+        "ref_by_block" => &["file_path", "func_qn", "symbol_qn"],
+        "module_level_ref" | "type_binding" | "decorator_on" => &["symbol_qn", "file_path"],
+        "trace_flow" | "cfg_edge" | "def_use" | "method_call" | "cfg_block"
+        | "noncall_private_member_ref" | "reachable_block" => &["file_path", "func_qn"],
+        "func_summary" => &["func_qn", "file_path"],
+        "exported_symbol" => &["file_path", "qualified_name"],
+        "flow_blob" | "source_loc" | "file_namespace" => &["file_path"],
+        "import" => &["importing_file"],
+        _ => &[],
+    }
+}
+
+/// The id a text is stored under: the empty text is the default id, and a
+/// text the database has never seen gets -1, which no row holds.
+fn interned_id(db: &mut FactDbInner, text: &str) -> Result<i64, String> {
+    if text.is_empty() {
+        return Ok(ID_BASE);
+    }
+    let found = db.scan_relation("intern", &[(0, DValue::Str(text.to_owned()))])?;
+    Ok(match found.first().and_then(|row| row.get(1)) {
+        Some(DValue::Int(id)) => *id,
+        _ => -1,
+    })
+}
+
+/// Write the id for a string literal that sits in an id column of a stored
+/// relation, so that `*call["pkg.mod.func", callee, ...]` and
+/// `*symbol{file_path: "src/app.py"}` work as they read.
+///
+/// This is part of the engine, not of one of its callers: the Python
+/// `FactGraph.run_query`, the standalone CLI and the MCP server all go
+/// through [`run_datalog`].  Only a literal that is the whole argument is
+/// converted; a comparison such as `caller == "pkg.mod.func"` still compares
+/// an id with text (bind the id with `*intern["pkg.mod.func", caller]`).
+fn literals_as_ids(db: &mut FactDbInner, program: &mut Program) -> Result<(), String> {
+    let mut known: FxHashMap<String, i64> = FxHashMap::default();
+    for rule in &mut program.rules {
+        for item in &mut rule.body {
+            let BodyItem::Atom { stored: true, name, args, .. } = item else {
+                continue;
+            };
+            let interned = id_columns(name);
+            if interned.is_empty() {
+                continue;
+            }
+            let Some(columns) = db.relation_columns(name) else {
+                continue;
+            };
+            let targets: Vec<(&str, &mut Term)> = match args {
+                AtomArgs::Positional(terms) => columns.iter().copied().zip(terms).collect(),
+                AtomArgs::Named(pairs) => pairs
+                    .iter_mut()
+                    .map(|(column, term)| (column.as_str(), term))
+                    .collect(),
+            };
+            for (column, term) in targets {
+                let Term::Lit(DValue::Str(text)) = term else {
+                    continue;
+                };
+                if !interned.contains(&column) {
+                    continue;
+                }
+                let id = match known.get(text.as_str()) {
+                    Some(id) => *id,
+                    None => {
+                        let id = interned_id(db, text)?;
+                        known.insert(text.clone(), id);
+                        id
+                    }
+                };
+                *term = Term::Lit(DValue::Int(id));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn evaluate(
     db: &mut FactDbInner,
     script: &str,
@@ -2313,7 +2401,7 @@ fn evaluate(
 ) -> Result<QueryResult, String> {
     let toks = tokenize(script)?;
     let mut parser = Parser::new(toks);
-    let program = parser.parse_program(read_only)?;
+    let mut program = parser.parse_program(read_only)?;
 
     if program.meta_relations {
         let names = db.relation_names();
@@ -2325,6 +2413,7 @@ fn evaluate(
 
     check_definitions(&program)?;
     check_program(db, &program, params)?;
+    literals_as_ids(db, &mut program)?;
     let ctx = Context {
         params,
         deadline: program.timeout.map(|seconds| {
@@ -3402,6 +3491,30 @@ mod tests {
                      r[a, b] := open[a, b]\nr[a, c] := r[a, b], open[b, c]\n\
                      ?[b] := r[1, b]";
         assert_eq!(run(query).expect("stratified"), int_rows(&[2, 3]));
+    }
+
+    #[test]
+    fn id_columns_are_columns_of_their_relations() {
+        let relations = run("::relations").expect("relations");
+        let mut checked = 0;
+        for row in relations {
+            let DValue::Str(relation) = &row[0] else { panic!("relation name") };
+            for column in id_columns(relation) {
+                let query = format!("?[x] := *{relation}{{{column}: x}}");
+                run(&query).unwrap_or_else(|error| panic!("{query}: {error}"));
+                // A literal there is converted, so an unknown text is no error.
+                let literal = format!("?[x] := *{relation}{{{column}: 'no.such.text'}}, x = 1");
+                assert_eq!(run(&literal).unwrap_or_else(|e| panic!("{literal}: {e}")), Vec::<Vec<DValue>>::new());
+                checked += 1;
+            }
+        }
+        assert!(checked >= 30, "{checked}");
+        for hidden in ["ref_by_block", "module_level_ref", "call_by_callee", "call_by_file"] {
+            assert!(!id_columns(hidden).is_empty());
+            for column in id_columns(hidden) {
+                run(&format!("?[x] := *{hidden}{{{column}: x}}")).expect("virtual relation");
+            }
+        }
     }
 
     #[test]

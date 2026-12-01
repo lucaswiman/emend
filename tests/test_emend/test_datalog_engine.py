@@ -728,3 +728,81 @@ class TestOptions:
         rejected(db, "n[x] := x = 0\nn[x] := n[y], x = y + 1\n?[count(x)] := n[x]\n:timeout 0.3",
                  match="tim")
         assert time.monotonic() - started < 20
+
+
+@pytest.fixture
+def facts(db):
+    db.put_relations({
+        "symbol": [
+            ["pkg.a.main", "pkg/a.py", "main", "function", 1, 3, ""],
+            ["pkg.a.Service", "pkg/a.py", "Service", "class", 5, 9, ""],
+            ["pkg.a.Service.run", "pkg/a.py", "run", "method", 6, 9, "pkg.a.Service"],
+            ["pkg.b.helper", "pkg/b.py", "helper", "function", 1, 2, ""],
+        ],
+        "call": [
+            ["pkg.a.main", "pkg.a.Service", "pkg/a.py", 2, 4, "pkg.a.main", 0],
+            ["pkg.a.Service.run", "pkg.b.helper", "pkg/a.py", 7, 8, "pkg.a.Service.run", 0],
+        ],
+    })
+    return db
+
+
+class TestIdLiterals:
+    """A string written in an id column stands for its id, for every caller."""
+
+    def test_positional_literal(self, facts):
+        assert rows(facts, '?[name] := *symbol[_, "pkg/a.py", name, _, _, _, _]') == [
+            ["Service"], ["main"], ["run"],
+        ]
+        assert rows(facts, "?[callee] := *call['pkg.a.main', callee, _, _, _, _, _]") == [
+            ["pkg.a.Service"],
+        ]
+
+    def test_named_literal(self, facts):
+        assert rows(facts, '?[name] := *symbol{name, file_path: "pkg/b.py"}') == [["helper"]]
+        assert rows(facts, '?[name] := *symbol { name , parent : "pkg.a.Service" }') == [["run"]]
+
+    def test_empty_text_is_the_default_id(self, facts):
+        assert rows(facts, '?[name] := *symbol{name, parent: ""}') == [
+            ["Service"], ["helper"], ["main"],
+        ]
+
+    def test_literal_under_negation_and_in_a_group(self, facts):
+        query = "?[name] := *symbol{{name, qualified_name: q}}, not {}"
+        atom = '*call[_, q, "pkg/a.py", _, _, _, _]'
+        assert rows(facts, query.format(atom)) == [["main"], ["run"]]
+        assert rows(facts, query.format("(" + atom + ")")) == [["main"], ["run"]]
+
+    def test_unknown_text_matches_nothing(self, facts):
+        assert rows(facts, '?[name] := *symbol{name, file_path: "no/such.py"}') == []
+
+    def test_text_columns_are_untouched(self, facts):
+        assert rows(facts, '?[q] := *symbol{qualified_name: q, name: "main"}') == [["pkg.a.main"]]
+        assert rows(facts, '?[text] := *intern[text, _], text == "pkg/b.py"') == [["pkg/b.py"]]
+        assert rows(facts, '?[id] := *intern["pkg/b.py", id]', ) == [["pkg/b.py"]]
+
+    def test_a_comparison_still_sees_the_id(self, facts):
+        assert rows(facts, '?[callee] := *call[caller, callee, _, _, _, _, _], caller == "pkg.a.main"') == []
+        assert rows(facts, '?[callee] := *intern["pkg.a.main", caller], '
+                           '*call[caller, callee, _, _, _, _, _]') == [["pkg.a.Service"]]
+
+    def test_ids_are_returned_undecoded_on_request(self, facts):
+        (ident,), = facts.run('?[q] := *symbol{qualified_name: q, name: "main"}', decode=False)["rows"]
+        assert ident == facts.intern_ids(["pkg.a.main"])[0]
+        assert facts.run(f"?[name] := *symbol[{ident}, _, name, _, _, _, _]")["rows"] == [["main"]]
+
+    def test_fact_graph_run_query_agrees(self, tmp_path):
+        from emend.analysis_store import AnalysisStore
+
+        (tmp_path / "app.py").write_text("def helper():\n    return 1\n\n\ndef main():\n    return helper()\n")
+        store = AnalysisStore.open(tmp_path)
+        try:
+            graph = store.query_facts()
+            query = '?[callee] := *call["app.main", callee, _, _, _, _, _]'
+            assert graph.run_query(query)["rows"] == [["app.helper"]]
+            assert graph.client.run(query)["rows"] == [["app.helper"]]
+            assert graph.run_query('?[name] := *symbol{name, file_path: "app.py"}')["rows"] == [
+                ["helper"], ["main"],
+            ]
+        finally:
+            store.close()

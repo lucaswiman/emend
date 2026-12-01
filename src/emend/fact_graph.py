@@ -16,7 +16,6 @@ The backing store is a normalized SQLite database accessed through Rust
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import logging
@@ -140,191 +139,6 @@ class _SharedGenerationClient:
                 return getattr(self._graph._private_client(), name)(*args, **kwargs)
             return _write
         return getattr(self._client, name)
-
-
-# ---------------------------------------------------------------------------
-# Relation column metadata (for _literals_as_ids in run_query)
-# ---------------------------------------------------------------------------
-
-_RELATION_COLUMNS: dict[str, list[str]] = {
-    "intern": ["text", "id"],
-    "interned": ["id", "text"],
-    "symbol": ["qualified_name", "file_path", "name", "kind", "line", "end_line", "parent"],
-    "search_symbol": [
-        "file_path", "module_qualified_name", "name", "qualified_name", "kind",
-        "line", "end_line", "depth", "parent", "signature", "returns", "decorators",
-    ],
-    "call": ["caller_qn", "callee_qn", "file_path", "line", "col", "func_qn", "block_id"],
-    "call_by_callee": ["callee_qn", "caller_qn", "file_path", "line", "col", "func_qn", "block_id"],
-    "call_by_file": ["file_path", "caller_qn", "callee_qn", "line", "col", "func_qn", "block_id"],
-    "reference": ["symbol_qn", "file_path", "line", "col", "ref_kind", "func_qn", "block_id"],
-    "trace_flow": ["source_var", "sink_var", "label", "file_path", "func_qn", "source_line", "sink_line"],
-    "type_binding": ["symbol_qn", "file_path", "line", "binding_kind", "type_str"],
-    "import": ["importing_file", "imported_module", "imported_name", "line", "alias"],
-    "cfg_edge": ["file_path", "func_qn", "from_block", "to_block", "edge_kind", "from_line", "to_line"],
-    "flow_blob": ["file_path", "payload"],
-    "def_use": ["file_path", "func_qn", "var_name", "kind", "def_block", "use_block", "def_line", "use_line", "def_col", "use_col"],
-    "method_call": ["file_path", "func_qn", "receiver", "method", "block_id", "line"],
-    "cfg_block": ["file_path", "func_qn", "block_id", "is_entry", "is_exit"],
-    "decorator_on": ["symbol_qn", "decorator", "file_path"],
-    "source_loc": ["file_path", "loc_kind", "loc_id", "line", "col", "end_line", "rel_line"],
-    "func_summary": ["func_qn", "param_name", "file_path", "flows_to_return", "flows_to_sink", "sink_label"],
-    "entry_point_decorator": ["decorator"],
-    "entry_point_name": ["name"],
-    "entry_point_prefix": ["prefix"],
-    "exported_symbol": ["file_path", "qualified_name"],
-    "file_revision": ["file_path", "content_hash", "language", "module_name", "origin", "version"],
-    "file_namespace": ["file_path", "namespace"],
-    "ref_by_block": ["file_path", "func_qn", "block_id", "symbol_qn"],
-    "noncall_private_member_ref": ["file_path", "func_qn", "block_id", "member_name"],
-    "reachable_block": ["file_path", "func_qn", "block_id"],
-    "module_level_ref": ["symbol_qn", "file_path", "line"],
-    "facts_meta": ["key", "value"],
-}
-
-_INTERNED_COLUMNS: dict[str, frozenset[str]] = {
-    "symbol": frozenset({"qualified_name", "file_path", "parent"}),
-    "search_symbol": frozenset({"file_path", "module_qualified_name", "parent"}),
-    "call": frozenset({"caller_qn", "callee_qn", "file_path", "func_qn"}),
-    "call_by_callee": frozenset({"callee_qn", "caller_qn", "file_path", "func_qn"}),
-    "call_by_file": frozenset({"file_path", "caller_qn", "callee_qn", "func_qn"}),
-    "reference": frozenset({"symbol_qn", "file_path", "func_qn"}),
-    "trace_flow": frozenset({"file_path", "func_qn"}),
-    "type_binding": frozenset({"symbol_qn", "file_path"}),
-    "import": frozenset({"importing_file"}),
-    "cfg_edge": frozenset({"file_path", "func_qn"}),
-    "flow_blob": frozenset({"file_path"}),
-    "def_use": frozenset({"file_path", "func_qn"}),
-    "method_call": frozenset({"file_path", "func_qn"}),
-    "cfg_block": frozenset({"file_path", "func_qn"}),
-    "decorator_on": frozenset({"symbol_qn", "file_path"}),
-    "source_loc": frozenset({"file_path"}),
-    "func_summary": frozenset({"func_qn", "file_path"}),
-    "exported_symbol": frozenset({"file_path", "qualified_name"}),
-    "file_namespace": frozenset({"file_path"}),
-    "ref_by_block": frozenset({"file_path", "func_qn", "symbol_qn"}),
-    "noncall_private_member_ref": frozenset({"file_path", "func_qn"}),
-    "reachable_block": frozenset({"file_path", "func_qn"}),
-    "module_level_ref": frozenset({"symbol_qn", "file_path"}),
-}
-
-_STORED_ATOM = re.compile(r"\*(\w+)\s*([\[{])")
-_CLOSERS = {"[": "]", "{": "}", "(": ")"}
-
-
-def _string_end(text: str, start: int) -> int:
-    """Index just past the string literal that opens at *start*."""
-    quote, index = text[start], start + 1
-    while index < len(text):
-        if text[index] == "\\":
-            index += 2
-        elif text[index] == quote:
-            return index + 1
-        else:
-            index += 1
-    return len(text)
-
-
-def _top_level(text: str, start: int, stop_at: str) -> int:
-    """Index of the first of *stop_at* outside every bracket, string, and comment, or -1."""
-    depth, index = 0, start
-    while index < len(text):
-        char = text[index]
-        if char in "\"'":
-            index = _string_end(text, index)
-            continue
-        if char == "#":
-            newline = text.find("\n", index)
-            index = len(text) if newline == -1 else newline + 1
-            continue
-        if depth == 0 and char in stop_at:
-            return index
-        if char in _CLOSERS:
-            depth += 1
-        elif char in "]})":
-            depth -= 1
-        index += 1
-    return -1
-
-
-def _sole_string_literal(value: str) -> tuple[int, int] | None:
-    """Return ``(start, end)`` if *value* holds only one string literal plus whitespace/comments."""
-    index, length = 0, len(value)
-    while index < length:
-        if value[index].isspace():
-            index += 1
-        elif value[index] == "#":
-            newline = value.find("\n", index)
-            index = length if newline == -1 else newline + 1
-        else:
-            break
-    if index >= length or value[index] not in "\"'":
-        return None
-    end = _string_end(value, index)
-    rest = end
-    while rest < length:
-        if value[rest].isspace():
-            rest += 1
-        elif value[rest] == "#":
-            newline = value.find("\n", rest)
-            rest = length if newline == -1 else newline + 1
-        else:
-            return None
-    return index, end
-
-
-def _literals_as_ids(script: str, id_of: Callable[[str], int]) -> str:
-    """Write the id for a string literal that sits in an ``Id`` column."""
-    pieces: list[str] = []
-    index = 0
-    while index < len(script):
-        char = script[index]
-        if char in "\"'":
-            end = _string_end(script, index)
-        elif char == "#":
-            end = script.find("\n", index)
-            end = len(script) if end == -1 else end
-        else:
-            atom = _STORED_ATOM.match(script, index) if char == "*" else None
-            interned = _INTERNED_COLUMNS.get(atom.group(1)) if atom else None
-            close = _top_level(script, atom.end(), _CLOSERS[atom.group(2)]) if interned else -1
-            if close == -1:
-                pieces.append(char)
-                index += 1
-                continue
-            columns = _RELATION_COLUMNS[atom.group(1)]
-            pieces.append(script[index:atom.end()])
-            position, start = 0, atom.end()
-            while start <= close:
-                comma = _top_level(script, start, ",")
-                stop = close if comma == -1 or comma > close else comma
-                argument = script[start:stop]
-                column, value = None, argument
-                if atom.group(2) == "{":
-                    name, colon, bound = argument.partition(":")
-                    if colon and name.strip().isidentifier():
-                        column, value = name.strip(), bound
-                        pieces.append(name + colon)
-                elif position < len(columns):
-                    column = columns[position]
-                span = _sole_string_literal(value) if column in interned else None
-                if span is not None:
-                    lit_start, lit_end = span
-                    try:
-                        text = ast.literal_eval(value[lit_start:lit_end])
-                    except (SyntaxError, ValueError):
-                        text = None
-                    if isinstance(text, str):
-                        value = value[:lit_start] + str(id_of(text)) + value[lit_end:]
-                pieces.append(value)
-                pieces.append(script[stop])
-                position, start = position + 1, stop + 1
-            end = close + 1
-            index = end
-            continue
-        pieces.append(script[index:end])
-        index = end
-    return "".join(pieces)
 
 
 # ---------------------------------------------------------------------------
@@ -524,18 +338,24 @@ class FactGraph:
         return self._client
 
     def run_query(self, cozoscript: str, *, decode: bool = True) -> dict[str, Any]:
-        """Execute a read-only CozoScript/Datalog query and return the result dict."""
-        script = _literals_as_ids(cozoscript, self._id)
-        return self._client.run(script, read_only=True, decode=decode)
+        """Execute a read-only CozoScript/Datalog query and return the result dict.
+
+        The result has keys ``headers`` (list of column names) and ``rows``.
+        Path and qualified-name columns hold ids inside the script, but the
+        rows carry their text.  A string literal written in such a column of a
+        stored relation, as in ``*call[caller, "os.system", ...]``, stands for
+        its id: the engine converts it, for this and for every other caller.
+        Anywhere else (a comparison, a string function) look the id or the
+        text up: ``*intern["pkg.mod.func", id]``, ``*interned[id, text]``.
+        ``decode=False`` returns the stored ids.
+        """
+        return self._client.run(cozoscript, read_only=True, decode=decode)
 
     def _id(self, text: str) -> int:
         return self._client.intern_ids([text])[0]
 
     def _ids(self, texts: Iterable[str]) -> list[int]:
         return self._client.intern_ids(list(texts))
-
-    def _known_ids(self, texts: Iterable[str]) -> list[int]:
-        return [ident for ident in self._ids(texts) if ident >= 0]
 
     def close(self) -> None:
         """Close the underlying database connection."""
