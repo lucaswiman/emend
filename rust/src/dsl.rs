@@ -19,62 +19,135 @@ use crate::symbols::collect_symbols_from_tree;
 // Character / word helpers
 // ---------------------------------------------------------------------------
 
+// The scanners below replace Python regexes.  `\w`, `\b` and `\s` in those
+// were Unicode aware (`employés` is one word; a no-break space is whitespace)
+// and columns counted characters, so the helpers work on characters, not
+// bytes.  Positions are still byte offsets into the `&str`.
+
+/// `\w`: a Unicode letter or number, or `_`.
 #[inline]
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_word_char(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
 }
 
+/// `\s`: Unicode whitespace, plus the ASCII separators U+001C..U+001F that
+/// Python also treats as whitespace.
 #[inline]
-fn is_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
-    idx == 0 || !is_word_byte(bytes[idx - 1])
+fn is_space_char(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
+/// The character starting at byte `pos`, or `None` at the end of `s` or when
+/// `pos` falls inside a multi-byte character.
 #[inline]
-fn is_word_boundary_after(bytes: &[u8], idx: usize) -> bool {
-    idx >= bytes.len() || !is_word_byte(bytes[idx])
-}
-
-fn eq_ignore_ascii_word(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
-    if pos + kw.len() > bytes.len() {
-        return false;
+fn char_at(s: &str, pos: usize) -> Option<char> {
+    let b = *s.as_bytes().get(pos)?;
+    if b < 0x80 {
+        Some(b as char)
+    } else if s.is_char_boundary(pos) {
+        s[pos..].chars().next()
+    } else {
+        None
     }
-    if !is_word_boundary_before(bytes, pos) || !is_word_boundary_after(bytes, pos + kw.len()) {
-        return false;
-    }
-    bytes[pos..pos + kw.len()].eq_ignore_ascii_case(kw)
 }
 
-fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
+#[inline]
+fn is_word_at(s: &str, pos: usize) -> bool {
+    char_at(s, pos).is_some_and(is_word_char)
+}
+
+#[inline]
+fn is_space_at(s: &str, pos: usize) -> bool {
+    char_at(s, pos).is_some_and(is_space_char)
+}
+
+/// End of the run of word characters starting at `pos`; `pos` when there is none.
+fn word_end(s: &str, mut pos: usize) -> usize {
+    while let Some(c) = char_at(s, pos) {
+        if !is_word_char(c) {
+            break;
+        }
+        pos += c.len_utf8();
     }
     pos
 }
 
-fn read_word(s: &str, pos: usize) -> Option<(&str, usize)> {
+/// `\b` before `idx`: no word character ends at `idx`.
+#[inline]
+fn is_word_boundary_before(s: &str, idx: usize) -> bool {
+    !s.get(..idx)
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_some_and(is_word_char)
+}
+
+/// `\b` after `idx`: no word character starts at `idx`.
+#[inline]
+fn is_word_boundary_after(s: &str, idx: usize) -> bool {
+    !is_word_at(s, idx)
+}
+
+/// Is the ASCII keyword `kw` at `pos`, in any case, as a whole word?
+fn eq_ignore_ascii_word(s: &str, pos: usize, kw: &[u8]) -> bool {
     let bytes = s.as_bytes();
-    if pos >= bytes.len() || !is_word_byte(bytes[pos]) {
-        return None;
+    let end = pos + kw.len();
+    end <= bytes.len()
+        && bytes[pos..end].eq_ignore_ascii_case(kw)
+        && is_word_boundary_before(s, pos)
+        && is_word_boundary_after(s, end)
+}
+
+/// `\s*`
+fn skip_ws(s: &str, mut pos: usize) -> usize {
+    while let Some(c) = char_at(s, pos) {
+        if !is_space_char(c) {
+            break;
+        }
+        pos += c.len_utf8();
     }
-    let mut end = pos + 1;
-    while end < bytes.len() && is_word_byte(bytes[end]) {
-        end += 1;
+    pos
+}
+
+/// `[-\s]*`
+fn skip_dash_ws(s: &str, mut pos: usize) -> usize {
+    loop {
+        let mut next = skip_ws(s, pos);
+        if s.as_bytes().get(next) == Some(&b'-') {
+            next += 1;
+        }
+        if next == pos {
+            return pos;
+        }
+        pos = next;
     }
-    Some((&s[pos..end], end))
+}
+
+/// `(\w+)` at `pos`: the word and the offset just past it.
+fn read_word(s: &str, pos: usize) -> Option<(&str, usize)> {
+    let end = word_end(s, pos);
+    (end > pos).then(|| (&s[pos..end], end))
+}
+
+/// Python's `str.strip()`.
+fn strip(s: &str) -> &str {
+    s.trim_matches(is_space_char)
 }
 
 fn count_newlines(s: &str) -> usize {
     s.as_bytes().iter().filter(|&&b| b == b'\n').count()
 }
 
+/// 1-based line and 0-based column, counted in characters, of `byte_offset`.
 fn line_col_1_0(source: &str, byte_offset: usize) -> (usize, usize) {
     let prefix = &source[..byte_offset];
     let line = count_newlines(prefix) + 1;
-    let col = match prefix.rfind('\n') {
-        Some(nl) => byte_offset - nl - 1,
-        None => byte_offset,
-    };
-    (line, col)
+    let line_start = prefix.rfind('\n').map_or(0, |nl| nl + 1);
+    (line, prefix[line_start..].chars().count())
+}
+
+/// Number of characters on the last line of `source`.
+fn last_line_char_count(source: &str) -> usize {
+    let line_start = source.rfind('\n').map_or(0, |nl| nl + 1);
+    source[line_start..].chars().count()
 }
 
 // ---------------------------------------------------------------------------
@@ -87,13 +160,13 @@ fn extract_magic_language(comment_text: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'#' {
-            let mut p = skip_ws(bytes, i + 1);
+            let mut p = skip_ws(comment_text, i + 1);
             if p + 8 <= bytes.len() && bytes[p..p + 8].eq_ignore_ascii_case(b"language") {
-                p = skip_ws(bytes, p + 8);
+                p = skip_ws(comment_text, p + 8);
                 if p < bytes.len() && bytes[p] == b'=' {
-                    p = skip_ws(bytes, p + 1);
+                    p = skip_ws(comment_text, p + 1);
                     if let Some((word, _)) = read_word(comment_text, p) {
-                        return Some(word.to_ascii_lowercase());
+                        return Some(word.to_lowercase());
                     }
                 }
             }
@@ -109,33 +182,27 @@ fn has_sql_keyword(text: &str) -> bool {
     let len = bytes.len();
     let mut i = 0;
     while i < len {
-        if !is_word_byte(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        if !is_word_boundary_before(bytes, i) {
-            i += 1;
-            continue;
-        }
         let start = i;
-        while i < len && is_word_byte(bytes[i]) {
+        i = word_end(text, i);
+        if i == start {
             i += 1;
+            continue;
         }
         let word = &bytes[start..i];
         if word.eq_ignore_ascii_case(b"select") {
             return true;
         }
         // Two-token SQL starters
-        let p = skip_ws(bytes, i);
+        let p = skip_ws(text, i);
         if p == i || p >= len {
             continue;
         }
         if word.eq_ignore_ascii_case(b"insert") || word.eq_ignore_ascii_case(b"replace") {
-            if eq_ignore_ascii_word(bytes, p, b"into") {
+            if eq_ignore_ascii_word(text, p, b"into") {
                 return true;
             }
         } else if word.eq_ignore_ascii_case(b"delete") {
-            if eq_ignore_ascii_word(bytes, p, b"from") {
+            if eq_ignore_ascii_word(text, p, b"from") {
                 return true;
             }
         } else if word.eq_ignore_ascii_case(b"create")
@@ -143,11 +210,11 @@ fn has_sql_keyword(text: &str) -> bool {
             || word.eq_ignore_ascii_case(b"drop")
             || word.eq_ignore_ascii_case(b"truncate")
         {
-            if eq_ignore_ascii_word(bytes, p, b"table") {
+            if eq_ignore_ascii_word(text, p, b"table") {
                 return true;
             }
         } else if word.eq_ignore_ascii_case(b"update") || word.eq_ignore_ascii_case(b"with") {
-            if is_word_byte(bytes[p]) {
+            if is_word_at(text, p) {
                 return true;
             }
         }
@@ -189,18 +256,16 @@ fn has_graphql_keyword(text: &str) -> bool {
     let len = bytes.len();
     let mut i = 0;
     while i < len {
-        if !is_word_byte(bytes[i]) {
+        let start = i;
+        i = word_end(text, i);
+        if i == start {
             i += 1;
             continue;
         }
-        let start = i;
-        while i < len && is_word_byte(bytes[i]) {
-            i += 1;
-        }
         let word = &bytes[start..i];
         if GQL_KWS.iter().any(|kw| word.eq_ignore_ascii_case(kw)) {
-            let p = skip_ws(bytes, i);
-            if p > i && p < len && is_word_byte(bytes[p]) {
+            let p = skip_ws(text, i);
+            if p > i && is_word_at(text, p) {
                 return true;
             }
         }
@@ -230,10 +295,7 @@ pub fn detect_dsl_regions_rs(
     // Standalone Jinja2 template files
     if matches!(ext_lower.as_str(), "html" | "jinja" | "jinja2" | "j2") && want("jinja") {
         let end_line = count_newlines(source) + 1;
-        let end_col = match source.rfind('\n') {
-            Some(nl) => source.len().saturating_sub(nl + 1),
-            None => source.len(),
-        };
+        let end_col = last_line_char_count(source);
         return vec![(
             "jinja".to_string(),
             source.to_string(),
@@ -249,10 +311,7 @@ pub fn detect_dsl_regions_rs(
     // Standalone GraphQL files
     if matches!(ext_lower.as_str(), "graphql" | "gql") && want("graphql") {
         let end_line = count_newlines(source) + 1;
-        let end_col = match source.rfind('\n') {
-            Some(nl) => source.len().saturating_sub(nl + 1),
-            None => source.len(),
-        };
+        let end_col = last_line_char_count(source);
         return vec![(
             "graphql".to_string(),
             source.to_string(),
@@ -292,7 +351,7 @@ pub fn detect_dsl_regions_rs(
         };
         let mut seen: FxHashSet<String> = FxHashSet::default();
         for &(_sb, _eb, sl, sc, el, ec, ref content) in &strings {
-            let stripped = content.trim();
+            let stripped = strip(content);
             if stripped.is_empty() || seen.contains(stripped) {
                 continue;
             }
@@ -321,7 +380,7 @@ pub fn detect_dsl_regions_rs(
         };
         let mut seen: FxHashSet<String> = FxHashSet::default();
         for &(_sb, _eb, sl, sc, el, ec, ref content) in &strings {
-            let stripped = content.trim();
+            let stripped = strip(content);
             if stripped.is_empty() || seen.contains(stripped) {
                 continue;
             }
@@ -350,7 +409,7 @@ pub fn detect_dsl_regions_rs(
         };
         let mut seen: FxHashSet<String> = FxHashSet::default();
         for &(_sb, _eb, sl, sc, el, ec, ref content) in &strings {
-            let stripped = content.trim();
+            let stripped = strip(content);
             if stripped.is_empty() || seen.contains(stripped) {
                 continue;
             }
@@ -414,9 +473,12 @@ pub fn to_pascal_case(name: &str) -> String {
     for word in name.split('_') {
         let mut chars = word.chars();
         if let Some(first) = chars.next() {
-            for c in first.to_uppercase() {
-                out.push(c);
-            }
+            // `str.capitalize()` title-cases the first character: when its
+            // upper case is several characters (`ß` -> `SS`), only the first
+            // of them stays upper case (`Ss`).
+            let mut upper = first.to_uppercase();
+            out.extend(upper.next());
+            out.extend(upper.flat_map(char::to_lowercase));
             for c in chars {
                 for lc in c.to_lowercase() {
                     out.push(lc);
@@ -515,12 +577,12 @@ fn strip_sql_as_alias(expr: &str) -> String {
     let mut out = String::with_capacity(len);
     let mut i = 0;
     while i < len {
-        if bytes[i].is_ascii_whitespace() {
+        if is_space_at(expr, i) {
             let ws_start = i;
-            let p = skip_ws(bytes, i);
+            let p = skip_ws(expr, i);
             if p + 2 <= len && bytes[p..p + 2].eq_ignore_ascii_case(b"as") {
                 let after_as = p + 2;
-                let p2 = skip_ws(bytes, after_as);
+                let p2 = skip_ws(expr, after_as);
                 if p2 > after_as {
                     if let Some((_alias, end)) = read_word(expr, p2) {
                         i = end;
@@ -556,33 +618,31 @@ pub fn extract_sql_symbols_rs(
     const TABLE_KWS: &[&[u8]] = &[b"from", b"join", b"into", b"update", b"table", b"truncate"];
     let mut i = 0;
     while i < len {
-        if !is_word_byte(bytes[i]) {
+        let start = i;
+        i = word_end(content, i);
+        if i == start {
             i += 1;
             continue;
-        }
-        let start = i;
-        while i < len && is_word_byte(bytes[i]) {
-            i += 1;
         }
         let word = &bytes[start..i];
         if !TABLE_KWS.iter().any(|kw| word.eq_ignore_ascii_case(kw)) {
             continue;
         }
-        let mut p = skip_ws(bytes, i);
+        let mut p = skip_ws(content, i);
         if p == i || p >= len {
             continue;
         }
         // Optional `IF [NOT] EXISTS `
-        if eq_ignore_ascii_word(bytes, p, b"if") {
-            let p1 = skip_ws(bytes, p + 2);
+        if eq_ignore_ascii_word(content, p, b"if") {
+            let p1 = skip_ws(content, p + 2);
             if p1 > p + 2 {
-                let p2 = if eq_ignore_ascii_word(bytes, p1, b"not") {
-                    skip_ws(bytes, p1 + 3)
+                let p2 = if eq_ignore_ascii_word(content, p1, b"not") {
+                    skip_ws(content, p1 + 3)
                 } else {
                     p1
                 };
-                if eq_ignore_ascii_word(bytes, p2, b"exists") {
-                    let p3 = skip_ws(bytes, p2 + 6);
+                if eq_ignore_ascii_word(content, p2, b"exists") {
+                    let p3 = skip_ws(content, p2 + 6);
                     if p3 > p2 + 6 {
                         p = p3;
                     }
@@ -593,7 +653,7 @@ pub fn extract_sql_symbols_rs(
             p += 1;
         }
         if let Some((raw_table, end)) = read_word(content, p) {
-            let table_name = raw_table.to_ascii_lowercase();
+            let table_name = raw_table.to_lowercase();
             if !is_sql_reserved(&table_name) && seen_tables.insert(table_name.clone()) {
                 let class_name = to_pascal_case(&singularize(&table_name));
                 symbols.push((
@@ -619,8 +679,8 @@ pub fn extract_sql_symbols_rs(
     let mut select_body_start = None;
     let mut pos = 0;
     while pos < len {
-        if eq_ignore_ascii_word(bytes, pos, b"select") {
-            let after = skip_ws(bytes, pos + 6);
+        if eq_ignore_ascii_word(content, pos, b"select") {
+            let after = skip_ws(content, pos + 6);
             if after > pos + 6 {
                 select_body_start = Some(after);
                 break;
@@ -633,9 +693,9 @@ pub fn extract_sql_symbols_rs(
         let mut from_end = None;
         let mut scan = body_start;
         while scan < len {
-            if bytes[scan].is_ascii_whitespace() {
-                let p = skip_ws(bytes, scan);
-                if eq_ignore_ascii_word(bytes, p, b"from") {
+            if is_space_at(content, scan) {
+                let p = skip_ws(content, scan);
+                if eq_ignore_ascii_word(content, p, b"from") {
                     from_end = Some(scan);
                     break;
                 }
@@ -647,17 +707,17 @@ pub fn extract_sql_symbols_rs(
         if let Some(body_end) = from_end {
             let col_list = &content[body_start..body_end];
             for col_expr in col_list.split(',') {
-                let cleaned = strip_sql_as_alias(col_expr.trim());
-                let part = cleaned.trim();
+                let cleaned = strip_sql_as_alias(strip(col_expr));
+                let part = strip(&cleaned);
                 let part = match part.rfind('.') {
                     Some(dot) => &part[dot + 1..],
                     None => part,
                 };
-                let col_name = part.trim_matches('`').trim();
+                let col_name = strip(part.trim_matches('`'));
                 if col_name.is_empty() || col_name == "*" || col_name.contains('(') {
                     continue;
                 }
-                let col_lower = col_name.to_ascii_lowercase();
+                let col_lower = col_name.to_lowercase();
                 if is_sql_reserved(&col_lower) || !seen_columns.insert(col_lower.clone()) {
                     continue;
                 }
@@ -718,7 +778,7 @@ pub fn extract_jinja_symbols_rs(
     while i + 1 < len {
         if bytes[i] == b'{' && bytes[i + 1] == b'{' {
             let match_start = i;
-            let p = skip_ws(bytes, i + 2);
+            let p = skip_ws(content, i + 2);
             if let Some((var_name, mut end)) = read_word(content, p) {
                 while end < len && bytes[end] == b'.' {
                     if let Some((_, next_end)) = read_word(content, end + 1) {
@@ -727,14 +787,14 @@ pub fn extract_jinja_symbols_rs(
                         break;
                     }
                 }
-                end = skip_ws(bytes, end);
+                end = skip_ws(content, end);
                 if end < len && bytes[end] == b'|' {
                     while end < len && bytes[end] != b'}' {
                         end += 1;
                     }
                 }
                 if end + 1 < len && bytes[end] == b'}' && bytes[end + 1] == b'}' {
-                    if !is_jinja_builtin(&var_name.to_ascii_lowercase())
+                    if !is_jinja_builtin(&var_name.to_lowercase())
                         && seen_vars.insert(var_name.to_string())
                     {
                         let line_offset = count_newlines(&content[..match_start]);
@@ -766,20 +826,17 @@ pub fn extract_jinja_symbols_rs(
     while i + 1 < len {
         if bytes[i] == b'{' && bytes[i + 1] == b'%' {
             let match_start = i;
-            let mut p = i + 2;
-            while p < len && (bytes[p] == b'-' || bytes[p].is_ascii_whitespace()) {
-                p += 1;
-            }
+            let p = skip_dash_ws(content, i + 2);
             if p + 3 <= len && &bytes[p..p + 3] == b"for" {
-                let p1 = skip_ws(bytes, p + 3);
+                let p1 = skip_ws(content, p + 3);
                 if p1 > p + 3 {
                     if let Some((_, p2)) = read_word(content, p1) {
-                        let p3 = skip_ws(bytes, p2);
+                        let p3 = skip_ws(content, p2);
                         if p3 > p2 && p3 + 2 <= len && &bytes[p3..p3 + 2] == b"in" {
-                            let p4 = skip_ws(bytes, p3 + 2);
+                            let p4 = skip_ws(content, p3 + 2);
                             if p4 > p3 + 2 {
                                 if let Some((var_name, end)) = read_word(content, p4) {
-                                    if !is_jinja_builtin(&var_name.to_ascii_lowercase())
+                                    if !is_jinja_builtin(&var_name.to_lowercase())
                                         && seen_vars.insert(var_name.to_string())
                                     {
                                         let line_offset = count_newlines(&content[..match_start]);
@@ -815,12 +872,9 @@ pub fn extract_jinja_symbols_rs(
     while i + 1 < len {
         if bytes[i] == b'{' && bytes[i + 1] == b'%' {
             let match_start = i;
-            let mut p = i + 2;
-            while p < len && (bytes[p] == b'-' || bytes[p].is_ascii_whitespace()) {
-                p += 1;
-            }
+            let p = skip_dash_ws(content, i + 2);
             if p + 5 <= len && &bytes[p..p + 5] == b"block" {
-                let p1 = skip_ws(bytes, p + 5);
+                let p1 = skip_ws(content, p + 5);
                 if p1 > p + 5 {
                     if let Some((block_name, end)) = read_word(content, p1) {
                         if seen_blocks.insert(block_name.to_string()) {
@@ -854,12 +908,9 @@ pub fn extract_jinja_symbols_rs(
     while i + 1 < len {
         if bytes[i] == b'{' && bytes[i + 1] == b'%' {
             let match_start = i;
-            let mut p = i + 2;
-            while p < len && (bytes[p] == b'-' || bytes[p].is_ascii_whitespace()) {
-                p += 1;
-            }
+            let p = skip_dash_ws(content, i + 2);
             if p + 5 <= len && &bytes[p..p + 5] == b"macro" {
-                let p1 = skip_ws(bytes, p + 5);
+                let p1 = skip_ws(content, p + 5);
                 if p1 > p + 5 {
                     if let Some((macro_name, end)) = read_word(content, p1) {
                         let line_offset = count_newlines(&content[..match_start]);
@@ -905,17 +956,15 @@ fn find_gql_type_def_in_line(line: &str) -> Option<&str> {
     let len = bytes.len();
     let mut i = 0;
     while i < len {
-        if !is_word_byte(bytes[i]) {
+        let start = i;
+        i = word_end(line, i);
+        if i == start {
             i += 1;
             continue;
         }
-        let start = i;
-        while i < len && is_word_byte(bytes[i]) {
-            i += 1;
-        }
         let word = &bytes[start..i];
         if KWS.iter().any(|kw| word.eq_ignore_ascii_case(kw)) {
-            let p = skip_ws(bytes, i);
+            let p = skip_ws(line, i);
             if p > i {
                 if let Some((name, _)) = read_word(line, p) {
                     return Some(name);
@@ -930,12 +979,12 @@ fn find_gql_type_def_in_line(line: &str) -> Option<&str> {
 fn match_gql_field_line(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
     let len = bytes.len();
-    let p0 = skip_ws(bytes, 0);
+    let p0 = skip_ws(line, 0);
     if p0 == 0 || p0 >= len {
         return None;
     }
     let (field_name, mut p) = read_word(line, p0)?;
-    p = skip_ws(bytes, p);
+    p = skip_ws(line, p);
     if p < len && bytes[p] == b'(' {
         p += 1;
         while p < len && bytes[p] != b')' {
@@ -945,7 +994,7 @@ fn match_gql_field_line(line: &str) -> Option<&str> {
             return None;
         }
         p += 1; // ')'
-        p = skip_ws(bytes, p);
+        p = skip_ws(line, p);
     }
     if p < len && bytes[p] == b':' {
         Some(field_name)
@@ -971,20 +1020,18 @@ pub fn extract_graphql_symbols_rs(
     const TYPE_KWS: &[&[u8]] = &[b"type", b"input", b"enum", b"interface", b"union"];
     let mut i = 0;
     while i < len {
-        if !is_word_byte(bytes[i]) {
+        let start = i;
+        i = word_end(content, i);
+        if i == start {
             i += 1;
             continue;
         }
-        let start = i;
-        while i < len && is_word_byte(bytes[i]) {
-            i += 1;
-        }
         let word = &bytes[start..i];
         if TYPE_KWS.iter().any(|kw| word.eq_ignore_ascii_case(kw)) {
-            let p = skip_ws(bytes, i);
+            let p = skip_ws(content, i);
             if p > i {
                 if let Some((type_name, end)) = read_word(content, p) {
-                    if !is_gql_builtin(&type_name.to_ascii_lowercase())
+                    if !is_gql_builtin(&type_name.to_lowercase())
                         && seen_types.insert(type_name.to_string())
                     {
                         let line_offset = count_newlines(&content[..start]);
@@ -1025,7 +1072,7 @@ pub fn extract_graphql_symbols_rs(
             current_type = Some(tn.to_string());
             continue;
         }
-        if line.trim() == "}" {
+        if strip(line) == "}" {
             current_type = None;
             continue;
         }
@@ -1056,17 +1103,15 @@ pub fn extract_graphql_symbols_rs(
     const OP_KWS: &[&[u8]] = &[b"query", b"mutation", b"subscription"];
     i = 0;
     while i < len {
-        if !is_word_byte(bytes[i]) {
+        let start = i;
+        i = word_end(content, i);
+        if i == start {
             i += 1;
             continue;
         }
-        let start = i;
-        while i < len && is_word_byte(bytes[i]) {
-            i += 1;
-        }
         let word = &bytes[start..i];
         if OP_KWS.iter().any(|kw| word.eq_ignore_ascii_case(kw)) {
-            let p = skip_ws(bytes, i);
+            let p = skip_ws(content, i);
             if p > i {
                 if let Some((op_name, end)) = read_word(content, p) {
                     if seen_types.insert(op_name.to_string()) {
@@ -1180,13 +1225,13 @@ fn scan_group_calls<'a>(source: &'a str) -> Vec<(&'a str, usize)> {
     while i + 7 < len {
         if &bytes[i..i + 7] == b".group(" {
             let match_start = i;
-            let p = skip_ws(bytes, i + 7);
+            let p = skip_ws(source, i + 7);
             if p < len && (bytes[p] == b'"' || bytes[p] == b'\'') {
                 if let Some((name, after_name)) = read_word(source, p + 1) {
                     if after_name < len
                         && (bytes[after_name] == b'"' || bytes[after_name] == b'\'')
                     {
-                        let p2 = skip_ws(bytes, after_name + 1);
+                        let p2 = skip_ws(source, after_name + 1);
                         if p2 < len && bytes[p2] == b')' {
                             out.push((name, match_start));
                             i = p2 + 1;
@@ -1403,6 +1448,40 @@ mod tests {
     }
 
     #[test]
+    fn scanners_use_unicode_words_and_character_columns() {
+        // `\w` is Unicode: identifiers are not cut at the first non-ASCII letter.
+        let syms = extract_sql_symbols_rs("SELECT nom, prénom FROM employés", "sql", "q.py", 1, 0);
+        let names: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, vec!["employés", "nom", "prénom"]);
+        assert_eq!(syms[0].6[0].1, "Employé");
+
+        let syms = extract_jinja_symbols_rs("{{ prénom }}{% block entête %}", "jinja", "t.html", 1, 0);
+        let names: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, vec!["prénom", "entête"]);
+
+        let syms = extract_graphql_symbols_rs("type Café {\n  nom: String\n}\n", "graphql", "s.gql", 1, 0);
+        let names: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, vec!["Café", "nom"]);
+
+        // `\b` is Unicode too: `éSELECT` is one word, a dash is not a word.
+        assert!(has_sql_keyword("UPDATE été SET x = 1"));
+        assert!(!has_sql_keyword("éSELECT x"));
+        assert!(!has_sql_keyword("SELECTé x"));
+        assert!(!has_sql_keyword("UPDATE \u{2014} x"));
+        // `\s` includes the no-break space.
+        assert!(has_sql_keyword("INSERT\u{a0}INTO t"));
+
+        // Columns count characters, not bytes.
+        let src = "é = 1; m.group('year')\npat = r'ß(?P<year>x)'\n";
+        let groups = extract_regex_named_groups_rs("m.py", src);
+        assert_eq!(groups.len(), 1);
+        assert_eq!((groups[0].2, groups[0].3), (2, 9));
+        assert_eq!(groups[0].4, vec![("m.py".to_string(), 1, 8)]);
+        let regions = detect_dsl_regions_rs("page.html", "{{ a }}\nlast line é", None);
+        assert_eq!((regions[0].5, regions[0].6), (2, 11));
+    }
+
+    #[test]
     fn singularize_and_pascal_case() {
         assert_eq!(singularize("categories"), "category");
         assert_eq!(singularize("boxes"), "box");
@@ -1410,6 +1489,9 @@ mod tests {
         assert_eq!(singularize("caches"), "cache");
         assert_eq!(singularize("status"), "status");
         assert_eq!(to_pascal_case("user_profile"), "UserProfile");
+        assert_eq!(to_pascal_case("école_élève"), "ÉcoleÉlève");
+        assert_eq!(to_pascal_case("straße"), "Straße");
+        assert_eq!(to_pascal_case("ßtable"), "Sstable");
     }
 
     #[test]

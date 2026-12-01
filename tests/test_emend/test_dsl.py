@@ -1557,3 +1557,133 @@ def test_detection_reads_a_files_comments_and_strings_once(tmp_path, monkeypatch
 
     assert {region.dsl for region in regions} >= {DslKind.SQL, DslKind.JINJA}
     assert wrapped.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Non-ASCII identifiers and columns
+# ---------------------------------------------------------------------------
+#
+# The scanners replace regexes whose ``\w``, ``\b`` and ``\s`` were Unicode
+# aware and whose columns counted characters.  Identifiers such as
+# ``employés`` must come out whole, not cut at the first non-ASCII letter.
+
+
+class TestNonAsciiIdentifiers:
+    def test_sql_table_and_columns(self):
+        symbols = extract_sql_symbols(sql_region("SELECT nom, prénom FROM employés WHERE id = 1"))
+        assert [(s.name, s.kind) for s in symbols] == [
+            ("employés", DslSymbolKind.TABLE),
+            ("nom", DslSymbolKind.COLUMN),
+            ("prénom", DslSymbolKind.COLUMN),
+        ]
+        assert symbols[0].link_hints[0].target_pattern == "Employé"
+
+    @pytest.mark.parametrize("sql, table, class_name", [
+        ("UPDATE straße SET a = 1", "straße", "Straße"),
+        ("INSERT INTO ÉCOLES VALUES (1)", "écoles", "École"),
+        ("DELETE FROM `catégories` WHERE id = 1", "catégories", "Catégory"),
+        ("SELECT * FROM 用户", "用户", "用户"),
+        ("CREATE TABLE IF NOT EXISTS journal_entrées (id INT)", "journal_entrées", "JournalEntrée"),
+    ])
+    def test_sql_table_names_are_not_truncated(self, sql, table, class_name):
+        tables = [s for s in extract_sql_symbols(sql_region(sql)) if s.kind == DslSymbolKind.TABLE]
+        assert [(s.name, s.link_hints[0].target_pattern) for s in tables] == [(table, class_name)]
+
+    def test_sql_alias_and_keyword_boundaries(self):
+        # ``AS`` aliases may be non-ASCII; ``FROMé`` is one word, not the keyword FROM.
+        symbols = extract_sql_symbols(sql_region("SELECT nom AS prénom, âge FROM gens JOIN FROMé x"))
+        assert [s.name for s in symbols if s.kind == DslSymbolKind.COLUMN] == ["nom", "âge"]
+        assert [s.name for s in symbols if s.kind == DslSymbolKind.TABLE] == ["gens", "fromé"]
+
+    def test_sql_accepts_unicode_whitespace(self):
+        symbols = extract_sql_symbols(sql_region("SELECT nom FROM employés"))
+        assert [(s.name, s.kind) for s in symbols] == [
+            ("employés", DslSymbolKind.TABLE),
+            ("nom", DslSymbolKind.COLUMN),
+        ]
+
+    def test_jinja_variables_blocks_and_macros(self):
+        content = (
+            "{{ prénom }} {{ utilisateur.prénom|upper }}\n"
+            "{% for élément in éléments %}{{ élément }}{% endfor %}\n"
+            "{% block entête %}{% endblock %}\n"
+            "{% macro rendu_élément(x) %}{% endmacro %}\n"
+        )
+        symbols = extract_jinja_symbols(jinja_region(content))
+        assert [(s.name, s.host_line) for s in symbols] == [
+            ("prénom", 1),
+            ("utilisateur", 1),
+            ("élément", 2),
+            ("éléments", 2),
+            ("entête", 3),
+            ("rendu_élément", 4),
+        ]
+
+    def test_graphql_types_fields_and_operations(self):
+        content = "type Café {\n  nom: String\n  propriétaire(id: ID!): Gérant\n}\nquery GetCafé { café { nom } }\n"
+        symbols = extract_graphql_symbols(graphql_region(content))
+        assert [(s.name, s.kind) for s in symbols] == [
+            ("Café", DslSymbolKind.GRAPHQL_TYPE),
+            ("nom", DslSymbolKind.GRAPHQL_FIELD),
+            ("propriétaire", DslSymbolKind.GRAPHQL_FIELD),
+            ("GetCafé", DslSymbolKind.GRAPHQL_TYPE),
+        ]
+        assert [h.target_pattern for h in symbols[0].link_hints] == ["Café", "CaféResolver"]
+        assert symbols[1].link_hints[0].module_hint == "Café"
+
+    @pytest.mark.parametrize("literal, kinds", [
+        ("UPDATE été SET x = 1", [DslKind.SQL]),            # UPDATE\s+\w+ with a non-ASCII word
+        ("WITH données AS (VALUES (1))", [DslKind.SQL]),
+        ("type Été", [DslKind.GRAPHQL]),
+        ("éSELECT x", []),                                  # no word boundary before SELECT
+        ("SELECTé x", []),
+        ("UPDATE — x", []),                                 # a dash is not a word
+        ("étype User", []),
+    ])
+    def test_detection_uses_unicode_word_boundaries(self, tmp_path, literal, kinds):
+        path = tmp_path / "q.py"
+        path.write_text(f'Q = "{literal}"\n', encoding="utf-8")
+        assert [r.dsl for r in detect_dsl_regions(str(path))] == kinds
+
+    def test_orm_link_and_impact_for_a_non_ascii_table(self, tmp_path):
+        (tmp_path / "models.py").write_text(
+            'class Employe(Base):\n    __tablename__ = "employés"\n', encoding="utf-8",
+        )
+        queries = tmp_path / "queries.py"
+        queries.write_text('Q = "SELECT nom FROM employés WHERE id = 1"\n', encoding="utf-8")
+
+        symbols, links = analyze_file(str(queries), project_root=str(tmp_path))
+        assert [(s.name, s.kind) for s in symbols] == [
+            ("employés", DslSymbolKind.TABLE), ("nom", DslSymbolKind.COLUMN),
+        ]
+        assert [(l.dsl_symbol.name, l.target_qualified_name, l.confidence) for l in links] == [
+            ("employés", "models.Employe", 0.95),
+        ]
+        impacted = find_dsl_impact(["models.py::Employe"], str(tmp_path))
+        assert [(file, line) for file, line, _reason in impacted] == [(str(queries), "1")]
+
+
+class TestColumnsCountCharacters:
+    """Regex-derived columns are 0-based character offsets, as before the port."""
+
+    def test_regex_group_columns(self, tmp_path):
+        source = (
+            'é = re.compile(r"ß(?P<year>\\d{4})")\n'
+            'ü = "é"; y = m.group("year"); z = m.group( \'year\' )\n'
+        )
+        path = tmp_path / "re_mod.py"
+        path.write_text(source, encoding="utf-8")
+        (group,) = extract_regex_named_groups(str(path), source)
+        first, second = source.splitlines()
+        assert (group.definition_line, group.definition_col) == (1, first.index("(?P<year>"))
+        assert group.usages == [
+            (str(path), 2, second.index('.group("year")')),
+            (str(path), 2, second.index(".group( 'year' )")),
+        ]
+        assert find_regex_group_references("year", str(tmp_path)) == group.usages
+
+    @pytest.mark.parametrize("name", ["page.html", "schema.graphql"])
+    def test_standalone_file_region_end_column(self, name):
+        source = "{{ a }}\nlast line é"
+        (region,) = detect_dsl_regions(name, source=source)
+        assert (region.host_end_line, region.host_end_col) == (2, len("last line é"))
