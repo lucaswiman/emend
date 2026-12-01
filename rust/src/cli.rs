@@ -1356,6 +1356,27 @@ fn evaluate_flow_rules(
     Ok(findings)
 }
 
+/// The files among `files` that contain `noqa` suppression comments.
+///
+/// The Python engine drops a violation whose statement carries `# noqa` or
+/// `# noqa: emend:<rule>`. Suppressions are not evaluated here, so for such a
+/// file this binary would report (and `--fix` would rewrite) code the
+/// reference implementation leaves alone. Callers refuse instead.
+fn files_with_noqa<'a>(files: impl Iterator<Item = &'a str>, root: &Path) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::new();
+    for file in files {
+        let path = if Path::new(file).exists() {
+            PathBuf::from(file)
+        } else {
+            root.join(file)
+        };
+        if std::fs::read_to_string(&path).is_ok_and(|text| text.contains("noqa")) {
+            found.insert(file.to_string());
+        }
+    }
+    found.into_iter().collect()
+}
+
 fn violation(
     rule: &str,
     kind: &str,
@@ -1406,6 +1427,31 @@ fn run_check(mode: CheckMode, args: &CheckArgs, fix: bool) -> Result<i32, String
     let root_str = root.to_string_lossy().to_string();
     let wanted = |name: &str| args.rule.as_deref().is_none_or(|want| want == name);
     let mut violations: Vec<Value> = Vec::new();
+
+    if fix {
+        // Before anything is written: no fix may touch a file with `noqa`
+        // comments, whichever rule it belongs to.
+        let mut to_fix: Vec<String> = Vec::new();
+        for rule in doc.patterns.iter().filter(|r| wanted(&r.name) && r.replace.is_some()) {
+            let scope = rule_files(&files, &rule.languages, &rule.files, &[], &root_str);
+            let hits = find_pattern_in_files_rs(
+                &rule.find,
+                &scope,
+                rule.inside.as_deref(),
+                rule.not_inside.as_deref(),
+            )
+            .map_err(|e| format!("rule {}: {e}", rule.name))?;
+            to_fix.extend(hits.into_iter().map(|h| h.file));
+        }
+        let suppressed = files_with_noqa(to_fix.iter().map(String::as_str), &root);
+        if !suppressed.is_empty() {
+            return Err(format!(
+                "--fix would rewrite files that use `noqa` suppression comments, which the \
+                 native binary does not evaluate; nothing written:\n  {}",
+                suppressed.join("\n  ")
+            ));
+        }
+    }
 
     for rule in doc.patterns.iter().filter(|r| wanted(&r.name)) {
         let scope = rule_files(&files, &rule.languages, &rule.files, &[], &root_str);
@@ -1566,6 +1612,13 @@ fn run_check(mode: CheckMode, args: &CheckArgs, fix: bool) -> Result<i32, String
     if mode == CheckMode::Check {
         unsupported.extend(doc.unsupported_policies.iter().cloned());
     }
+    // Some of the violations above may be suppressed by `noqa` comments.
+    let reported = violations.iter().filter_map(|v| v["file"].as_str());
+    unsupported.extend(
+        files_with_noqa(reported, &root)
+            .into_iter()
+            .map(|file| format!("`noqa` suppression comments in {file}")),
+    );
     if !unsupported.is_empty() {
         let command = if mode == CheckMode::Lint { "lint" } else { "check" };
         return Err(unsupported_config_error(command, &cfg_path, &unsupported));

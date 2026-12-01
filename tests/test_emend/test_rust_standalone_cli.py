@@ -1547,3 +1547,27 @@ def test_project_root_markers(tmp_path: Path, marker: str) -> None:
     res = _run(["tool", "index", "src/deep", "--json"], root)
     assert res.returncode == 0, res.stderr
     assert Path(json.loads(res.stdout)["project_root"]) == root.resolve()
+
+
+def test_check_does_not_judge_files_with_noqa_suppressions(tmp_path: Path) -> None:
+    """`# noqa` is evaluated by the Python engine only; the binary says so."""
+    rules = "rules:\n  no-print:\n    find: 'print($X)'\n    replace: 'log($X)'\n    message: 'no print'\n"
+    suppressed = "print(1)  # noqa: emend:no-print\nprint(2)\n"
+    files = {"src/app.py": suppressed, ".emend/rules.yaml": rules}
+    rust_root, py_root, rust, py = _apply_both(tmp_path, files, ["check", ".", "--json"])
+    # The reference implementation honours the suppression ...
+    assert [v["line"] for v in json.loads(py.stdout)] == [2]
+    # ... which the binary cannot, so it does not present its list as the answer.
+    assert rust.returncode == 2, rust.stdout
+    assert "noqa" in rust.stderr and "app.py" in rust.stderr
+
+    res = _run(["lint", ".", "--fix"], rust_root)
+    assert res.returncode == 2
+    assert "noqa" in res.stderr
+    assert (rust_root / "src/app.py").read_text(encoding="utf-8") == suppressed
+
+    # Files without suppression comments are judged as usual.
+    (rust_root / "src/app.py").write_text("print(1)\nprint(2)\n", encoding="utf-8")
+    res = _run(["check", ".", "--json"], rust_root)
+    assert res.returncode == 1
+    assert [v["line"] for v in json.loads(res.stdout)] == [1, 2]
