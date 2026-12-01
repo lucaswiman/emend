@@ -612,150 +612,39 @@ class TypeOracle(ABC):
 # Tokenizer for type strings like "list[Connection]", "str | None",
 # "(self: Self@Connection, host: str) -> None"
 
-def parse_type_string(raw: str) -> TypeDescriptor:
-    """Parse a type checker result type string into a TypeDescriptor tree.
-
-    Handles output from Pyrefly, Pyright, ty, TypeScript (tsc), and
-    rust-analyzer: named types, parameterized types (both ``[]`` and ``<>``
-    syntax), union types, callable signatures (``->`` and ``=>``), Rust
-    reference types (``&``), and TypeScript array shorthand (``T[]``).
-
-    Falls back to ``TypeDescriptor.named(raw)`` for anything unparseable.
-    """
-    raw = raw.strip()
-    if not raw or raw == "Unknown":
+def _descriptor_from_rust(data: dict) -> TypeDescriptor:
+    kind = data["kind"]
+    if kind == "unknown":
         return TypeDescriptor.unknown()
-
-    # Rust reference types: &str, &'a str, &mut T
-    if raw.startswith("&"):
-        inner = raw[1:].lstrip()
-        # Strip lifetime: &'a str -> str
-        if inner.startswith("'"):
-            space_idx = inner.find(" ")
-            if space_idx != -1:
-                inner = inner[space_idx + 1:]
-        # Strip mut: &mut T -> T
-        if inner.startswith("mut "):
-            inner = inner[4:]
-        return TypeDescriptor.parameterized("&", (parse_type_string(inner),))
-
-    # Handle union: "str | None", "string | null"
-    # But we need to be careful not to split inside brackets.  This must come
-    # BEFORE the array-shorthand check: ``[]`` binds tighter than ``|``, so
-    # ``A | B[]`` is ``union(A, Array[B])``, not ``Array[A | B]``.
-    if " | " in raw and not raw.startswith("("):
-        parts = _split_union(raw)
-        if len(parts) > 1:
-            return TypeDescriptor.union(tuple(parse_type_string(p) for p in parts))
-
-    # TypeScript array shorthand: string[] -> Array[string]
-    # Don't match callable returns like (x: T) => U[] — skip if starts with (
-    if raw.endswith("[]") and not raw.startswith("("):
-        inner = raw[:-2]
-        if inner:
-            return TypeDescriptor.parameterized("Array", (parse_type_string(inner),))
-
-    # Handle callable: "(args...) -> ReturnType" (Python/Rust)
-    if raw.startswith("(") and " -> " in raw:
-        return _parse_callable(raw)
-
-    # Handle TypeScript arrow function: "(args...) => ReturnType"
-    if raw.startswith("(") and " => " in raw:
-        return _parse_callable_arrow(raw)
-
-    # Handle Overload[...] — just return the first overload signature for now
-    if raw.startswith("Overload["):
-        return TypeDescriptor.named("Overload")
-
-    # Handle parameterized with square brackets: "list[Connection]", "dict[str, int]"
-    bracket_pos = raw.find("[")
-    if bracket_pos != -1 and raw.endswith("]"):
-        name = raw[:bracket_pos].strip()
-        inner = raw[bracket_pos + 1:-1]
-        params = _split_params(inner)
+    if kind == "named":
+        return TypeDescriptor.named(data["name"])
+    if kind == "parameterized":
         return TypeDescriptor.parameterized(
-            name, tuple(parse_type_string(p) for p in params)
+            data["name"],
+            tuple(_descriptor_from_rust(p) for p in data["params"]),
         )
-
-    # Handle parameterized with angle brackets: "Array<string>", "Vec<T>"
-    angle_pos = raw.find("<")
-    if angle_pos != -1 and raw.endswith(">"):
-        name = raw[:angle_pos].strip()
-        inner = raw[angle_pos + 1:-1]
-        params = _split_params(inner)
-        return TypeDescriptor.parameterized(
-            name, tuple(parse_type_string(p) for p in params)
+    if kind == "union":
+        return TypeDescriptor.union(
+            tuple(_descriptor_from_rust(m) for m in data["members"])
         )
+    if kind == "callable":
+        return TypeDescriptor.callable_(
+            tuple(_descriptor_from_rust(p) for p in data["params"]),
+            _descriptor_from_rust(data["returns"]),
+        )
+    return TypeDescriptor.unknown()
 
-    # Plain named type
-    # Strip Self@ prefix: "Self@Connection" -> "Connection"
-    if raw.startswith("Self@"):
-        return TypeDescriptor.named(raw[5:])
 
-    return TypeDescriptor.named(raw)
+def parse_type_string(raw: str) -> TypeDescriptor:
+    """Parse a type checker result type string into a TypeDescriptor tree (Rust)."""
+    from emend import emend_core
+    return _descriptor_from_rust(emend_core.parse_type_string_native(raw))
 
 
 def _split_balanced(raw: str, delimiter: str) -> list[str]:
-    """Split *raw* on *delimiter* respecting bracket/paren/angle/brace nesting.
-
-    Handles ``[...]``, ``(...)``, ``<...>`` (TS/Rust generics), and
-    ``{...}`` (TS object types) nesting.  The ``>`` character only
-    decrements angle depth when a matching ``<`` was seen, so ``=>``
-    arrow tokens are not misinterpreted.
-    """
-    parts: list[str] = []
-    depth = 0
-    paren_depth = 0
-    angle_depth = 0
-    brace_depth = 0
-    current: list[str] = []
-    i = 0
-    dlen = len(delimiter)
-    while i < len(raw):
-        ch = raw[i]
-        if ch == "[":
-            depth += 1
-            current.append(ch)
-            i += 1
-        elif ch == "]":
-            depth -= 1
-            current.append(ch)
-            i += 1
-        elif ch == "(":
-            paren_depth += 1
-            current.append(ch)
-            i += 1
-        elif ch == ")":
-            paren_depth -= 1
-            current.append(ch)
-            i += 1
-        elif ch == "<":
-            angle_depth += 1
-            current.append(ch)
-            i += 1
-        elif ch == ">" and angle_depth > 0:
-            angle_depth -= 1
-            current.append(ch)
-            i += 1
-        elif ch == "{":
-            brace_depth += 1
-            current.append(ch)
-            i += 1
-        elif ch == "}":
-            brace_depth -= 1
-            current.append(ch)
-            i += 1
-        elif (depth == 0 and paren_depth == 0 and angle_depth == 0
-              and brace_depth == 0 and raw[i:i + dlen] == delimiter):
-            parts.append("".join(current).strip())
-            current = []
-            i += dlen
-        else:
-            current.append(ch)
-            i += 1
-    if current:
-        parts.append("".join(current).strip())
-    return parts
+    """Split *raw* on *delimiter* respecting bracket/paren/angle/brace nesting (Rust)."""
+    from emend import emend_core
+    return emend_core.split_type_balanced(raw, delimiter)
 
 
 def _split_union(raw: str) -> list[str]:

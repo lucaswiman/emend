@@ -11,8 +11,11 @@
 use std::collections::HashMap;
 
 use miniz_oxide::inflate::decompress_to_vec_zlib;
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
 
 use crate::cfg::{FlowEdge, FlowEvent};
@@ -430,11 +433,13 @@ fn decode_edges(sections: &Sections) -> Result<Vec<(i64, i64, u64)>, String> {
     Ok(edges)
 }
 
+#[cfg(feature = "python")]
 fn invalid(error: String) -> PyErr {
     PyValueError::new_err(error)
 }
 
 /// Python strings for a blob's string table, each created once.
+#[cfg(feature = "python")]
 fn python_strings<'py>(
     py: Python<'py>,
     sections: &Sections,
@@ -451,6 +456,7 @@ fn python_strings<'py>(
 /// start_line, start_col, end_line, end_col, ordinal, call_id, arg_index,
 /// arg_name, text)``; ``var``, ``access_path``, ``call_id``, ``arg_index`` and
 /// ``arg_name`` may be ``None``.  Each edge is ``(from_event, to_event, kind)``.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn encode_flow_facts<'py>(
     py: Python<'py>,
@@ -496,6 +502,7 @@ pub fn encode_flow_facts<'py>(
 
 /// Decode the events of one flow blob as 19-item tuples (see
 /// ``encode_flow_facts``).  Raises ``ValueError`` for unreadable bytes.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn decode_flow_events<'py>(py: Python<'py>, payload: &[u8]) -> PyResult<Bound<'py, PyList>> {
     let sections = Sections::open(payload).map_err(invalid)?;
@@ -622,6 +629,7 @@ pub(crate) fn decode_compact(payload: &[u8]) -> Result<CompactFlowFile, String> 
 }
 
 /// Decode both events and edges of one flow blob in a single decompression pass.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn decode_flow_facts<'py>(
     py: Python<'py>,
@@ -668,6 +676,7 @@ pub fn decode_flow_facts<'py>(
 
 /// Decode the edges of one flow blob as ``(from_event, to_event, kind)``.
 /// Raises ``ValueError`` for unreadable bytes.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn decode_flow_edges<'py>(py: Python<'py>, payload: &[u8]) -> PyResult<Bound<'py, PyList>> {
     let sections = Sections::open(payload).map_err(invalid)?;

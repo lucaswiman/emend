@@ -4,7 +4,9 @@
 //! Replaces the Python Lark LALR parsers (`pattern.lark` and `selector.lark`)
 //! with zero-dependency, fast Rust implementations.
 
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 /// A parsed metavariable from an emend pattern string.
@@ -772,6 +774,7 @@ pub fn parse_extended_selector_rs(selector_str: &str) -> Result<ParsedSelector, 
 
 /// Parse metavariables from a pattern string.
 /// Returns `list[(name, ellipsis, type_constraint)]`.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn parse_pattern_metavars(
     pattern_str: &str,
@@ -786,6 +789,7 @@ pub fn parse_pattern_metavars(
 
 /// Parse metavariables and replace them with `__META_<NAME>__` placeholders.
 /// Returns `(temp_code, list[(placeholder, name, ellipsis, type_constraint)])`.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (pattern_str, language="python"))]
 pub fn replace_pattern_metavars(
@@ -803,6 +807,7 @@ pub fn replace_pattern_metavars(
 
 /// Parse an extended selector string into its constituent fields.
 /// Returns `(file_path, symbol_path, component, accessor, pseudo_class, line_start, line_end, type_filter)`.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn parse_extended_selector(
     py: Python<'_>,

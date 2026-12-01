@@ -3,8 +3,11 @@
 //! Implements a pattern IR compiled from Python dict IR and matched against
 //! tree-sitter ASTs in parallel via rayon.
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyDict, PyList};
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 use tree_sitter::Node;
 use std::collections::HashMap;
@@ -313,6 +316,7 @@ pub struct ComprehensionGenerator {
 // Deserialization from Python dicts
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 fn deserialize_generator(obj: &Bound<'_, PyAny>) -> PyResult<ComprehensionGenerator> {
     let d = obj.cast::<PyDict>()?;
     let target_obj = d.get_item("target")?.ok_or_else(|| {
@@ -334,6 +338,7 @@ fn deserialize_generator(obj: &Bound<'_, PyAny>) -> PyResult<ComprehensionGenera
     Ok(ComprehensionGenerator { target, iter, ifs })
 }
 
+#[cfg(feature = "python")]
 fn deserialize_param_pattern(obj: &Bound<'_, PyAny>) -> PyResult<ParamPattern> {
     let item_d = obj.cast::<PyDict>()?;
     let param_type: String = item_d
@@ -385,6 +390,7 @@ fn deserialize_param_pattern(obj: &Bound<'_, PyAny>) -> PyResult<ParamPattern> {
     }
 }
 
+#[cfg(feature = "python")]
 fn deserialize_pattern(obj: &Bound<'_, PyAny>) -> PyResult<PatternNode> {
     let d = obj.cast::<PyDict>()?;
     let type_str: String = d
@@ -3370,6 +3376,7 @@ fn any_ancestor_matches(ancestors: &[Node], source: &[u8], pattern: &PatternNode
 // Per-file matching
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 fn find_pattern_in_tree(
     tree: &tree_sitter::Tree,
     source_bytes: &[u8],
@@ -3431,6 +3438,7 @@ fn find_pattern_in_tree(
     results
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 fn find_pattern_in_source(
     source: &str,
     file_path: &str,
@@ -3464,7 +3472,7 @@ pub(crate) struct PatternSpanHit {
     pub(crate) captures: HashMap<String, (String, Vec<(usize, usize, usize, usize, usize, usize)>)>,
 }
 
-fn find_pattern_spans_in_tree(
+pub(crate) fn find_pattern_spans_in_tree(
     tree: &tree_sitter::Tree,
     source: &[u8],
     file: &str,
@@ -3500,6 +3508,7 @@ fn find_pattern_spans_in_tree(
     results
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (file_contents, pattern_ir, inside_ir=None, not_inside_ir=None, extension=None))]
 pub fn find_pattern_in_files(
@@ -3551,6 +3560,7 @@ pub fn find_pattern_in_files(
     })
 }
 
+#[cfg(feature = "python")]
 fn span_hits_to_py(py: Python<'_>, hits: Vec<PatternSpanHit>) -> PyResult<Py<PyAny>> {
     let output = PyList::empty(py);
     for hit in hits {
@@ -3589,6 +3599,7 @@ fn span_hits_to_py(py: Python<'_>, hits: Vec<PatternSpanHit>) -> PyResult<Py<PyA
 
 /// Range-rich companion to ``find_pattern_in_files``. The legacy tuple API is
 /// unchanged; this returns exact match byte ranges and capture range lists.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (file_contents, pattern_ir, inside_ir=None, not_inside_ir=None, extension=None))]
 pub fn find_pattern_spans_in_files(
@@ -3620,6 +3631,7 @@ pub fn find_pattern_spans_in_files(
 /// Match multiple pattern IRs against each file in a single tree-sitter parse.
 ///
 /// Returns a list of span lists, aligned with `pattern_irs`.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (file_contents, pattern_irs, extension=None))]
 pub fn find_multi_pattern_spans_in_files(
@@ -3668,6 +3680,7 @@ pub fn find_multi_pattern_spans_in_files(
     Ok(output.into())
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (file_contents, patterns, extension=None))]
 pub fn find_multi_patterns_in_files(
@@ -3749,6 +3762,7 @@ fn collect_params(params_node: Node) -> Vec<Node> {
 // Pattern compilation from tree-sitter
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, extension, project_root=None))]
 pub fn compile_pattern_treesitter(
@@ -3838,6 +3852,7 @@ pub fn compile_pattern_treesitter(
     Ok(node_to_ir(py, pattern_node, source.as_bytes(), &config).into())
 }
 
+#[cfg(feature = "python")]
 fn parameter_to_ir<'a>(
     py: Python<'a>,
     node: Node,
@@ -3875,6 +3890,7 @@ fn parameter_to_ir<'a>(
     dict
 }
 
+#[cfg(feature = "python")]
 fn string_content(py: Python, node: Node, source: &[u8], raw: bool) -> Option<String> {
     let mut value = String::new();
     let mut start = node.start_byte();
@@ -3948,6 +3964,7 @@ mod span_tests {
     }
 }
 
+#[cfg(feature = "python")]
 fn node_to_ir<'a>(
     py: Python<'a>,
     node: Node,

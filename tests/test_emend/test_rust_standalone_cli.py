@@ -1,0 +1,324 @@
+"""End-to-end integration tests for the standalone zero-Python Rust `emend` binary."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RUST_BIN = REPO_ROOT / "rust" / "target" / "release" / "emend"
+
+pytestmark = pytest.mark.skipif(
+    not RUST_BIN.is_file(),
+    reason="Standalone Rust binary not built (run cargo build --release --no-default-features --features cli --bin emend)",
+)
+
+
+def _run(args: list[str], cwd: Path, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(RUST_BIN), *args],
+        cwd=str(cwd),
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+@pytest.fixture
+def sample_project(tmp_path: Path) -> Path:
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / "app.py").write_text(
+        '''def helper(x: int) -> int:
+    return x + 1
+
+def compute(a: int) -> int:
+    val = helper(a)
+    print(val)
+    return val
+
+def unused_func() -> None:
+    return
+    dead_var = 42
+
+def dup_one(items, scale, offset):
+    total = 0
+    count = 0
+    for item in items:
+        adjusted = item * scale + offset
+        if adjusted > 10:
+            total += adjusted * 2
+            count += 1
+        elif adjusted > 0:
+            total += adjusted
+            count += 1
+        else:
+            total -= adjusted
+    if count == 0:
+        return 0
+    return total // count
+
+def dup_two(values, factor, bias):
+    total = 0
+    count = 0
+    for item in values:
+        adjusted = item * factor + bias
+        if adjusted > 10:
+            total += adjusted * 2
+            count += 1
+        elif adjusted > 0:
+            total += adjusted
+            count += 1
+        else:
+            total -= adjusted
+    if count == 0:
+        return 0
+    return total // count
+
+def run_query(user_input):
+    sql = "SELECT id, name FROM users WHERE active = 1"
+    q = get_user_input(user_input)
+    execute_sql(q)
+    return sql
+''',
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.py").write_text(
+        '''from app import compute, helper
+
+def main():
+    return compute(helper(5))
+''',
+        encoding="utf-8",
+    )
+    (tmp_path / ".emend" / "rules.yaml").write_text(
+        '''rules:
+  no-print:
+    find: "print($X)"
+    message: "Avoid bare print calls"
+    replace: "logger.info($X)"
+    severity: warning
+  sql-taint:
+    flows-from: "get_user_input($X)"
+    flows-to: "execute_sql($Y)"
+    message: "Untrusted input flows into execute_sql"
+''',
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def test_version_and_help(sample_project: Path) -> None:
+    res = _run(["--version"], sample_project)
+    assert res.returncode == 0
+    assert "emend 0.5.6" in res.stdout
+
+
+def test_find_pattern_selector_and_summary(sample_project: Path) -> None:
+    # Pattern search
+    res = _run(["find", "print($X)", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    matches = json.loads(res.stdout)
+    assert len(matches) == 1
+    assert matches[0]["captures"]["X"] == "val"
+
+    # Count output
+    res = _run(["find", "helper($X)", str(sample_project), "--output=count"], sample_project)
+    assert res.returncode == 0, res.stderr
+    assert int(res.stdout.strip()) >= 2
+
+    # Selector lookup
+    res = _run(["find", f"{sample_project / 'app.py'}::helper[returns]"], sample_project)
+    assert res.returncode == 0, res.stderr
+    assert "int" in res.stdout
+
+    # Summary mode
+    res = _run(["find", str(sample_project / "app.py"), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    summary = json.loads(res.stdout)
+    sym_names = [s["name"] for s in summary[0]["symbols"]]
+    assert "helper" in sym_names
+    assert "compute" in sym_names
+
+
+def test_index_and_editor_search(sample_project: Path) -> None:
+    res = _run(["tool", "index", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["files_indexed"] == 2
+    assert data["symbols_indexed"] >= 6
+    assert data["facts_files"] == 2
+
+    res = _run(["tool", "editor-search", "helper", "--project", str(sample_project), "--mode", "symbol"], sample_project)
+    assert res.returncode == 0, res.stderr
+    hits = json.loads(res.stdout)
+    assert hits["count"] >= 1
+    assert any(it["name"] == "helper" for it in hits["items"])
+
+
+def test_analyze_refs_graph_deadcode_impact_cfg_dsl_dupes_facts_trace(sample_project: Path) -> None:
+    _run(["tool", "index", str(sample_project)], sample_project)
+
+    # refs
+    res = _run(["analyze", "refs", "helper", "--project", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    refs = json.loads(res.stdout)
+    assert len(refs) >= 2
+
+    # callers
+    res = _run(["analyze", "refs", "helper", "--callers", "--project", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    callers = json.loads(res.stdout)
+    assert any("compute" in c for c in callers)
+
+    # graph
+    res = _run(["analyze", "graph", "--project", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    edges = json.loads(res.stdout)
+    assert len(edges) >= 1
+
+    # deadcode
+    res = _run(["analyze", "deadcode", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    dead = json.loads(res.stdout)
+    dead_names = [s["name"] for s in dead["dead_symbols"]]
+    assert "unused_func" in dead_names
+
+    # impact
+    res = _run(["analyze", "impact", "helper", "--project", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    imp = json.loads(res.stdout)
+    assert len(imp["edges"]) >= 1
+
+    # cfg
+    res = _run(["analyze", "cfg", str(sample_project / "app.py"), "--function", "unused_func", "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    cfgs = json.loads(res.stdout)
+    assert len(cfgs) == 1
+    assert len(cfgs[0]["unreachable"]) >= 1
+
+    # dsl-debug
+    res = _run(["analyze", "dsl-debug", str(sample_project / "app.py"), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    dsl = json.loads(res.stdout)
+    assert any(r["dsl"] == "sql" for r in dsl)
+
+    # dupes
+    res = _run(["analyze", "dupes", str(sample_project / "app.py"), "--min-lines", "4", "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    clusters = json.loads(res.stdout)
+    assert len(clusters) >= 1
+
+    # facts Datalog query
+    res = _run(
+        ["analyze", "facts", "--project", str(sample_project), "--query", "?[name, kind] := *symbol[_, _, name, kind, _, _, _]", "--json"],
+        sample_project,
+    )
+    assert res.returncode == 0, res.stderr
+    dl = json.loads(res.stdout)
+    assert dl["headers"] == ["name", "kind"]
+    assert any(r[0] == "helper" for r in dl["rows"])
+
+    # trace flow analysis
+    res = _run(["analyze", "trace", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    flows = json.loads(res.stdout)
+    assert any(f["rule"] == "sql-taint" for f in flows)
+
+
+def test_edit_replace_set_rename_check_and_map(sample_project: Path) -> None:
+    # check detects print($X)
+    res = _run(["check", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 1
+    violations = json.loads(res.stdout)
+    assert any(v["rule"] == "no-print" for v in violations)
+
+    # edit replace dry-run + apply
+    res = _run(["edit", "replace", "print($X)", "log($X)", str(sample_project / "app.py")], sample_project)
+    assert res.returncode == 0, res.stderr
+    assert "-    print(val)" in res.stdout
+    assert "+    log(val)" in res.stdout
+
+    res = _run(["edit", "replace", "print($X)", "log($X)", str(sample_project / "app.py"), "--apply"], sample_project)
+    assert res.returncode == 0, res.stderr
+    assert "log(val)" in (sample_project / "app.py").read_text(encoding="utf-8")
+
+    # edit set component
+    res = _run(["edit", "set", f"{sample_project / 'app.py'}::helper[returns]", " -> float", "--apply"], sample_project)
+    assert res.returncode == 0, res.stderr
+    assert "def helper(x: int) -> float:" in (sample_project / "app.py").read_text(encoding="utf-8")
+
+    # edit rename across files
+    res = _run(
+        ["edit", "rename", f"{sample_project / 'app.py'}::helper", "assist", "--project", str(sample_project), "--apply"],
+        sample_project,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "def assist(" in (sample_project / "app.py").read_text(encoding="utf-8")
+    assert "assist(5)" in (sample_project / "caller.py").read_text(encoding="utf-8")
+
+    # map add / lookup / search / list-modules
+    res = _run(["map", "add", "app.assist", "other.assist_v2", "--project", str(sample_project)], sample_project)
+    assert res.returncode == 0, res.stderr
+    res = _run(["map", "lookup", "app.assist", "--project", str(sample_project), "--json"], sample_project)
+    assert res.returncode == 0, res.stderr
+    hits = json.loads(res.stdout)
+    assert len(hits) == 1
+    assert hits[0]["target_identifier"] == "other.assist_v2"
+
+
+def test_editor_server_and_mcp_stdio(sample_project: Path) -> None:
+    _run(["tool", "index", str(sample_project)], sample_project)
+
+    # Editor JSON-RPC server session
+    rpc_in = "\n".join([
+        json.dumps({"id": 1, "method": "status", "params": {}}),
+        json.dumps({"id": 2, "method": "search", "params": {"query": "helper", "mode": "symbol"}}),
+        json.dumps({"id": 3, "method": "pattern", "params": {"pattern": "print($X)"}}),
+        json.dumps({"id": 4, "method": "shutdown", "params": {}}),
+    ]) + "\n"
+    res = _run(["tool", "editor-server", "--project", str(sample_project)], sample_project, input_text=rpc_in)
+    assert res.returncode == 0, res.stderr
+    lines = [json.loads(l) for l in res.stdout.strip().splitlines()]
+    assert len(lines) == 4
+    assert lines[0]["result"]["backend"] == "rust"
+    assert lines[1]["result"]["count"] >= 1
+    assert lines[2]["result"]["count"] == 1
+    assert lines[3]["result"]["ok"] is True
+
+    # MCP JSON-RPC 2.0 server session
+    mcp_in = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        json.dumps({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "print($X)", "mode": "pattern"}},
+        }),
+        json.dumps({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "facts_query",
+                "arguments": {"query": "?[name] := *symbol[_, _, name, 'function', _, _, _]"},
+            },
+        }),
+    ]) + "\n"
+    res = _run(["tool", "mcp", "--project", str(sample_project)], sample_project, input_text=mcp_in)
+    assert res.returncode == 0, res.stderr
+    mcp_lines = [json.loads(l) for l in res.stdout.strip().splitlines()]
+    assert len(mcp_lines) == 4  # notification has no response
+    assert mcp_lines[0]["result"]["serverInfo"]["name"] == "emend"
+    tool_names = [t["name"] for t in mcp_lines[1]["result"]["tools"]]
+    assert {"search", "transform", "references", "analyze", "check", "facts_query", "mappings"} <= set(tool_names)
+    search_payload = json.loads(mcp_lines[2]["result"]["content"][0]["text"])
+    assert search_payload["count"] == 1
+    facts_payload = json.loads(mcp_lines[3]["result"]["content"][0]["text"])
+    assert any(r[0] == "helper" for r in facts_payload["rows"])

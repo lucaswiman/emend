@@ -1,0 +1,1270 @@
+//! Pure-Rust pattern compilation (zero Python dict roundtrip), parallel
+//! pattern search & replace, unified diff generation, and scope-aware
+//! cross-file refactoring for the standalone Rust binary and library.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use tree_sitter::Node;
+
+use crate::matcher::{
+    find_pattern_spans_in_tree, ArgPattern, DictElementPattern, GlobalName, ImportAlias,
+    NameOrMetavar, ParamPattern, PatternNode,
+};
+use crate::pattern::parse_by_extension;
+use crate::scope::{config_for_ext, LanguageConfig, ScopeResolver};
+use crate::syntax::{replace_pattern_metavars_rs, ParsedMetaVar};
+use crate::transform::FileTransform;
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Pattern Compiler: pattern string -> matcher::PatternNode
+// ---------------------------------------------------------------------------
+
+fn lang_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "ts" | "tsx" | "js" | "jsx" => "typescript",
+        "rs" => "rust",
+        _ => "python",
+    }
+}
+
+fn node_str<'a>(node: Node, src: &'a [u8]) -> &'a str {
+    std::str::from_utf8(&src[node.byte_range()]).unwrap_or("")
+}
+
+fn resolve_placeholder_ident(
+    name: &str,
+    metavars: &FxHashMap<String, ParsedMetaVar>,
+) -> PatternNode {
+    if name == "__EMEND_SPREAD__" {
+        return PatternNode::Ellipsis;
+    }
+    if let Some(mv) = metavars.get(name) {
+        if mv.name == "_" {
+            return PatternNode::AnyExpr;
+        }
+        if let Some(ref tc) = mv.type_constraint {
+            let bare = tc.strip_prefix('!').unwrap_or(tc.as_str());
+            if matches!(
+                bare,
+                "int" | "str" | "call" | "float" | "identifier" | "attr" | "stmt"
+            ) {
+                return PatternNode::TypeConstraint {
+                    kind: tc.clone(),
+                    name: Some(mv.name.clone()),
+                };
+            }
+        }
+        if mv.ellipsis {
+            return PatternNode::EllipsisMetavar(mv.name.clone());
+        }
+        return PatternNode::Metavar(mv.name.clone());
+    }
+    PatternNode::Name(name.to_string())
+}
+
+fn name_or_metavar(raw: &str, metavars: &FxHashMap<String, ParsedMetaVar>) -> NameOrMetavar {
+    if let Some(mv) = metavars.get(raw) {
+        NameOrMetavar::Metavar(mv.name.clone())
+    } else {
+        NameOrMetavar::Literal(raw.to_string())
+    }
+}
+
+fn unquote_string(raw: &str) -> String {
+    let trimmed =
+        raw.trim_start_matches(|c: char| matches!(c, 'r' | 'R' | 'b' | 'B' | 'f' | 'F' | 'u' | 'U'));
+    if (trimmed.starts_with("\"\"\"") && trimmed.ends_with("\"\"\"") && trimmed.len() >= 6)
+        || (trimmed.starts_with("'''") && trimmed.ends_with("'''") && trimmed.len() >= 6)
+    {
+        return trimmed[3..trimmed.len() - 3].to_string();
+    }
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+        || (trimmed.starts_with('`') && trimmed.ends_with('`') && trimmed.len() >= 2)
+    {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    raw.to_string()
+}
+
+fn convert_param(
+    node: Node,
+    src: &[u8],
+    cfg: &LanguageConfig,
+    mvs: &FxHashMap<String, ParsedMetaVar>,
+) -> ParamPattern {
+    let text = node_str(node, src);
+    if let Some(default) = node.child_by_field_name("value") {
+        return ParamPattern::WithDefault(Box::new(ts_to_pattern(default, src, cfg, mvs)));
+    }
+    if node.kind().contains("splat") {
+        let name = node.named_child(0).map(|n| node_str(n, src));
+        let cap = name.and_then(|n| mvs.get(n).map(|mv| mv.name.clone()));
+        if text.starts_with("**") {
+            return ParamPattern::DoubleStar(cap);
+        }
+        return ParamPattern::Star(cap);
+    }
+    let name_node = node
+        .child_by_field_name(cfg.symbols.name_field())
+        .or_else(|| node.named_child(0))
+        .unwrap_or(node);
+    if name_node.kind().contains("splat") {
+        return convert_param(name_node, src, cfg, mvs);
+    }
+    let raw = node_str(name_node, src);
+    if let Some(mv) = mvs.get(raw) {
+        if mv.ellipsis {
+            return ParamPattern::Ellipsis;
+        }
+    }
+    ParamPattern::Any
+}
+
+fn ts_to_pattern(
+    node: Node,
+    src: &[u8],
+    cfg: &LanguageConfig,
+    mvs: &FxHashMap<String, ParsedMetaVar>,
+) -> PatternNode {
+    let kind = node.kind();
+    let pm = &cfg.pattern_matching;
+
+    // Unwrap expression_statement / parenthesized_expression
+    if kind == "expression_statement" || kind == "parenthesized_expression" {
+        if let Some(child) = node.named_child(0) {
+            return ts_to_pattern(child, src, cfg, mvs);
+        }
+    }
+
+    // Decorated definition
+    if !pm.decorated_def.is_empty() && kind == pm.decorated_def {
+        let mut decorators = Vec::new();
+        let mut def_node = None;
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "decorator" {
+                if let Some(inner) = child.named_child(0) {
+                    decorators.push(ts_to_pattern(inner, src, cfg, mvs));
+                }
+            } else {
+                def_node = Some(child);
+            }
+        }
+        if let Some(def) = def_node {
+            let mut pat = ts_to_pattern(def, src, cfg, mvs);
+            match &mut pat {
+                PatternNode::FuncDef {
+                    decorators: ref mut d,
+                    ..
+                }
+                | PatternNode::ClassDef {
+                    decorators: ref mut d,
+                    ..
+                } => {
+                    *d = decorators;
+                }
+                _ => {}
+            }
+            return pat;
+        }
+    }
+
+    // Identifier / type_identifier
+    if kind == pm.identifier
+        || pm.extra_identifiers.iter().any(|k| k == kind)
+        || kind == "identifier"
+    {
+        return resolve_placeholder_ident(node_str(node, src), mvs);
+    }
+
+    // Literals
+    if kind == pm.integer || kind == "integer" || kind == "number" || kind == "integer_literal" {
+        let raw = node_str(node, src);
+        return PatternNode::Integer(raw.to_string());
+    }
+    if kind == pm.float || kind == "float" || kind == "float_literal" {
+        return PatternNode::Float(node_str(node, src).to_string());
+    }
+    if kind == pm.string || kind == "string" || kind == "string_literal" {
+        return PatternNode::StringLiteral(Some(unquote_string(node_str(node, src))));
+    }
+    if !pm.true_literal.is_empty() && kind == pm.true_literal {
+        return PatternNode::BoolLiteral(true);
+    }
+    if !pm.false_literal.is_empty() && kind == pm.false_literal {
+        return PatternNode::BoolLiteral(false);
+    }
+    if !pm.none_literal.is_empty() && kind == pm.none_literal {
+        return PatternNode::NoneLiteral;
+    }
+
+    // Call
+    if !pm.call.is_empty() && kind == pm.call {
+        let func_node = node
+            .child_by_field_name(&pm.func_field)
+            .or_else(|| node.named_child(0));
+        let func = func_node
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let mut args = Vec::new();
+        let mut has_ellipsis = false;
+        if let Some(args_node) = node
+            .child_by_field_name(&pm.args_field)
+            .or_else(|| node.named_child(1))
+        {
+            let mut cursor = args_node.walk();
+            for child in args_node.named_children(&mut cursor) {
+                let ck = child.kind();
+                if ck == pm.list_splat || ck == "list_splat" || ck == "spread_element" {
+                    let inner = child
+                        .named_child(0)
+                        .map(|n| ts_to_pattern(n, src, cfg, mvs))
+                        .unwrap_or(PatternNode::AnyExpr);
+                    args.push(ArgPattern::Star(inner));
+                } else if ck == pm.dictionary_splat || ck == "dictionary_splat" {
+                    let inner = child
+                        .named_child(0)
+                        .map(|n| ts_to_pattern(n, src, cfg, mvs))
+                        .unwrap_or(PatternNode::AnyExpr);
+                    if matches!(inner, PatternNode::Ellipsis) {
+                        has_ellipsis = true;
+                        args.push(ArgPattern::Ellipsis);
+                    } else {
+                        args.push(ArgPattern::DoubleStar(inner));
+                    }
+                } else {
+                    let p = ts_to_pattern(child, src, cfg, mvs);
+                    match p {
+                        PatternNode::Ellipsis => {
+                            has_ellipsis = true;
+                            args.push(ArgPattern::Ellipsis);
+                        }
+                        PatternNode::EllipsisMetavar(name) => {
+                            has_ellipsis = true;
+                            args.push(ArgPattern::EllipsisMetavar(name));
+                        }
+                        other => args.push(ArgPattern::Pattern(other)),
+                    }
+                }
+            }
+        }
+        return PatternNode::Call {
+            func: Box::new(func),
+            args,
+            exact_args: !has_ellipsis,
+        };
+    }
+
+    // Keyword argument
+    if !pm.keyword_argument.is_empty() && kind == pm.keyword_argument {
+        let key = node
+            .child_by_field_name("name")
+            .map(|n| {
+                let raw = node_str(n, src);
+                mvs.get(raw)
+                    .map(|mv| mv.name.clone())
+                    .unwrap_or_else(|| raw.to_string())
+            })
+            .unwrap_or_default();
+        let value = node
+            .child_by_field_name("value")
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        return PatternNode::KeywordArg {
+            key,
+            value: Box::new(value),
+        };
+    }
+
+    // Attribute access (`obj.attr`)
+    if !pm.attribute.is_empty() && kind == pm.attribute {
+        let value = node
+            .child_by_field_name(&pm.object_field)
+            .or_else(|| node.named_child(0))
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let attr = node
+            .child_by_field_name(&pm.attr_field)
+            .or_else(|| node.named_child(1))
+            .map(|n| node_str(n, src).to_string())
+            .unwrap_or_default();
+        return PatternNode::Attr {
+            value: Box::new(value),
+            attr,
+        };
+    }
+
+    // Subscript
+    if !pm.subscript.is_empty() && kind == pm.subscript {
+        let value = node
+            .child_by_field_name(&pm.value_field)
+            .or_else(|| node.named_child(0))
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let mut slices = Vec::new();
+        let mut cursor = node.walk();
+        for (idx, child) in node.named_children(&mut cursor).enumerate() {
+            if idx == 0 {
+                continue;
+            }
+            slices.push(ts_to_pattern(child, src, cfg, mvs));
+        }
+        return PatternNode::Subscript {
+            value: Box::new(value),
+            slices,
+        };
+    }
+
+    // Function definition
+    if !pm.function_def.is_empty() && kind == pm.function_def {
+        let is_async = node_str(node, src).trim_start().starts_with("async ");
+        let name = node
+            .child_by_field_name(cfg.symbols.name_field())
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let mut params = Vec::new();
+        if let Some(pnode) = node.child_by_field_name(cfg.symbols.parameters_field()) {
+            let mut cursor = pnode.walk();
+            for child in pnode.named_children(&mut cursor) {
+                params.push(convert_param(child, src, cfg, mvs));
+            }
+        }
+        return PatternNode::FuncDef {
+            name: Box::new(name),
+            params,
+            decorators: Vec::new(),
+            is_async: if is_async { Some(true) } else { None },
+        };
+    }
+
+    // Class definition
+    if !pm.class_def.is_empty() && kind == pm.class_def {
+        let name = node
+            .child_by_field_name(cfg.symbols.name_field())
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let mut bases = Vec::new();
+        if let Some(bnode) = node.child_by_field_name("superclasses") {
+            let mut cursor = bnode.walk();
+            for child in bnode.named_children(&mut cursor) {
+                bases.push(ts_to_pattern(child, src, cfg, mvs));
+            }
+        }
+        return PatternNode::ClassDef {
+            name: Box::new(name),
+            bases,
+            decorators: Vec::new(),
+        };
+    }
+
+    // Assignments
+    if kind == "assignment" || kind == "assignment_expression" {
+        let left = node
+            .child_by_field_name(&pm.left_field)
+            .or_else(|| node.named_child(0))
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let right = node
+            .child_by_field_name(&pm.right_field)
+            .or_else(|| node.named_child(1))
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        if let Some(ann) = node.child_by_field_name(&pm.annotation_field) {
+            return PatternNode::AnnAssign {
+                target: Box::new(left),
+                annotation: Box::new(ts_to_pattern(ann, src, cfg, mvs)),
+                value: node
+                    .child_by_field_name(&pm.right_field)
+                    .map(|n| Box::new(ts_to_pattern(n, src, cfg, mvs))),
+            };
+        }
+        return PatternNode::Assign {
+            target: Box::new(left),
+            value: Box::new(right),
+        };
+    }
+    if kind == "augmented_assignment" {
+        let left = node
+            .child_by_field_name(&pm.left_field)
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let op = node
+            .child_by_field_name(&pm.operator_field)
+            .map(|n| node_str(n, src).to_string())
+            .unwrap_or_default();
+        let right = node
+            .child_by_field_name(&pm.right_field)
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        return PatternNode::AugAssign {
+            target: Box::new(left),
+            op,
+            value: Box::new(right),
+        };
+    }
+
+    // Binary / boolean / unary / comparison
+    if kind == pm.binary_operator || kind == pm.boolean_operator {
+        let left = node
+            .child_by_field_name(&pm.left_field)
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let op = node
+            .child_by_field_name(&pm.operator_field)
+            .map(|n| node_str(n, src).to_string())
+            .unwrap_or_default();
+        let right = node
+            .child_by_field_name(&pm.right_field)
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        return PatternNode::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        };
+    }
+    if kind == pm.unary_operator || kind == pm.not_operator {
+        let op = node
+            .child_by_field_name(&pm.operator_field)
+            .map(|n| node_str(n, src).to_string())
+            .unwrap_or_else(|| {
+                if kind == pm.not_operator {
+                    "not".to_string()
+                } else {
+                    String::new()
+                }
+            });
+        let operand = node
+            .child_by_field_name("argument")
+            .or_else(|| node.named_child(0))
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        return PatternNode::UnaryOp {
+            op,
+            operand: Box::new(operand),
+        };
+    }
+    if kind == pm.comparison_operator {
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        if let Some(first) = children.first() {
+            let left = ts_to_pattern(*first, src, cfg, mvs);
+            let mut ops = Vec::new();
+            let mut i = 1;
+            while i < children.len() {
+                if !children[i].is_named() {
+                    let op = node_str(children[i], src).to_string();
+                    if i + 1 < children.len() {
+                        ops.push((op, ts_to_pattern(children[i + 1], src, cfg, mvs)));
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            return PatternNode::Compare {
+                left: Box::new(left),
+                ops,
+            };
+        }
+    }
+
+    // List / Tuple / Set / Dict
+    if kind == pm.list {
+        let mut cursor = node.walk();
+        let elems: Vec<PatternNode> = node
+            .named_children(&mut cursor)
+            .map(|c| ts_to_pattern(c, src, cfg, mvs))
+            .collect();
+        return if elems.is_empty() {
+            PatternNode::EmptyList
+        } else {
+            PatternNode::List(elems)
+        };
+    }
+    if kind == pm.tuple {
+        let mut cursor = node.walk();
+        let elems: Vec<PatternNode> = node
+            .named_children(&mut cursor)
+            .map(|c| ts_to_pattern(c, src, cfg, mvs))
+            .collect();
+        return PatternNode::Tuple(elems);
+    }
+    if kind == pm.set {
+        let mut cursor = node.walk();
+        let elems: Vec<PatternNode> = node
+            .named_children(&mut cursor)
+            .map(|c| ts_to_pattern(c, src, cfg, mvs))
+            .collect();
+        return PatternNode::Set(elems);
+    }
+    if kind == pm.dict {
+        let mut elems = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "pair" {
+                let k = child
+                    .child_by_field_name("key")
+                    .map(|n| ts_to_pattern(n, src, cfg, mvs))
+                    .unwrap_or(PatternNode::AnyExpr);
+                let v = child
+                    .child_by_field_name("value")
+                    .map(|n| ts_to_pattern(n, src, cfg, mvs))
+                    .unwrap_or(PatternNode::AnyExpr);
+                match k {
+                    PatternNode::Ellipsis => elems.push(DictElementPattern::Ellipsis),
+                    PatternNode::EllipsisMetavar(name) => {
+                        elems.push(DictElementPattern::EllipsisMetavar(name))
+                    }
+                    _ => elems.push(DictElementPattern::Pair { key: k, value: v }),
+                }
+            } else if child.kind() == "dictionary_splat" {
+                let inner = child
+                    .named_child(0)
+                    .map(|n| ts_to_pattern(n, src, cfg, mvs))
+                    .unwrap_or(PatternNode::AnyExpr);
+                match inner {
+                    PatternNode::Ellipsis => elems.push(DictElementPattern::Ellipsis),
+                    PatternNode::EllipsisMetavar(name) => {
+                        elems.push(DictElementPattern::EllipsisMetavar(name))
+                    }
+                    other => elems.push(DictElementPattern::Spread(other)),
+                }
+            }
+        }
+        return PatternNode::Dict(elems);
+    }
+
+    // Statements
+    if kind == "return_statement" {
+        let val = node
+            .named_child(0)
+            .map(|n| Box::new(ts_to_pattern(n, src, cfg, mvs)));
+        return PatternNode::Return { value: val };
+    }
+    if !pm.raise_stmt.is_empty() && kind == pm.raise_stmt {
+        let exc = node
+            .named_child(0)
+            .map(|n| Box::new(ts_to_pattern(n, src, cfg, mvs)));
+        return PatternNode::Raise { exc };
+    }
+    if !pm.assert_stmt.is_empty() && kind == pm.assert_stmt {
+        let test = node
+            .named_child(0)
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let msg = node
+            .named_child(1)
+            .map(|n| Box::new(ts_to_pattern(n, src, cfg, mvs)));
+        return PatternNode::Assert {
+            test: Box::new(test),
+            msg,
+        };
+    }
+    if !pm.delete_stmt.is_empty() && kind == pm.delete_stmt {
+        let target = node
+            .named_child(0)
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        return PatternNode::Delete {
+            target: Box::new(target),
+        };
+    }
+    if !pm.global_stmt.is_empty() && kind == pm.global_stmt {
+        let mut cursor = node.walk();
+        let names = node
+            .named_children(&mut cursor)
+            .map(|c| {
+                let raw = node_str(c, src);
+                mvs.get(raw)
+                    .map(|mv| GlobalName::Metavar(mv.name.clone()))
+                    .unwrap_or_else(|| GlobalName::Literal(raw.to_string()))
+            })
+            .collect();
+        return PatternNode::Global { names };
+    }
+    if !pm.nonlocal_stmt.is_empty() && kind == pm.nonlocal_stmt {
+        let mut cursor = node.walk();
+        let names = node
+            .named_children(&mut cursor)
+            .map(|c| {
+                let raw = node_str(c, src);
+                mvs.get(raw)
+                    .map(|mv| GlobalName::Metavar(mv.name.clone()))
+                    .unwrap_or_else(|| GlobalName::Literal(raw.to_string()))
+            })
+            .collect();
+        return PatternNode::Nonlocal { names };
+    }
+    if !pm.await_expr.is_empty() && kind == pm.await_expr {
+        let value = node
+            .named_child(0)
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        return PatternNode::Await {
+            value: Box::new(value),
+        };
+    }
+    if !pm.import_stmt.is_empty() && kind == pm.import_stmt {
+        let mut cursor = node.walk();
+        let mut names = Vec::new();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "aliased_import" {
+                let n = child
+                    .child_by_field_name("name")
+                    .map(|c| name_or_metavar(node_str(c, src), mvs))
+                    .unwrap_or_else(|| NameOrMetavar::Literal(String::new()));
+                let a = child
+                    .child_by_field_name("alias")
+                    .map(|c| name_or_metavar(node_str(c, src), mvs));
+                names.push(ImportAlias { name: n, asname: a });
+            } else {
+                names.push(ImportAlias {
+                    name: name_or_metavar(node_str(child, src), mvs),
+                    asname: None,
+                });
+            }
+        }
+        return PatternNode::Import { names };
+    }
+    if !pm.import_from_stmt.is_empty() && kind == pm.import_from_stmt {
+        let module = node
+            .child_by_field_name("module_name")
+            .map(|c| name_or_metavar(node_str(c, src), mvs));
+        let mut names = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if Some(child.id()) == node.child_by_field_name("module_name").map(|n| n.id()) {
+                continue;
+            }
+            if child.kind() == "aliased_import" {
+                let n = child
+                    .child_by_field_name("name")
+                    .map(|c| name_or_metavar(node_str(c, src), mvs))
+                    .unwrap_or_else(|| NameOrMetavar::Literal(String::new()));
+                let a = child
+                    .child_by_field_name("alias")
+                    .map(|c| name_or_metavar(node_str(c, src), mvs));
+                names.push(ImportAlias { name: n, asname: a });
+            } else {
+                names.push(ImportAlias {
+                    name: name_or_metavar(node_str(child, src), mvs),
+                    asname: None,
+                });
+            }
+        }
+        return PatternNode::ImportFrom { module, names };
+    }
+    if kind == "if_statement" {
+        let test = node
+            .child_by_field_name(&pm.condition_field)
+            .or_else(|| node.named_child(0))
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        return PatternNode::IfStmt {
+            test: Box::new(test),
+        };
+    }
+    if kind == "while_statement" {
+        let test = node
+            .child_by_field_name(&pm.condition_field)
+            .or_else(|| node.named_child(0))
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        return PatternNode::WhileStmt {
+            test: Box::new(test),
+        };
+    }
+    if kind == "for_statement" {
+        let target = node
+            .child_by_field_name(&pm.target_field)
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let iter = node
+            .child_by_field_name(&pm.iter_field)
+            .map(|n| ts_to_pattern(n, src, cfg, mvs))
+            .unwrap_or(PatternNode::AnyExpr);
+        let is_async = node_str(node, src).trim_start().starts_with("async ");
+        return PatternNode::ForStmt {
+            target: Box::new(target),
+            iter: Box::new(iter),
+            is_async,
+        };
+    }
+    if kind == "try_statement" {
+        return PatternNode::TryStmt;
+    }
+    if kind == "except_clause" {
+        let exc = node
+            .named_child(0)
+            .map(|n| Box::new(ts_to_pattern(n, src, cfg, mvs)));
+        return PatternNode::ExceptHandler {
+            exception_type: exc,
+            name: None,
+        };
+    }
+
+    // Generic CST syntax fallback (handles Rust `Vec::new()`, turbofish, TS syntax, etc.)
+    if node.named_child_count() == 0 {
+        PatternNode::Syntax {
+            kind: kind.to_string(),
+            text: Some(node_str(node, src).to_string()),
+            children: Vec::new(),
+        }
+    } else {
+        let mut cursor = node.walk();
+        let children = node
+            .named_children(&mut cursor)
+            .map(|c| ts_to_pattern(c, src, cfg, mvs))
+            .collect();
+        PatternNode::Syntax {
+            kind: kind.to_string(),
+            text: None,
+            children,
+        }
+    }
+}
+
+/// Compile an emend pattern string directly into a Rust `PatternNode`.
+pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, String> {
+    let lang = lang_for_ext(ext);
+    let (mut temp_code, entries) = replace_pattern_metavars_rs(pattern_str, lang)?;
+    let mut mvs: FxHashMap<String, ParsedMetaVar> = entries.into_iter().collect();
+
+    // Python glob shielding (`def test_*` / `class My*`)
+    let mut glob_name: Option<String> = None;
+    if lang == "python" {
+        let trimmed = temp_code.trim_start();
+        for prefix in ["async def ", "def ", "class "] {
+            if let Some(after) = trimmed.strip_prefix(prefix) {
+                let ident_end = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '*' | '?')))
+                    .unwrap_or(after.len());
+                let name = &after[..ident_end];
+                let mut rest = after[ident_end..].to_string();
+                let mut replacement_name = name.to_string();
+                if name.contains('*') || name.contains('?') {
+                    glob_name = Some(name.to_string());
+                    replacement_name = "__GLOB_NAME__".to_string();
+                    if !rest.trim_start().starts_with('(') {
+                        rest = format!("(__META__GLOB_ELLIPSIS__){rest}");
+                        mvs.insert(
+                            "__META__GLOB_ELLIPSIS__".to_string(),
+                            ParsedMetaVar {
+                                name: "_GLOB_ELLIPSIS".to_string(),
+                                ellipsis: true,
+                                type_constraint: None,
+                            },
+                        );
+                    }
+                }
+                let mut rebuilt = format!("{prefix}{replacement_name}{rest}");
+                if !rebuilt.trim_end().ends_with(':') && !rest.contains('\n') {
+                    rebuilt = format!("{}:", rebuilt.trim_end());
+                }
+                temp_code = rebuilt;
+                break;
+            }
+        }
+    }
+
+    let cfg = config_for_ext(ext);
+    // Wrap standalone Python compound headers with a body so tree-sitter parses cleanly.
+    let wrapped;
+    let source = if lang == "python"
+        && temp_code.trim_start().starts_with("except")
+        && temp_code.trim_end().ends_with(':')
+    {
+        wrapped = format!("try:\n    pass\n{}\n    pass", temp_code.trim());
+        wrapped.as_str()
+    } else if lang == "python" && temp_code.trim() == "try:" {
+        wrapped = "try:\n    pass\nexcept:\n    pass".to_string();
+        wrapped.as_str()
+    } else if lang == "python" && temp_code.trim_end().ends_with(':') && !temp_code.contains('\n') {
+        wrapped = format!("{}\n    pass", temp_code.trim_end());
+        wrapped.as_str()
+    } else {
+        temp_code.as_str()
+    };
+
+    let tree = parse_by_extension(source, ext)
+        .ok_or_else(|| format!("Failed to parse pattern {pattern_str:?}"))?;
+    let terminated;
+    let (source, tree) = if tree.root_node().has_error() {
+        terminated = format!("{source};");
+        let t2 = parse_by_extension(&terminated, ext)
+            .ok_or_else(|| format!("Failed to parse pattern {pattern_str:?}"))?;
+        (terminated.as_str(), t2)
+    } else {
+        (source, tree)
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return Err(format!("Invalid pattern syntax: {pattern_str:?}"));
+    }
+
+    let mut pattern_node = None;
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        if cfg
+            .pattern_matching
+            .statement_nodes
+            .iter()
+            .any(|s| s == child.kind())
+        {
+            pattern_node = Some(child);
+            break;
+        }
+    }
+    let node = pattern_node
+        .or_else(|| root.named_child(0))
+        .ok_or_else(|| format!("No named nodes found in pattern {pattern_str:?}"))?;
+
+    let mut ir = ts_to_pattern(node, source.as_bytes(), cfg, &mvs);
+    if let Some(g) = glob_name {
+        match &mut ir {
+            PatternNode::FuncDef { name, .. } | PatternNode::ClassDef { name, .. } => {
+                *name = Box::new(PatternNode::NameGlob(g));
+            }
+            _ => {}
+        }
+    }
+    Ok(ir)
+}
+
+/// Compile a `--within` / `--not-within` constraint string into a `PatternNode`.
+pub fn compile_constraint_rs(constraint: &str, ext: &str) -> Result<PatternNode, String> {
+    let trimmed = constraint.trim();
+    match trimmed {
+        "def" => {
+            return Ok(PatternNode::FuncDef {
+                name: Box::new(PatternNode::AnyExpr),
+                params: vec![ParamPattern::Ellipsis],
+                decorators: vec![PatternNode::Ellipsis],
+                is_async: None,
+            })
+        }
+        "async def" => {
+            return Ok(PatternNode::FuncDef {
+                name: Box::new(PatternNode::AnyExpr),
+                params: vec![ParamPattern::Ellipsis],
+                decorators: vec![PatternNode::Ellipsis],
+                is_async: Some(true),
+            })
+        }
+        "class" => {
+            return Ok(PatternNode::ClassDef {
+                name: Box::new(PatternNode::AnyExpr),
+                bases: vec![PatternNode::Ellipsis],
+                decorators: vec![PatternNode::Ellipsis],
+            })
+        }
+        "if" => {
+            return Ok(PatternNode::NodeKindMatch(vec![
+                "if_statement".into(),
+                "conditional_expression".into(),
+                "if_expression".into(),
+            ]))
+        }
+        "for" => {
+            return Ok(PatternNode::NodeKindMatch(vec![
+                "for_statement".into(),
+                "for_in_statement".into(),
+                "for_expression".into(),
+                "list_comprehension".into(),
+                "set_comprehension".into(),
+                "dictionary_comprehension".into(),
+                "generator_expression".into(),
+            ]))
+        }
+        "while" => {
+            return Ok(PatternNode::NodeKindMatch(vec![
+                "while_statement".into(),
+                "while_expression".into(),
+            ]))
+        }
+        "try" => return Ok(PatternNode::NodeKindMatch(vec!["try_statement".into()])),
+        "with" => return Ok(PatternNode::NodeKindMatch(vec!["with_statement".into()])),
+        _ => {}
+    }
+
+    for kw in ["async def", "def", "class"] {
+        if let Some(rest) = trimmed.strip_prefix(&format!("{kw} ")) {
+            let pat = rest.trim().trim_end_matches(':').trim();
+            let name_node = if pat.contains('*') || pat.contains('?') {
+                PatternNode::NameGlob(pat.to_string())
+            } else {
+                PatternNode::Name(pat.to_string())
+            };
+            if kw == "class" {
+                return Ok(PatternNode::ClassDef {
+                    name: Box::new(name_node),
+                    bases: vec![PatternNode::Ellipsis],
+                    decorators: vec![PatternNode::Ellipsis],
+                });
+            }
+            return Ok(PatternNode::FuncDef {
+                name: Box::new(name_node),
+                params: vec![ParamPattern::Ellipsis],
+                decorators: vec![PatternNode::Ellipsis],
+                is_async: if kw == "async def" { Some(true) } else { None },
+            });
+        }
+    }
+
+    compile_pattern_rs(trimmed, ext)
+}
+
+// ---------------------------------------------------------------------------
+// Parallel pattern search, replacement, and unified diffs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatternMatchRs {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub matched_text: String,
+    pub captures: HashMap<String, String>,
+    #[serde(skip)]
+    pub capture_spans: Vec<(String, usize, usize, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileDiffRs {
+    pub file: String,
+    pub diff: String,
+    pub replacements: usize,
+}
+
+/// Find all matches of `pattern_str` across `files` in parallel.
+pub fn find_pattern_in_files_rs(
+    pattern_str: &str,
+    files: &[String],
+    inside: Option<&str>,
+    not_inside: Option<&str>,
+) -> Result<Vec<PatternMatchRs>, String> {
+    // Group files by extension so each grammar compiles once.
+    let mut by_ext: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    for f in files {
+        let ext = Path::new(f)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("py")
+            .to_string();
+        by_ext.entry(ext).or_default().push(f.clone());
+    }
+
+    let mut all_hits = Vec::new();
+    for (ext, group_files) in by_ext {
+        let pat = compile_pattern_rs(pattern_str, &ext)?;
+        let inside_pat = inside.map(|c| compile_constraint_rs(c, &ext)).transpose()?;
+        let not_inside_pat = not_inside
+            .map(|c| compile_constraint_rs(c, &ext))
+            .transpose()?;
+        let cfg = config_for_ext(&ext);
+
+        let group_hits: Vec<Vec<PatternMatchRs>> = group_files
+            .par_iter()
+            .filter_map(|path| {
+                let bytes = std::fs::read(path).ok()?;
+                let source = String::from_utf8_lossy(&bytes);
+                let tree = parse_by_extension(&source, &ext)?;
+                let spans = find_pattern_spans_in_tree(
+                    &tree,
+                    source.as_bytes(),
+                    path,
+                    &pat,
+                    inside_pat.as_ref(),
+                    not_inside_pat.as_ref(),
+                    cfg,
+                );
+                if spans.is_empty() {
+                    return None;
+                }
+                let hits = spans
+                    .into_iter()
+                    .map(|s| {
+                        let mut captures = HashMap::with_capacity(s.captures.len());
+                        let mut capture_spans = Vec::with_capacity(s.captures.len());
+                        for (k, (text, ranges)) in s.captures {
+                            for (sb, eb, _, _, _, _) in ranges {
+                                capture_spans.push((k.clone(), sb, eb, text.clone()));
+                            }
+                            captures.insert(k, text);
+                        }
+                        PatternMatchRs {
+                            file: s.file,
+                            line: s.line,
+                            column: s.column,
+                            end_line: s.end_line,
+                            end_column: s.end_column,
+                            start_byte: s.start_byte,
+                            end_byte: s.end_byte,
+                            matched_text: s.text,
+                            captures,
+                            capture_spans,
+                        }
+                    })
+                    .collect();
+                Some(hits)
+            })
+            .collect();
+        all_hits.extend(group_hits.into_iter().flatten());
+    }
+
+    all_hits.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.start_byte.cmp(&b.start_byte)));
+    Ok(all_hits)
+}
+
+/// Interpolate captured metavariables (`$...NAME` and `$NAME`) into a replacement template.
+pub fn interpolate_replacement(template: &str, captures: &HashMap<String, String>) -> String {
+    let mut keys: Vec<&String> = captures.keys().collect();
+    keys.sort_by(|a, b| b.len().cmp(&a.len()));
+    let mut result = template.to_string();
+    for k in keys {
+        let val = &captures[k];
+        result = result.replace(&format!("$...{k}"), val);
+        result = result.replace(&format!("${k}"), val);
+    }
+    result
+}
+
+/// Generate a standard unified diff between `old_text` and `new_text`.
+pub fn unified_diff_rs(file_path: &str, old_text: &str, new_text: &str) -> String {
+    if old_text == new_text {
+        return String::new();
+    }
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+
+    // Find common prefix & suffix for fast minimal diff hunks
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let ctx = 3usize;
+    let hunk_start = prefix.saturating_sub(ctx);
+    let old_end = (old_lines.len() - suffix + ctx).min(old_lines.len());
+    let new_end = (new_lines.len() - suffix + ctx).min(new_lines.len());
+
+    let mut out = format!("--- a/{file_path}\n+++ b/{file_path}\n");
+    out.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        hunk_start + 1,
+        old_end - hunk_start,
+        hunk_start + 1,
+        new_end - hunk_start
+    ));
+    for line in &old_lines[hunk_start..prefix] {
+        out.push_str(&format!(" {line}\n"));
+    }
+    for line in &old_lines[prefix..old_lines.len() - suffix] {
+        out.push_str(&format!("-{line}\n"));
+    }
+    for line in &new_lines[prefix..new_lines.len() - suffix] {
+        out.push_str(&format!("+{line}\n"));
+    }
+    for line in &old_lines[old_lines.len() - suffix..old_end] {
+        out.push_str(&format!(" {line}\n"));
+    }
+    out
+}
+
+/// Pattern-based replacement across `files` with optional `--apply`.
+pub fn replace_pattern_in_files_rs(
+    pattern_str: &str,
+    replacement: &str,
+    files: &[String],
+    inside: Option<&str>,
+    not_inside: Option<&str>,
+    apply: bool,
+) -> Result<Vec<FileDiffRs>, String> {
+    let matches = find_pattern_in_files_rs(pattern_str, files, inside, not_inside)?;
+    let mut by_file: FxHashMap<String, Vec<PatternMatchRs>> = FxHashMap::default();
+    for m in matches {
+        by_file.entry(m.file.clone()).or_default().push(m);
+    }
+
+    let mut diffs = Vec::new();
+    let mut file_keys: Vec<String> = by_file.keys().cloned().collect();
+    file_keys.sort();
+
+    for file in file_keys {
+        let mut hits = by_file.remove(&file).unwrap_or_default();
+        hits.sort_by_key(|h| (h.start_byte, std::cmp::Reverse(h.end_byte)));
+
+        let old_text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let mut ft = FileTransform::new(old_text.clone());
+        let mut last_end = 0usize;
+        let mut count = 0usize;
+        for h in hits {
+            if h.start_byte < last_end {
+                continue; // skip nested/overlapping match
+            }
+            let repl = interpolate_replacement(replacement, &h.captures);
+            ft.replace_range(h.start_byte, h.end_byte, repl);
+            last_end = h.end_byte;
+            count += 1;
+        }
+        if count == 0 {
+            continue;
+        }
+        let Some(new_text) = ft.apply() else {
+            continue;
+        };
+        let diff = unified_diff_rs(&file, &old_text, &new_text);
+        if !diff.is_empty() {
+            if apply {
+                std::fs::write(&file, &new_text).map_err(|e| e.to_string())?;
+            }
+            diffs.push(FileDiffRs {
+                file,
+                diff,
+                replacements: count,
+            });
+        }
+    }
+    Ok(diffs)
+}
+
+/// Scope-aware cross-file symbol rename in pure Rust.
+pub fn rename_symbol_in_project_rs(
+    project_root: &Path,
+    file_path: &Path,
+    symbol_path: &[String],
+    new_name: &str,
+    apply: bool,
+) -> Result<Vec<FileDiffRs>, String> {
+    let abs_file = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    let ext = abs_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("py");
+    let cfg = config_for_ext(ext);
+    let source = std::fs::read_to_string(&abs_file).map_err(|e| e.to_string())?;
+    let tree =
+        parse_by_extension(&source, ext).ok_or_else(|| "Failed to parse target file".to_string())?;
+
+    let mut resolver = ScopeResolver::new(cfg.clone(), project_root.to_path_buf());
+    resolver.index_file(&abs_file, &source, &tree);
+
+    let sym_suffix = symbol_path.join(&cfg.qualified_names.module_separator);
+    let target_qn = resolver
+        .file_scopes
+        .get(&abs_file)
+        .and_then(|fs| {
+            fs.definitions
+                .iter()
+                .find(|(qn, _)| {
+                    qn.name == sym_suffix
+                        || qn
+                            .name
+                            .ends_with(&format!("{}{sym_suffix}", cfg.qualified_names.module_separator))
+                })
+                .map(|(qn, _)| qn.name.clone())
+        })
+        .ok_or_else(|| format!("Symbol {sym_suffix:?} not found in {}", abs_file.display()))?;
+
+    // Collect candidate project files of the same language
+    let exts: &[&str] = match ext {
+        "py" | "pyi" => &["py", "pyi"],
+        "ts" | "tsx" | "js" | "jsx" => &["ts", "tsx", "js", "jsx"],
+        "rs" => &["rs"],
+        other => &[other],
+    };
+    let all_files = crate::scanner::collect_files(project_root, exts, crate::scanner::SKIP_DIRS);
+    let old_leaf = symbol_path.last().map(String::as_str).unwrap_or("");
+
+    let mut diffs = Vec::new();
+    for f in all_files {
+        let Ok(content) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        if !content.contains(old_leaf) {
+            continue;
+        }
+        let f_ext = f.extension().and_then(|e| e.to_str()).unwrap_or(ext);
+        let Some(ftree) = parse_by_extension(&content, f_ext) else {
+            continue;
+        };
+        let mut r = ScopeResolver::new(cfg.clone(), project_root.to_path_buf());
+        r.index_file(&f, &content, &ftree);
+        let Ok(updated) = r.rename_symbol_content_rs(&f, &content, &target_qn, new_name) else {
+            continue;
+        };
+        if updated != content {
+            let f_str = f.to_string_lossy().into_owned();
+            let diff = unified_diff_rs(&f_str, &content, &updated);
+            if apply {
+                std::fs::write(&f, &updated).map_err(|e| e.to_string())?;
+            }
+            diffs.push(FileDiffRs {
+                file: f_str,
+                diff,
+                replacements: 1,
+            });
+        }
+    }
+
+    Ok(diffs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_rust_pattern_compile_and_replace() {
+        let tmp = std::env::temp_dir().join(format!(
+            "emend_refactor_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sample = tmp.join("app.py");
+        std::fs::write(&sample, "def run(x):\n    print(x)\n    print('hi')\n").unwrap();
+
+        let files = vec![sample.to_string_lossy().into_owned()];
+        let hits = find_pattern_in_files_rs("print($MSG)", &files, Some("def"), None).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].captures.get("MSG").map(String::as_str), Some("x"));
+
+        let diffs = replace_pattern_in_files_rs(
+            "print($MSG)",
+            "logger.info($MSG)",
+            &files,
+            Some("def"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].replacements, 2);
+        let after = std::fs::read_to_string(&sample).unwrap();
+        assert!(after.contains("logger.info(x)"));
+        assert!(after.contains("logger.info('hi')"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

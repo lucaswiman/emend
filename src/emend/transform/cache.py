@@ -28,13 +28,9 @@ def _initialize_cache_connection(conn: sqlite3.Connection) -> None:
 def compact_cache_database(db_path: str | Path) -> None:
     """Give back the disk space a cache database no longer needs.
 
-    SQLite keeps the write-ahead log at its largest size while any connection
-    is open, and an index build writes tens of megabytes through it.  Pages
-    freed by dropping a table stay inside the database file.  This empties
-    the log, and rewrites the file when most of it is free pages.
-
-    Both need every other connection to be between transactions.  When one
-    is not, nothing waits: a later build reclaims the space.
+    Uses Python's sqlite3 here because parse.db is owned by Python sqlite3
+    in the Python process (mixing two separate libsqlite3 instances on the same
+    WAL file in one POSIX process releases fcntl locks and causes disk I/O errors).
     """
     import sqlite3
     from contextlib import closing

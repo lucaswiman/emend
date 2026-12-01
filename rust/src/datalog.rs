@@ -19,7 +19,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -30,7 +32,7 @@ use crate::fact_db::{FactDbInner, ID_BASE};
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-pub(crate) enum DValue {
+pub enum DValue {
     Null,
     Bool(bool),
     Int(i64),
@@ -41,6 +43,20 @@ pub(crate) enum DValue {
 }
 
 impl DValue {
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            DValue::Null => serde_json::Value::Null,
+            DValue::Bool(b) => serde_json::Value::Bool(*b),
+            DValue::Int(i) => serde_json::json!(*i),
+            DValue::Float(f) => serde_json::json!(*f),
+            DValue::Str(s) => serde_json::Value::String(s.clone()),
+            DValue::Bytes(b) => serde_json::json!(b),
+            DValue::List(items) => {
+                serde_json::Value::Array(items.iter().map(DValue::to_json).collect())
+            }
+        }
+    }
+
     fn type_rank(&self) -> u8 {
         match self {
             DValue::Null => 0,
@@ -59,6 +75,7 @@ impl DValue {
         }
     }
 
+    #[cfg(feature = "python")]
     pub(crate) fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
         if obj.is_none() {
             return Ok(DValue::Null);
@@ -104,6 +121,7 @@ impl DValue {
         }
     }
 
+    #[cfg(feature = "python")]
     pub(crate) fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(match self {
             DValue::Null => py.None(),
@@ -1331,7 +1349,7 @@ fn as_bool(v: &DValue) -> bool {
 // Stratification & Execution Engine
 // ---------------------------------------------------------------------------
 
-pub(crate) struct QueryResult {
+pub struct QueryResult {
     pub headers: Vec<String>,
     pub rows: Vec<Vec<DValue>>,
 }

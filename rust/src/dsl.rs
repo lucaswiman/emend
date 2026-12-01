@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
@@ -1277,6 +1278,7 @@ pub fn find_regex_group_references_rs(
 // PyO3 entry points
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (file_path, source, dsls=None))]
 pub fn detect_dsl_regions(
@@ -1288,6 +1290,7 @@ pub fn detect_dsl_regions(
     Ok(py.detach(|| detect_dsl_regions_rs(file_path, source, dsls.as_deref())))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn extract_sql_symbols(
     content: &str,
@@ -1305,6 +1308,7 @@ pub fn extract_sql_symbols(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn extract_jinja_symbols(
     content: &str,
@@ -1322,6 +1326,7 @@ pub fn extract_jinja_symbols(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn extract_graphql_symbols(
     content: &str,
@@ -1339,6 +1344,7 @@ pub fn extract_graphql_symbols(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn index_classes_and_tablenames(
     py: Python<'_>,
@@ -1350,6 +1356,7 @@ pub fn index_classes_and_tablenames(
     Ok(py.detach(|| index_classes_and_tablenames_rs(file_path)))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn extract_regex_named_groups(
     file_path: &str,
@@ -1358,6 +1365,7 @@ pub fn extract_regex_named_groups(
     Ok(extract_regex_named_groups_rs(file_path, source))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn find_regex_group_references(
     py: Python<'_>,

@@ -219,14 +219,17 @@ There is no active roadmap. Completed roadmaps (simplify-codebase, modularize, t
 
 If the Rust extension lacks a needed capability, extend it rather than working around the gap with Python-specific code.
 
-### Tree-sitter + Rust Backend
+### Tree-sitter + Rust Backend & Standalone Zero-Python Binary
 
-All source analysis uses the Rust `emend_core` extension (PyO3/maturin) built on tree-sitter:
-- `ast_utils.py` — uses `emend_core.collect_symbols_from_str()`
-- `query.py` — uses `PyScopeResolver` for symbol collection and filtering
-- `ast_commands.py` — uses `emend_core` for symbol collection with rich metadata
-- Supported languages: Python, TypeScript/TSX/JS/JSX, Rust, HTML, CSS, SQL, Jinja2
-- Language configs in `languages/{python,typescript,rust,html,css,sql,jinja2}/config.toml`
+All core analysis, indexing, search, refactoring, Datalog/flow evaluation, editor RPC, and MCP server capabilities live in the Rust `emend_core` crate (`rust/src/`):
+- **Syntax & matching**: `syntax.rs` (native pattern & selector parsers), `pattern.rs`, `matcher.rs`, `refactor.rs` (pure-Rust pattern compiler, parallel find/replace, unified diff, scope-aware rename).
+- **Analysis engines**: `scope.rs`, `symbols.rs`, `cfg.rs`, `fact_db.rs` (`PyFactDb` + pure-Rust `NativeFactDb`), `fact_rows.rs`, `fact_linker.rs`, `datalog.rs`, `flow_blob.rs`, `flow_engine.rs` (`PyFlowEngine` + pure-Rust `NativeFlowEngine`), `duplicate.rs`, `dsl.rs`, `type_oracle.rs`, `rules_config.rs` (glob matcher + YAML rules/mappings loader).
+- **Store & servers**: `store.rs` (project root discovery, parallel `parse.db` + FTS5 indexing), `editor_search.rs`, `editor_server.rs` (JSON-RPC stdio server), `mcp.rs` (MCP JSON-RPC 2.0 stdio server), `cli.rs` + `bin/emend.rs` (`clap` CLI).
+- Supported languages: Python, TypeScript/TSX/JS/JSX, Rust, HTML, CSS, SQL, Jinja2 (configs in `languages/<lang>/config.toml`).
+
+PyO3 bindings are gated behind the default `python` feature so the crate builds in two modes:
+- **Python extension (`maturin develop --release`)**: exports `emend_core` to Python (`src/emend/`).
+- **Standalone zero-Python binary**: `cargo build --manifest-path rust/Cargo.toml --release --no-default-features --features cli --bin emend` produces `rust/target/release/emend` with no `libpython` dependency.
 
 ### Cross-Project Operations
 

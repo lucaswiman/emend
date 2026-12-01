@@ -3,8 +3,11 @@
 //! Extracts function/class/variable definitions and outer-scope references
 //! from Python files in parallel, matching the output of `_ListSymbolsVisitor`.
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyDict, PyList};
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -46,6 +49,7 @@ fn declaration_start(mut node: tree_sitter::Node, cfg: &crate::scope::SymbolsSec
 }
 
 /// Convert a RustSymbol tree to a Python dict (recursively).
+#[cfg(feature = "python")]
 pub fn symbol_to_pydict(_py: Python, sym: &RustSymbol) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(_py);
     d.set_item("name", &sym.name)?;
@@ -351,6 +355,7 @@ pub fn find_node_by_path<'a>(
 }
 
 /// Get the byte ranges of all items in a list-like component.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, target_path, component, ext=None))]
 pub fn get_symbol_component_list_items(
@@ -439,18 +444,14 @@ pub fn get_symbol_component_list_items(
     Ok(None)
 }
 
-/// Get the byte range of a component within a symbol node.
-#[pyfunction]
-#[pyo3(signature = (source, target_path, component, accessor=None, ext=None))]
-pub fn get_symbol_component_range(
-    _py: Python,
+/// Pure-Rust byte range lookup for a component within a symbol node.
+pub fn get_symbol_component_range_rs(
     source: &str,
-    target_path: Vec<String>,
+    target_path: &[String],
     component: &str,
-    accessor: Option<Py<PyAny>>, // Could be int or str
-    ext: Option<&str>,
-) -> PyResult<Option<(usize, usize)>> {
-    let ext = ext.unwrap_or("py");
+    accessor: Option<&crate::syntax::SelectorAccessor>,
+    ext: &str,
+) -> Result<Option<(usize, usize)>, String> {
     let cfg = crate::scope::config_for_ext(ext);
     let tree = match crate::pattern::parse_by_extension(source, ext) {
         Some(t) => t,
@@ -459,11 +460,9 @@ pub fn get_symbol_component_range(
     let source_bytes = source.as_bytes();
     let root = tree.root_node();
 
-    let node = match find_node_by_path(root, source_bytes, &target_path, &cfg.symbols) {
+    let node = match find_node_by_path(root, source_bytes, target_path, &cfg.symbols) {
         Some(n) => n,
-        None => {
-            return Ok(None);
-        }
+        None => return Ok(None),
     };
 
     let sym_cfg = &cfg.symbols;
@@ -482,38 +481,45 @@ pub fn get_symbol_component_range(
                         }
                     }
 
-                    if let Ok(idx_val) = acc.extract::<isize>(_py) {
-                        let idx = if idx_val < 0 {
-                            let abs_idx = idx_val.abs() as usize;
-                            if abs_idx <= param_nodes.len() {
-                                param_nodes.len() - abs_idx
+                    match acc {
+                        crate::syntax::SelectorAccessor::Int(idx_val) => {
+                            let idx = if *idx_val < 0 {
+                                let abs_idx = idx_val.unsigned_abs() as usize;
+                                if abs_idx <= param_nodes.len() {
+                                    param_nodes.len() - abs_idx
+                                } else {
+                                    return Err(format!("Parameter index {} out of range", idx_val));
+                                }
                             } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Parameter index {} out of range", idx_val)));
-                            }
-                        } else {
-                            idx_val as usize
-                        };
-
-                        if idx < param_nodes.len() {
-                            return Ok(Some((param_nodes[idx].start_byte(), param_nodes[idx].end_byte())));
-                        } else {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Parameter index {} out of range", idx_val)));
-                        }
-                    } else if let Ok(name) = acc.extract::<String>(_py) {
-                        for p in &param_nodes {
-                            let p_name = if let Some(type_cfg) = param_types.iter().find(|pt| pt.node == p.kind()) {
-                                extract_param_name_from_config(*p, source_bytes, type_cfg)
-                            } else {
-                                String::new()
+                                *idx_val as usize
                             };
-                            if p_name == name {
-                                return Ok(Some((p.start_byte(), p.end_byte())));
+
+                            if idx < param_nodes.len() {
+                                return Ok(Some((
+                                    param_nodes[idx].start_byte(),
+                                    param_nodes[idx].end_byte(),
+                                )));
+                            } else {
+                                return Err(format!("Parameter index {} out of range", idx_val));
                             }
                         }
-                        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Parameter '{}' not found", name)));
+                        crate::syntax::SelectorAccessor::Name(name) => {
+                            for p in &param_nodes {
+                                let p_name = if let Some(type_cfg) =
+                                    param_types.iter().find(|pt| pt.node == p.kind())
+                                {
+                                    extract_param_name_from_config(*p, source_bytes, type_cfg)
+                                } else {
+                                    String::new()
+                                };
+                                if p_name == *name {
+                                    return Ok(Some((p.start_byte(), p.end_byte())));
+                                }
+                            }
+                            return Err(format!("Parameter '{}' not found", name));
+                        }
                     }
                 }
-                // Return range inside parentheses
                 let start = params.start_byte() + 1;
                 let end = params.end_byte() - 1;
                 return Ok(Some((start, end)));
@@ -522,14 +528,14 @@ pub fn get_symbol_component_range(
         "returns" => {
             let ret_field = sym_cfg.return_type_field();
             if let Some(ret) = node.child_by_field_name(ret_field) {
-                // Return type range includes ->.
                 let mut start = ret.start_byte();
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
                     if child.kind() == "->" {
                         start = child.start_byte();
                         let mut i = start;
-                        while i > 0 && (source_bytes[i-1] == b' ' || source_bytes[i-1] == b'\t') {
+                        while i > 0 && (source_bytes[i - 1] == b' ' || source_bytes[i - 1] == b'\t')
+                        {
                             i -= 1;
                         }
                         start = i;
@@ -537,10 +543,8 @@ pub fn get_symbol_component_range(
                     }
                 }
                 return Ok(Some((start, ret.end_byte())));
-            } else {
-                if let Some(params) = node.child_by_field_name(sym_cfg.parameters_field()) {
-                    return Ok(Some((params.end_byte(), params.end_byte())));
-                }
+            } else if let Some(params) = node.child_by_field_name(sym_cfg.parameters_field()) {
+                return Ok(Some((params.end_byte(), params.end_byte())));
             }
         }
         "decorators" => {
@@ -561,34 +565,40 @@ pub fn get_symbol_component_range(
 
             if let Some(acc) = accessor {
                 if decorators.is_empty() {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>("No decorators found"));
+                    return Err("No decorators found".to_string());
                 }
-                if let Ok(idx_val) = acc.extract::<isize>(_py) {
-                    let idx = if idx_val < 0 {
-                        let abs_idx = idx_val.abs() as usize;
-                        if abs_idx <= decorators.len() {
-                            decorators.len() - abs_idx
+                match acc {
+                    crate::syntax::SelectorAccessor::Int(idx_val) => {
+                        let idx = if *idx_val < 0 {
+                            let abs_idx = idx_val.unsigned_abs() as usize;
+                            if abs_idx <= decorators.len() {
+                                decorators.len() - abs_idx
+                            } else {
+                                return Err(format!("Decorator index {} out of range", idx_val));
+                            }
                         } else {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Decorator index {} out of range", idx_val)));
-                        }
-                    } else {
-                        idx_val as usize
-                    };
+                            *idx_val as usize
+                        };
 
-                    if idx < decorators.len() {
-                        return Ok(Some((decorators[idx].start_byte(), decorators[idx].end_byte())));
-                    } else {
-                        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Decorator index {} out of range", idx_val)));
-                    }
-                } else if let Ok(name) = acc.extract::<String>(_py) {
-                    for d in &decorators {
-                        let text = node_text(*d, source_bytes).trim_start_matches('@').trim();
-                        let d_name = text.split('(').next().unwrap_or("").trim();
-                        if d_name == name {
-                            return Ok(Some((d.start_byte(), d.end_byte())));
+                        if idx < decorators.len() {
+                            return Ok(Some((
+                                decorators[idx].start_byte(),
+                                decorators[idx].end_byte(),
+                            )));
+                        } else {
+                            return Err(format!("Decorator index {} out of range", idx_val));
                         }
                     }
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Decorator '{}' not found", name)));
+                    crate::syntax::SelectorAccessor::Name(name) => {
+                        for d in &decorators {
+                            let text = node_text(*d, source_bytes).trim_start_matches('@').trim();
+                            let d_name = text.split('(').next().unwrap_or("").trim();
+                            if d_name == name {
+                                return Ok(Some((d.start_byte(), d.end_byte())));
+                            }
+                        }
+                        return Err(format!("Decorator '{}' not found", name));
+                    }
                 }
             }
 
@@ -596,7 +606,10 @@ pub fn get_symbol_component_range(
                 return Ok(Some((decorable.start_byte(), decorable.start_byte())));
             }
 
-            return Ok(Some((decorators[0].start_byte(), decorators.last().unwrap().end_byte())));
+            return Ok(Some((
+                decorators[0].start_byte(),
+                decorators.last().unwrap().end_byte(),
+            )));
         }
         "bases" => {
             let sc_field = sym_cfg.superclasses_field();
@@ -609,38 +622,50 @@ pub fn get_symbol_component_range(
                             .filter(|c| !matches!(c.kind(), "(" | ")" | ","))
                             .collect();
 
-                        if let Ok(idx_val) = acc.extract::<isize>(_py) {
-                            let idx = if idx_val < 0 {
-                                let abs_idx = idx_val.abs() as usize;
-                                if abs_idx <= bases.len() {
-                                    bases.len() - abs_idx
+                        match acc {
+                            crate::syntax::SelectorAccessor::Int(idx_val) => {
+                                let idx = if *idx_val < 0 {
+                                    let abs_idx = idx_val.unsigned_abs() as usize;
+                                    if abs_idx <= bases.len() {
+                                        bases.len() - abs_idx
+                                    } else {
+                                        return Err(format!(
+                                            "Base class index {} out of range",
+                                            idx_val
+                                        ));
+                                    }
                                 } else {
-                                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Base class index {} out of range", idx_val)));
-                                }
-                            } else {
-                                idx_val as usize
-                            };
+                                    *idx_val as usize
+                                };
 
-                            if idx < bases.len() {
-                                return Ok(Some((bases[idx].start_byte(), bases[idx].end_byte())));
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Base class index {} out of range", idx_val)));
-                            }
-                        } else if let Ok(name) = acc.extract::<String>(_py) {
-                            for b in &bases {
-                                if node_text(*b, source_bytes) == name {
-                                    return Ok(Some((b.start_byte(), b.end_byte())));
+                                if idx < bases.len() {
+                                    return Ok(Some((
+                                        bases[idx].start_byte(),
+                                        bases[idx].end_byte(),
+                                    )));
+                                } else {
+                                    return Err(format!(
+                                        "Base class index {} out of range",
+                                        idx_val
+                                    ));
                                 }
                             }
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Base class '{}' not found", name)));
+                            crate::syntax::SelectorAccessor::Name(name) => {
+                                for b in &bases {
+                                    if node_text(*b, source_bytes) == name {
+                                        return Ok(Some((b.start_byte(), b.end_byte())));
+                                    }
+                                }
+                                return Err(format!("Base class '{}' not found", name));
+                            }
                         }
                     }
-                    return Ok(Some((superclasses.start_byte() + 1, superclasses.end_byte() - 1)));
-                } else {
-                    // No superclasses node — position after the name.
-                    if let Some(name) = node.child_by_field_name(sym_cfg.name_field()) {
-                        return Ok(Some((name.end_byte(), name.end_byte())));
-                    }
+                    return Ok(Some((
+                        superclasses.start_byte() + 1,
+                        superclasses.end_byte() - 1,
+                    )));
+                } else if let Some(name) = node.child_by_field_name(sym_cfg.name_field()) {
+                    return Ok(Some((name.end_byte(), name.end_byte())));
                 }
             }
         }
@@ -648,10 +673,13 @@ pub fn get_symbol_component_range(
             if let Some(body) = node.child_by_field_name(sym_cfg.body_field()) {
                 let mut start = body.start_byte();
                 let mut cursor = body.walk();
-                if let Some(first_stmt) = body.children(&mut cursor).find(|c| !matches!(c.kind(), "comment")) {
+                if let Some(first_stmt) = body
+                    .children(&mut cursor)
+                    .find(|c| !matches!(c.kind(), "comment"))
+                {
                     start = first_stmt.start_byte();
                     let mut i = start;
-                    while i > 0 && source_bytes[i-1] != b'\n' && source_bytes[i-1] != b'\r' {
+                    while i > 0 && source_bytes[i - 1] != b'\n' && source_bytes[i - 1] != b'\r' {
                         i -= 1;
                     }
                     start = i;
@@ -663,6 +691,40 @@ pub fn get_symbol_component_range(
     }
 
     Ok(None)
+}
+
+/// Get the byte range of a component within a symbol node.
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (source, target_path, component, accessor=None, ext=None))]
+pub fn get_symbol_component_range(
+    _py: Python,
+    source: &str,
+    target_path: Vec<String>,
+    component: &str,
+    accessor: Option<Py<PyAny>>, // Could be int or str
+    ext: Option<&str>,
+) -> PyResult<Option<(usize, usize)>> {
+    let parsed_acc = match accessor {
+        Some(acc) => {
+            if let Ok(idx) = acc.extract::<i64>(_py) {
+                Some(crate::syntax::SelectorAccessor::Int(idx))
+            } else if let Ok(name) = acc.extract::<String>(_py) {
+                Some(crate::syntax::SelectorAccessor::Name(name))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    get_symbol_component_range_rs(
+        source,
+        &target_path,
+        component,
+        parsed_acc.as_ref(),
+        ext.unwrap_or("py"),
+    )
+    .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
 }
 
 /// Collect identifier names that are loaded (read) inside a node's subtree,
@@ -1040,7 +1102,7 @@ fn emit_class(
 }
 
 /// Collect symbols from a single file's source code (config-driven).
-fn collect_symbols_from_source(
+pub fn collect_symbols_from_source(
     source: &str,
     max_depth: usize,
     selector: &Option<Vec<String>>,
@@ -1072,6 +1134,7 @@ pub(crate) fn collect_symbols_from_tree(
 }
 
 /// Collect symbols from multiple files in parallel.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (files, max_depth=None, selector=None))]
 pub fn collect_symbols_batch(
@@ -1111,6 +1174,7 @@ pub fn collect_symbols_batch(
 }
 
 /// Collect symbols from source code directly (without file I/O).
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, max_depth=None, selector=None, ext=None))]
 pub fn collect_symbols_from_str(
@@ -1140,6 +1204,7 @@ pub fn collect_symbols_from_str(
 ///
 /// Returns a list of (start_line, end_line) tuples, 1-indexed.
 /// Used for mapping noqa comments to their enclosing statement ranges.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, ext=None))]
 pub fn get_statement_ranges(source: &str, ext: Option<&str>) -> PyResult<Vec<(usize, usize)>> {

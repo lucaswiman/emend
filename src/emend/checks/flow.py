@@ -266,6 +266,15 @@ class _EndpointMatch:
         return self.completion or self.node
 
 
+def _pattern_spans(
+    pattern: str,
+    file_pairs: list[tuple[str, str]],
+    language: str | None = None,
+) -> list[_PatternSpan]:
+    """Match a single pattern against each file, delegating to `_multi_pattern_spans`."""
+    return _multi_pattern_spans([pattern], file_pairs, language=language).get(pattern, [])
+
+
 def _multi_pattern_spans(
     patterns: list[str],
     file_pairs: list[tuple[str, str]],

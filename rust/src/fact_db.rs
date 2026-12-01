@@ -1,4 +1,5 @@
 //! Native SQLite fact storage and custom Rust graph/query engine.
+#![cfg_attr(not(feature = "python"), allow(dead_code))]
 //!
 //! Replaces CozoDB with normalized `WITHOUT ROWID` SQLite tables, real
 //! secondary B-tree indexes, an in-memory string-interning dictionary,
@@ -8,10 +9,14 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
+#[cfg(feature = "python")]
 use std::sync::Mutex;
 
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyRuntimeError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyBytes, PyDict, PyList};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -2285,19 +2290,23 @@ fn sqlite_to_dvalue(v: Value) -> DValue {
 // PyO3 class: PyFactDb
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 #[pyclass]
 pub struct PyFactDb {
     inner: Mutex<FactDbInner>,
 }
 
+#[cfg(feature = "python")]
 fn lock_err<T>(e: std::sync::PoisonError<T>) -> PyErr {
     PyRuntimeError::new_err(format!("FactDb mutex poisoned: {e}"))
 }
 
+#[cfg(feature = "python")]
 fn runtime_err(msg: String) -> PyErr {
     PyRuntimeError::new_err(msg)
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyFactDb {
     #[new]
@@ -4789,4 +4798,608 @@ fn put_relation_rows(
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust NativeFactDb facade (for standalone CLI / MCP / editor-server)
+// ---------------------------------------------------------------------------
+
+/// Compute a language-appropriate module name for a project-relative file path.
+fn module_name_for_rel_path(rel_path: &str, ext: &str) -> String {
+    let mut s = rel_path.replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("src/") {
+        s = stripped.to_string();
+    }
+    let suffix = format!(".{ext}");
+    if let Some(stripped) = s.strip_suffix(&suffix) {
+        s = stripped.to_string();
+    }
+    if ext == "py" {
+        if let Some(stripped) = s.strip_suffix("/__init__") {
+            s = stripped.to_string();
+        } else if s == "__init__" {
+            return String::new();
+        }
+        s.replace('/', ".")
+    } else if ext == "rs" {
+        if let Some(stripped) = s.strip_suffix("/mod") {
+            s = stripped.to_string();
+        }
+        s.replace('/', "::")
+    } else {
+        s
+    }
+}
+
+fn config_lang_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "py" | "pyi" => "python",
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => "typescript",
+        "rs" => "rust",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "sql" => "sql",
+        "jinja" | "jinja2" | "j2" => "jinja2",
+        _ => "python",
+    }
+}
+
+/// Pure-Rust handle to emend's SQLite fact graph (`facts.db` or `:memory:`).
+pub struct NativeFactDb {
+    inner: FactDbInner,
+}
+
+impl NativeFactDb {
+    /// Open or create a fact database at `path` (or `None` for in-memory).
+    pub fn open(path: Option<&str>, read_only: bool) -> Result<Self, String> {
+        let init = !read_only;
+        let inner = FactDbInner::open(path, read_only, init, init, 30_000)?;
+        Ok(Self { inner })
+    }
+
+    /// Build or rebuild a fact database for `project_root` from all source files.
+    /// Returns the number of files indexed.
+    pub fn build_from_project(
+        db_path: Option<&str>,
+        project_root: &Path,
+        files: &[String],
+    ) -> Result<(Self, usize), String> {
+        let mut db = Self::open(db_path, false)?;
+        let indexed = db.rebuild_files(project_root, files)?;
+        Ok((db, indexed))
+    }
+
+    /// Open an existing `facts.db` under `.emend/cache/` for `project_root` if
+    /// present and non-empty; otherwise build it on demand.
+    pub fn open_or_build(project_root: &Path) -> Result<Self, String> {
+        let cache_dir = crate::store::cache_dir_for(project_root);
+        let facts_path = cache_dir.join("facts.db");
+        if facts_path.exists() {
+            if let Ok(mut db) = Self::open(facts_path.to_str(), true) {
+                if db.symbol_count().unwrap_or(0) > 0 {
+                    return Ok(db);
+                }
+            }
+        }
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let files = crate::store::collect_source_files_rs(project_root);
+        let (db, _) = Self::build_from_project(facts_path.to_str(), project_root, &files)?;
+        Ok(db)
+    }
+
+    /// Parallel Rust extraction + linking + bulk SQLite insertion of `files`.
+    pub fn rebuild_files(
+        &mut self,
+        project_root: &Path,
+        files: &[String],
+    ) -> Result<usize, String> {
+        self.inner.ensure_writable()?;
+        let root_str = project_root.to_string_lossy().to_string();
+        let mut work: Vec<(String, String, String, &'static str, String)> =
+            Vec::with_capacity(files.len());
+        let mut inventory: Vec<(String, String, String)> = Vec::with_capacity(files.len());
+
+        for f in files {
+            let p = Path::new(f);
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("py")
+                .to_lowercase();
+            let lang = config_lang_for_ext(&ext);
+            let rel = p
+                .strip_prefix(project_root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| f.replace('\\', "/"));
+            let mod_name = module_name_for_rel_path(&rel, &ext);
+            inventory.push((rel.clone(), lang.to_string(), mod_name.clone()));
+            work.push((f.clone(), rel, mod_name, lang, ext));
+        }
+
+        let catalog = ModuleCatalog::from_inventory(&inventory);
+
+        self.inner
+            .conn()?
+            .execute("PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY;")
+            .map_err(|e| e.to_string())?;
+        self.inner
+            .conn()?
+            .execute(DROP_INDEXES)
+            .map_err(|e| e.to_string())?;
+        self.inner.ensure_dict()?;
+        self.inner
+            .conn()?
+            .execute("BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())?;
+
+        let mut new_interns: Vec<(i64, String)> = Vec::new();
+        let mut indexed = 0usize;
+        let res: Result<(), String> = (|| {
+            // Clear existing fact tables for clean rebuild.
+            {
+                let conn = self.inner.conn()?;
+                for tbl in &[
+                    "symbol",
+                    "search_symbol",
+                    "call",
+                    "reference",
+                    "trace_flow",
+                    "type_binding",
+                    "import",
+                    "cfg_edge",
+                    "cfg_block",
+                    "def_use",
+                    "method_call",
+                    "decorator_on",
+                    "source_loc",
+                    "flow_blob",
+                    "func_summary",
+                    "exported_symbol",
+                    "file_namespace",
+                    "noncall_private_member_ref",
+                    "reachable_block",
+                ] {
+                    let _ = conn.execute(format!("DELETE FROM {tbl}"));
+                }
+            }
+            {
+                let FactDbInner { conn, dict, .. } = &mut self.inner;
+                let conn = conn.as_ref().ok_or("FactDb connection is closed")?;
+                let mut inserter = BatchInserter::prepare(conn)?;
+
+                for chunk in work.chunks(64) {
+                    let batches: Vec<Option<FactBatch>> = chunk
+                        .par_iter()
+                        .map(|(abs_path, rel_path, mod_name, lang, ext)| {
+                            let content = match std::fs::read_to_string(abs_path) {
+                                Ok(c) => c,
+                                Err(_) => return Ok(None),
+                            };
+                            let mut batch = fact_rows::extract_batch(
+                                &content,
+                                ext,
+                                abs_path,
+                                rel_path,
+                                mod_name,
+                                lang,
+                                crate::scope::config_toml_for_ext(ext),
+                                &root_str,
+                                &root_str,
+                            )?;
+                            link_batch_in_place(&mut batch, rel_path, mod_name, lang, &catalog);
+                            Ok(Some(batch))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+
+                    for b_opt in batches {
+                        if let Some(batch) = b_opt {
+                            inserter.insert_batch(&batch, dict, &mut new_interns)?;
+                            indexed += 1;
+                        }
+                    }
+                }
+            }
+            self.inner.flush_intern(&new_interns)?;
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.inner
+                    .conn()?
+                    .execute("COMMIT")
+                    .map_err(|e| e.to_string())?;
+                self.inner
+                    .conn()?
+                    .execute(SCHEMA_INDEXES)
+                    .map_err(|e| e.to_string())?;
+                let _ = self.inner.conn()?.execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+                Ok(indexed)
+            }
+            Err(err) => {
+                self.inner.dict.rollback_intern(&new_interns);
+                let _ = self.inner.conn().and_then(|c| c.execute("ROLLBACK").map_err(|e| e.to_string()));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn symbol_count(&mut self) -> Result<i64, String> {
+        let conn = self.inner.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT COUNT(*) FROM symbol")
+            .map_err(|e| e.to_string())?;
+        if let State::Row = stmt.next().map_err(|e| e.to_string())? {
+            return stmt.read::<i64, _>(0).map_err(|e| e.to_string());
+        }
+        Ok(0)
+    }
+
+    pub fn run_datalog(
+        &mut self,
+        query: &str,
+        params: &FxHashMap<String, DValue>,
+    ) -> Result<datalog::QueryResult, String> {
+        datalog::run_datalog(&mut self.inner, query, params, true, true)
+    }
+
+    /// Query symbols: `(file_path, name, qualified_name, kind, line, end_line, parent)`.
+    #[allow(clippy::type_complexity)]
+    pub fn symbols(
+        &mut self,
+        name: Option<&str>,
+        kind: Option<&str>,
+        file_path: Option<&str>,
+    ) -> Result<Vec<(String, String, String, String, i64, i64, String)>, String> {
+        self.inner.ensure_dict()?;
+        let mut clauses = Vec::new();
+        let mut binds: Vec<Value> = Vec::new();
+        if let Some(n) = name {
+            clauses.push("name = ?");
+            binds.push(Value::String(n.to_owned()));
+        }
+        if let Some(k) = kind {
+            clauses.push("kind = ?");
+            binds.push(Value::String(k.to_owned()));
+        }
+        if let Some(fp) = file_path {
+            let fid = self.inner.dict.lookup_id(fp);
+            if fid < 0 {
+                return Ok(Vec::new());
+            }
+            clauses.push("file_path = ?");
+            binds.push(Value::Integer(fid));
+        }
+        let mut sql =
+            "SELECT file_path, name, qualified_name, kind, line, end_line, parent FROM symbol"
+                .to_owned();
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        let conn = self.inner.conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        for (i, b) in binds.into_iter().enumerate() {
+            stmt.bind((i + 1, b)).map_err(|e| e.to_string())?;
+        }
+        let mut out = Vec::new();
+        while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+            let fp_id: i64 = stmt.read(0).map_err(|e| e.to_string())?;
+            let qn_id: i64 = stmt.read(2).map_err(|e| e.to_string())?;
+            let p_id: i64 = stmt.read(6).map_err(|e| e.to_string())?;
+            out.push((
+                self.inner.dict.text_of(fp_id).to_owned(),
+                stmt.read::<String, _>(1).map_err(|e| e.to_string())?,
+                self.inner.dict.text_of(qn_id).to_owned(),
+                stmt.read::<String, _>(3).map_err(|e| e.to_string())?,
+                stmt.read::<i64, _>(4).map_err(|e| e.to_string())?,
+                stmt.read::<i64, _>(5).map_err(|e| e.to_string())?,
+                self.inner.dict.text_of(p_id).to_owned(),
+            ));
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Resolve a short symbol name or qualified name to matching qualified names.
+    pub fn resolve_symbol_qns(&mut self, query: &str) -> Result<Vec<String>, String> {
+        self.inner.ensure_dict()?;
+        let mut out: Vec<String> = Vec::new();
+        // Exact QN match first
+        let exact_id = self.inner.dict.lookup_id(query);
+        if exact_id >= 0 {
+            let conn = self.inner.conn()?;
+            let mut stmt = conn
+                .prepare("SELECT qualified_name FROM symbol WHERE qualified_name = ? LIMIT 1")
+                .map_err(|e| e.to_string())?;
+            stmt.bind((1, exact_id)).map_err(|e| e.to_string())?;
+            if let State::Row = stmt.next().map_err(|e| e.to_string())? {
+                out.push(query.to_owned());
+                return Ok(out);
+            }
+        }
+        // Fallback: match by short `name` or suffix `.<query>`
+        let syms = self.symbols(Some(query), None, None)?;
+        for s in syms {
+            out.push(s.2);
+        }
+        if out.is_empty() {
+            let suffix = format!(".{query}");
+            let conn = self.inner.conn()?;
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT qualified_name FROM symbol")
+                .map_err(|e| e.to_string())?;
+            while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+                let qn_id: i64 = stmt.read(0).map_err(|e| e.to_string())?;
+                let text = self.inner.dict.text_of(qn_id);
+                if text.ends_with(&suffix) {
+                    out.push(text.to_owned());
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Query references: `(symbol_qn, file_path, line, col, ref_kind, func_qn, block_id)`.
+    #[allow(clippy::type_complexity)]
+    pub fn references(
+        &mut self,
+        symbol_qn: Option<&str>,
+        writes_only: bool,
+        reads_only: bool,
+        calls_only: bool,
+        include_definition: bool,
+    ) -> Result<Vec<(String, String, i64, i64, String, String, i64)>, String> {
+        self.inner.ensure_dict()?;
+        let mut clauses = Vec::new();
+        let mut binds: Vec<Value> = Vec::new();
+        if let Some(qn) = symbol_qn {
+            let id = self.inner.dict.lookup_id(qn);
+            if id < 0 {
+                return Ok(Vec::new());
+            }
+            clauses.push("symbol_qn = ?");
+            binds.push(Value::Integer(id));
+        }
+        if writes_only {
+            clauses.push("ref_kind = 'write'");
+        } else if reads_only {
+            clauses.push("ref_kind = 'read'");
+        } else if calls_only {
+            clauses.push("ref_kind = 'call'");
+        }
+        if !include_definition {
+            clauses.push("ref_kind != 'definition'");
+        }
+        let mut sql =
+            "SELECT symbol_qn, file_path, line, col, ref_kind, func_qn, block_id FROM reference"
+                .to_owned();
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        let conn = self.inner.conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        for (i, b) in binds.into_iter().enumerate() {
+            stmt.bind((i + 1, b)).map_err(|e| e.to_string())?;
+        }
+        let mut out = Vec::new();
+        while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+            out.push((
+                self.inner.dict.text_of(stmt.read(0).map_err(|e| e.to_string())?).to_owned(),
+                self.inner.dict.text_of(stmt.read(1).map_err(|e| e.to_string())?).to_owned(),
+                stmt.read::<i64, _>(2).map_err(|e| e.to_string())?,
+                stmt.read::<i64, _>(3).map_err(|e| e.to_string())?,
+                stmt.read::<String, _>(4).map_err(|e| e.to_string())?,
+                self.inner.dict.text_of(stmt.read(5).map_err(|e| e.to_string())?).to_owned(),
+                stmt.read::<i64, _>(6).map_err(|e| e.to_string())?,
+            ));
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Query distinct call graph edges `(caller_qn, callee_qn)`.
+    pub fn graph_edges(&mut self, file_path: Option<&str>) -> Result<Vec<(String, String)>, String> {
+        self.inner.ensure_dict()?;
+        let fid = match file_path {
+            Some(fp) => {
+                let id = self.inner.dict.lookup_id(fp);
+                if id < 0 {
+                    return Ok(Vec::new());
+                }
+                Some(id)
+            }
+            None => None,
+        };
+        let sql = if fid.is_some() {
+            "SELECT DISTINCT caller_qn, callee_qn FROM call WHERE file_path = ?"
+        } else {
+            "SELECT DISTINCT caller_qn, callee_qn FROM call"
+        };
+        let conn = self.inner.conn()?;
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        if let Some(id) = fid {
+            stmt.bind((1, id)).map_err(|e| e.to_string())?;
+        }
+        let mut out = Vec::new();
+        while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+            out.push((
+                self.inner.dict.text_of(stmt.read(0).map_err(|e| e.to_string())?).to_owned(),
+                self.inner.dict.text_of(stmt.read(1).map_err(|e| e.to_string())?).to_owned(),
+            ));
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Query imports: `(file_path, imported_module, imported_name, alias, line)`.
+    pub fn imports(
+        &mut self,
+        file_path: Option<&str>,
+    ) -> Result<Vec<(String, String, String, String, i64)>, String> {
+        self.inner.ensure_dict()?;
+        let fid = match file_path {
+            Some(fp) => {
+                let id = self.inner.dict.lookup_id(fp);
+                if id < 0 {
+                    return Ok(Vec::new());
+                }
+                Some(id)
+            }
+            None => None,
+        };
+        let sql = if fid.is_some() {
+            "SELECT file_path, imported_module, imported_name, alias, line FROM import WHERE file_path = ?"
+        } else {
+            "SELECT file_path, imported_module, imported_name, alias, line FROM import"
+        };
+        let conn = self.inner.conn()?;
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        if let Some(id) = fid {
+            stmt.bind((1, id)).map_err(|e| e.to_string())?;
+        }
+        let mut out = Vec::new();
+        while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+            out.push((
+                self.inner.dict.text_of(stmt.read(0).map_err(|e| e.to_string())?).to_owned(),
+                stmt.read::<String, _>(1).map_err(|e| e.to_string())?,
+                stmt.read::<String, _>(2).map_err(|e| e.to_string())?,
+                stmt.read::<String, _>(3).map_err(|e| e.to_string())?,
+                stmt.read::<i64, _>(4).map_err(|e| e.to_string())?,
+            ));
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    pub fn transitive_callers(
+        &mut self,
+        symbol_qn: &str,
+        max_depth: Option<usize>,
+    ) -> Result<Vec<String>, String> {
+        self.inner.transitive_callers_native(symbol_qn, max_depth)
+    }
+
+    pub fn transitive_callees(&mut self, symbol_qn: &str) -> Result<Vec<String>, String> {
+        self.inner.transitive_callees_native(symbol_qn)
+    }
+
+    pub fn impact_closure(
+        &mut self,
+        seeds: &[String],
+        max_depth: usize,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.inner.impact_closure_native(seeds, max_depth)
+    }
+
+    /// Unified dead-code analysis: returns
+    /// `(dead_symbols, unreachable_blocks)` where `dead_symbols` are
+    /// `(file_path, name, qualified_name, kind, line, end_line, parent, decorators)`
+    /// filtered by optional `kind` and `include_private`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn dead_code(
+        &mut self,
+        kind: Option<&str>,
+        include_private: bool,
+        exclude_paths: &[String],
+        entry_point_decorators: &[String],
+        entry_point_names: &[String],
+    ) -> Result<
+        (
+            Vec<(String, String, String, String, i64, i64, String, Vec<String>)>,
+            Vec<(String, String, i64, bool, bool)>,
+        ),
+        String,
+    > {
+        let (dead, unreach) = self.inner.dead_code_unified_native(
+            entry_point_decorators,
+            entry_point_names,
+            &[],
+            &[],
+            &[],
+            exclude_paths,
+            &[],
+            true,
+            None,
+        )?;
+        let filtered = dead
+            .into_iter()
+            .filter(|(_, name, _, k, _, _, _, _)| {
+                if let Some(want_kind) = kind {
+                    if k != want_kind {
+                        return false;
+                    }
+                }
+                if !include_private && name.starts_with('_') {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        Ok((filtered, unreach))
+    }
+
+    pub fn unreachable_blocks(
+        &mut self,
+        func_qn: Option<&str>,
+    ) -> Result<Vec<(String, String, i64, bool, bool)>, String> {
+        self.inner.unreachable_blocks_native(func_qn)
+    }
+
+    /// Build a pure-Rust `NativeFlowEngine` directly from this fact database's
+    /// compressed `flow_blob`, `call`, and `symbol` tables.
+    pub fn build_flow_engine_native(
+        &mut self,
+        interprocedural: bool,
+    ) -> Result<crate::flow_engine::NativeFlowEngine, String> {
+        self.inner.ensure_dict()?;
+        let conn = self.inner.conn()?;
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT file_path, payload FROM flow_blob")
+                .map_err(|e| e.to_string())?;
+            while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+                let f: i64 = stmt.read(0).map_err(|e| e.to_string())?;
+                let b: Vec<u8> = stmt.read(1).map_err(|e| e.to_string())?;
+                blobs.push((self.inner.dict.text_of(f).to_owned(), b));
+            }
+        }
+        let mut calls = Vec::new();
+        let mut symbols = Vec::new();
+        if interprocedural && !blobs.is_empty() {
+            {
+                let mut stmt = conn
+                    .prepare("SELECT callee_qn, file_path, line, col FROM call")
+                    .map_err(|e| e.to_string())?;
+                while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+                    calls.push((
+                        self.inner.dict.text_of(stmt.read(0).map_err(|e| e.to_string())?).to_owned(),
+                        self.inner.dict.text_of(stmt.read(1).map_err(|e| e.to_string())?).to_owned(),
+                        stmt.read::<i64, _>(2).map_err(|e| e.to_string())?,
+                        stmt.read::<i64, _>(3).map_err(|e| e.to_string())?,
+                    ));
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare("SELECT qualified_name, file_path, name, kind, line, end_line FROM symbol")
+                    .map_err(|e| e.to_string())?;
+                while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+                    symbols.push((
+                        self.inner.dict.text_of(stmt.read(0).map_err(|e| e.to_string())?).to_owned(),
+                        self.inner.dict.text_of(stmt.read(1).map_err(|e| e.to_string())?).to_owned(),
+                        stmt.read::<String, _>(2).map_err(|e| e.to_string())?,
+                        stmt.read::<String, _>(3).map_err(|e| e.to_string())?,
+                        stmt.read::<i64, _>(4).map_err(|e| e.to_string())?,
+                        stmt.read::<i64, _>(5).map_err(|e| e.to_string())?,
+                    ));
+                }
+            }
+        }
+        crate::flow_engine::NativeFlowEngine::build(blobs, calls, symbols, interprocedural)
+    }
 }

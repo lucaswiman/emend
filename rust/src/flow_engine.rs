@@ -1,4 +1,5 @@
 //! High-performance native Rust occurrence-based flow/taint evaluator.
+#![cfg_attr(not(feature = "python"), allow(dead_code))]
 //!
 //! Decodes compressed `flow_blob`s directly into compact flat arrays indexed by
 //! dense `u32` node IDs, links cross-file calls and container mutations, builds
@@ -7,8 +8,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyBytes, PyList, PyTuple};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -2501,11 +2505,13 @@ impl FlowEngineInner {
 // PyO3 wrapper: PyFlowEngine
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 #[pyclass]
 pub struct PyFlowEngine {
     inner: FlowEngineInner,
 }
 
+#[cfg(feature = "python")]
 impl PyFlowEngine {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_native_inputs(
@@ -2558,6 +2564,7 @@ impl PyFlowEngine {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyFlowEngine {
     #[new]
@@ -3176,5 +3183,342 @@ impl PyFlowEngine {
                 })
                 .collect()
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust NativeFlowEngine facade (for standalone CLI / MCP / checks)
+// ---------------------------------------------------------------------------
+
+/// A single witness step in a native flow trace.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NativeWitnessStep {
+    pub file_path: String,
+    pub line: u32,
+    pub col: u32,
+    pub role: String,
+    pub binding: String,
+}
+
+/// A native flow hit returned by `NativeFlowEngine::evaluate_simple`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NativeFlowHit {
+    pub source_idx: usize,
+    pub sink_idx: usize,
+    pub via_call: bool,
+    pub path: Vec<NativeWitnessStep>,
+}
+
+/// Pure-Rust occurrence-based flow engine (no PyO3 dependency).
+pub struct NativeFlowEngine {
+    inner: FlowEngineInner,
+}
+
+impl NativeFlowEngine {
+    #[allow(clippy::type_complexity)]
+    pub fn build(
+        blobs: Vec<(String, Vec<u8>)>,
+        calls: Vec<(String, String, i64, i64)>,
+        symbols: Vec<(String, String, String, String, i64, i64)>,
+        interprocedural: bool,
+    ) -> Result<Self, String> {
+        let mut ext_to_lang: FxHashMap<String, String> = FxHashMap::default();
+        for (ext, lang) in [
+            ("py", "python"),
+            ("pyi", "python"),
+            ("ts", "typescript"),
+            ("tsx", "typescript"),
+            ("js", "typescript"),
+            ("jsx", "typescript"),
+            ("rs", "rust"),
+        ] {
+            ext_to_lang.insert(ext.to_string(), lang.to_string());
+        }
+        let mut constructors: FxHashMap<String, Vec<String>> = FxHashMap::default();
+        constructors.insert("python".to_string(), vec!["__init__".to_string()]);
+        constructors.insert("typescript".to_string(), vec!["constructor".to_string()]);
+        constructors.insert("rust".to_string(), vec!["new".to_string()]);
+
+        let mut parent_receivers: FxHashMap<String, String> = FxHashMap::default();
+        parent_receivers.insert("python".to_string(), "self".to_string());
+        parent_receivers.insert("typescript".to_string(), "this".to_string());
+        parent_receivers.insert("rust".to_string(), "self".to_string());
+
+        let mut container_mutations: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+        container_mutations.insert(
+            "python".to_string(),
+            ["append", "extend", "insert", "update", "add", "setdefault"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+        container_mutations.insert(
+            "typescript".to_string(),
+            ["push", "unshift", "splice", "set", "add"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+        container_mutations.insert(
+            "rust".to_string(),
+            ["push", "insert", "extend", "push_str"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+
+        let call_inputs: Vec<CallInput> = calls
+            .into_iter()
+            .map(|(callee_qn, file_path, line, col)| CallInput {
+                callee_qn,
+                file_path,
+                line,
+                col,
+            })
+            .collect();
+        let sym_inputs: Vec<SymbolInput> = symbols
+            .into_iter()
+            .map(|(qualified_name, file_path, name, kind, line, end_line)| SymbolInput {
+                qualified_name,
+                file_path,
+                name,
+                kind,
+                line,
+                end_line,
+            })
+            .collect();
+        let lang_meta = LangMeta {
+            ext_to_lang,
+            constructors,
+            parent_receivers,
+            container_mutations,
+            forced_language: None,
+        };
+        let inner =
+            FlowEngineInner::build(blobs, call_inputs, sym_inputs, lang_meta, interprocedural)?;
+        Ok(Self { inner })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.events.is_empty()
+    }
+
+    /// Resolve pattern spans `(stored_path, start_byte, end_byte, text, captures)`
+    /// into `(span_idx, node_id, variable, completion_node_id)`.
+    #[allow(clippy::type_complexity)]
+    pub fn resolve_endpoints(
+        &self,
+        purpose: &str,
+        spans: &[(String, usize, usize, String, Vec<(String, usize, usize, String)>)],
+    ) -> Vec<(usize, u32, String, Option<u32>)> {
+        let mut results = Vec::new();
+        for (span_idx, (stored_path, sb, eb, text, captures)) in spans.iter().enumerate() {
+            let Some(&file_idx) = self.inner.file_to_idx.get(stored_path) else {
+                continue;
+            };
+            let index = &self.inner.file_indices[file_idx as usize];
+            let candidates = index.within(*sb, *eb);
+            let named_captures: Vec<&(String, usize, usize, String)> =
+                captures.iter().filter(|c| c.0 != "_").collect();
+            let targets: Vec<Option<&(String, usize, usize, String)>> =
+                if matches!(purpose, "sink" | "sanitizer") && !named_captures.is_empty() {
+                    named_captures.iter().copied().map(Some).collect()
+                } else {
+                    vec![None]
+                };
+            let mut seen_nodes: FxHashSet<u32> = FxHashSet::default();
+            for capture in targets {
+                let cap_range = capture.map(|c| (c.1, c.2));
+                let Some(node) =
+                    self.inner
+                        .choose_event(&candidates, *sb, *eb, captures, purpose, cap_range)
+                else {
+                    continue;
+                };
+                if !seen_nodes.insert(node) {
+                    continue;
+                }
+                let ev = &self.inner.events[node as usize];
+                let captured_value: &str = match capture {
+                    Some(c) => c.3.as_str(),
+                    None => named_captures.first().map(|c| c.3.as_str()).unwrap_or(""),
+                };
+                let mut variable = ev.binding(&self.inner.file_strings).unwrap_or("");
+                if let Some(c) = capture {
+                    if ev.role == Role::Use && ev.end_byte > c.2 {
+                        variable = captured_value;
+                    }
+                }
+                let final_var = if !variable.is_empty() {
+                    variable
+                } else if !captured_value.is_empty() {
+                    captured_value
+                } else {
+                    text.as_str()
+                };
+                let completion = if matches!(purpose, "sanitizer" | "scope") {
+                    ev.call_id().and_then(|cid| index.completions.get(&cid).copied())
+                } else {
+                    None
+                };
+                results.push((span_idx, node, final_var.to_owned(), completion));
+            }
+        }
+        results
+    }
+
+    /// Evaluate value-graph reachability from resolved `sources` to `sinks`,
+    /// blocking through `sanitizers`.
+    pub fn evaluate_simple(
+        &self,
+        sources: &[(u32, String, usize, usize)],
+        sinks: &[u32],
+        sanitizers: &[(u32, u32, String, usize, usize)],
+        max_call_depth: Option<usize>,
+    ) -> Vec<NativeFlowHit> {
+        let engine = &self.inner;
+        let sink_set: FxHashSet<u32> = sinks.iter().copied().collect();
+        let mut sinks_by_node: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for (idx, &sn) in sinks.iter().enumerate() {
+            sinks_by_node.entry(sn).or_default().push(idx);
+        }
+        let san_pairs: Vec<(u32, u32)> = sanitizers.iter().map(|&(n, cn, _, _, _)| (n, cn)).collect();
+        let san_spans: Vec<(u32, u32, usize, usize)> = sanitizers
+            .iter()
+            .filter_map(|&(n, _, ref fp, sb, eb)| {
+                engine.file_to_idx.get(fp).map(|&fidx| (n, fidx, sb, eb))
+            })
+            .collect();
+
+        let per_source: Vec<Vec<NativeFlowHit>> = sources
+            .par_iter()
+            .enumerate()
+            .map(|(source_idx, (src_node, src_fp, src_sb, src_eb))| {
+                let mut hits = Vec::new();
+                let (states, predecessors) = walk_graph(
+                    *src_node,
+                    &engine.value_adj,
+                    &engine.events,
+                    &engine.file_strings,
+                    false,
+                    engine.interprocedural,
+                    max_call_depth,
+                    None,
+                );
+                let mut states_by_node: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+                let mut reached_sinks: FxHashSet<u32> = FxHashSet::default();
+                for (sidx, st) in states.iter().enumerate() {
+                    if st.part.is_empty() {
+                        states_by_node.entry(st.node).or_default().push(sidx);
+                        if sink_set.contains(&st.node) {
+                            reached_sinks.insert(st.node);
+                        }
+                    }
+                }
+                if reached_sinks.is_empty() {
+                    return hits;
+                }
+
+                let src_ev = &engine.events[*src_node as usize];
+                let src_file_idx = engine
+                    .file_to_idx
+                    .get(src_fp)
+                    .copied()
+                    .unwrap_or(src_ev.file_idx);
+
+                let mut clean_nodes: FxHashSet<u32> = FxHashSet::default();
+                if !sanitizers.is_empty() {
+                    for &(_, san_fidx, san_sb, san_eb) in &san_spans {
+                        if san_fidx == src_file_idx && san_sb <= *src_sb && *src_eb <= san_eb {
+                            return hits;
+                        }
+                    }
+                    let mut controls: FxHashSet<u32> = FxHashSet::default();
+                    for &(sn, cn) in &san_pairs {
+                        if states_by_node.contains_key(&sn) {
+                            controls.insert(cn);
+                        }
+                    }
+                    if !controls.is_empty() {
+                        let (reachable, _) = walk_graph(
+                            *src_node,
+                            &engine.control_adj,
+                            &engine.events,
+                            &engine.file_strings,
+                            true,
+                            engine.interprocedural,
+                            max_call_depth,
+                            None,
+                        );
+                        let seeds: Vec<WalkState> = reachable
+                            .into_iter()
+                            .filter(|st| controls.contains(&st.node))
+                            .collect();
+                        if !seeds.is_empty() {
+                            let (onward, _) = walk_graph(
+                                *src_node,
+                                &engine.control_adj,
+                                &engine.events,
+                                &engine.file_strings,
+                                true,
+                                engine.interprocedural,
+                                max_call_depth,
+                                Some(seeds),
+                            );
+                            for st in onward {
+                                clean_nodes.insert(st.node);
+                            }
+                        }
+                    }
+                }
+
+                for &sink_node in &reached_sinks {
+                    if clean_nodes.contains(&sink_node) {
+                        continue;
+                    }
+                    let event_path = states_by_node[&sink_node]
+                        .iter()
+                        .map(|&sidx| path_to_state(sidx, &states, &predecessors))
+                        .min_by_key(Vec::len)
+                        .unwrap_or_default();
+                    let via_call = {
+                        let mut funcs = FxHashSet::default();
+                        for &n in &event_path {
+                            funcs.insert(
+                                engine.func_ids[engine.events[n as usize].func_idx as usize]
+                                    .as_str(),
+                            );
+                        }
+                        funcs.len() > 1
+                    };
+                    let steps: Vec<NativeWitnessStep> = event_path
+                        .into_iter()
+                        .map(|node| {
+                            let ev = &engine.events[node as usize];
+                            NativeWitnessStep {
+                                file_path: engine.file_paths[ev.file_idx as usize].clone(),
+                                line: ev.start_line,
+                                col: ev.start_col,
+                                role: ev.role_str(&engine.file_strings).to_owned(),
+                                binding: ev.binding(&engine.file_strings).unwrap_or("").to_owned(),
+                            }
+                        })
+                        .collect();
+                    if let Some(sink_indices) = sinks_by_node.get(&sink_node) {
+                        for &sink_idx in sink_indices {
+                            hits.push(NativeFlowHit {
+                                source_idx,
+                                sink_idx,
+                                via_call,
+                                path: steps.clone(),
+                            });
+                        }
+                    }
+                }
+                hits
+            })
+            .collect();
+
+        per_source.into_iter().flatten().collect()
     }
 }

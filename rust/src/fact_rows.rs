@@ -5,8 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
+#[cfg(feature = "python")]
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use crate::cfg::{self, FunctionCfg};
@@ -51,7 +54,9 @@ impl From<bool> for Cell {
     }
 }
 
+#[cfg(feature = "python")]
 impl Cell {
+    #[cfg(feature = "python")]
     fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(match self {
             Cell::String(value) => value.into_pyobject(py)?.into_any().unbind(),
@@ -120,6 +125,7 @@ impl FactBatch {
         self.rows.get_mut(name).expect("all relations initialized")
     }
 
+    #[cfg(feature = "python")]
     fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let result = PyDict::new(py);
         let rows = PyDict::new(py);
@@ -915,6 +921,7 @@ pub(crate) fn extract_batch(
 }
 
 /// Parse and extract one exact source revision into canonical relation rows.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, ext, abs_path, rel_path, module_name, language, config_toml, project_root, module_root))]
 #[allow(clippy::too_many_arguments)]
@@ -956,6 +963,7 @@ pub fn extract_file_fact_rows(
 
 /// Extract explicit module export names with the same parser and project
 /// configuration used by whole-file fact extraction.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, ext, language, config_toml))]
 pub fn extract_exported_names(

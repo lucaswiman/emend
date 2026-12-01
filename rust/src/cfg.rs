@@ -102,6 +102,28 @@ pub struct FunctionCfg {
     pub edges: Vec<CfgEdge>,
 }
 
+impl FunctionCfg {
+    /// Return IDs of non-exit basic blocks unreachable from `self.entry`.
+    pub fn unreachable_blocks(&self) -> Vec<u32> {
+        let mut reachable = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        reachable.insert(self.entry.0);
+        queue.push_back(self.entry.0);
+        while let Some(cur) = queue.pop_front() {
+            for e in &self.edges {
+                if e.from.0 == cur && reachable.insert(e.to.0) {
+                    queue.push_back(e.to.0);
+                }
+            }
+        }
+        self.blocks
+            .iter()
+            .filter(|b| b.id.0 != self.exit.0 && !b.statements.is_empty() && !reachable.contains(&b.id.0))
+            .map(|b| b.id.0)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowEvent {
     pub id: u32,

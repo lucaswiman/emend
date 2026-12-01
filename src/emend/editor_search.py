@@ -149,177 +149,34 @@ def _row_to_symbol_dict(row: tuple, *, has_rowid: bool = True) -> dict:
 # Scoring helpers
 # ---------------------------------------------------------------------------
 
-_IDENT_BOUNDARY = re.compile(r"(?<=[a-z])(?=[A-Z])|_")
-
-
 def _split_identifier(name: str) -> list[str]:
-    """Split ``name`` at snake_case and camelCase boundaries."""
-    return [s for s in _IDENT_BOUNDARY.split(name) if s]
+    """Split ``name`` at snake_case and camelCase boundaries (Rust)."""
+    from emend import emend_core
+    return emend_core.split_identifier(name)
 
 
 def is_fuzzy_subsequence(search: str, path: str, max_subs: int = 1) -> bool:
-    """Check if search is a subsequence of path with at most max_subs substitutions.
-
-    Single linear traversal of path. O(n + m) time, O(max_subs) space.
-    """
-    s = search.lower()
-    p = path.lower()
-    n, m = len(s), len(p)
-
-    if n == 0:
-        return True
-    if n > m + max_subs:
-        return False
-
-    # si[k] = number of search chars matched so far using exactly k substitutions.
-    # -1 means this state is not yet active.
-    si = [0] + [-1] * max_subs
-
-    for c in p:
-        # Process states from most-subs to least-subs to avoid double-advancing.
-        for k in range(max_subs, -1, -1):
-            if si[k] < 0 or si[k] >= n:
-                continue
-            if s[si[k]] == c:
-                # Exact match: advance this state.
-                si[k] += 1
-            elif k < max_subs:
-                # Mismatch: fork a new state with one more substitution.
-                new_si = si[k] + 1
-                if si[k + 1] < new_si:
-                    si[k + 1] = new_si
-            # else: mismatch with no subs remaining — skip this path char.
-
-        if any(x >= n for x in si):
-            return True
-
-    return any(x >= n for x in si)
+    """Check if search is a subsequence of path with at most max_subs substitutions (Rust)."""
+    from emend import emend_core
+    return emend_core.is_fuzzy_subsequence(search, path, max_subs)
 
 
 def _score_file(file_path: str, query: str) -> float:
-    """Score a file path against *query*.  Higher is more relevant."""
-    q = query.lower()
-    p = file_path.lower()
-    basename = Path(file_path).name.lower()
-
-    # Exact basename match
-    if basename == q:
-        return 1100.0
-
-    # Basename prefix
-    if basename.startswith(q):
-        return 1080.0 - (len(basename) - len(q))
-
-    # Path substring — ranked above symbol matches so file navigation
-    # is prioritised when the user starts typing a filename.
-    if q in p:
-        return 1050.0 - min((len(p) - len(q)), 100)
-
-    # Fuzzy subsequence (below most symbol matches)
-    if is_fuzzy_subsequence(q, p):
-        return 300.0 - min((len(p) - len(q)), 100)
-
-    return 0.0
+    """Score a file path against *query* (Rust). Higher is more relevant."""
+    from emend import emend_core
+    return emend_core.score_file(file_path, query)
 
 
 def _score_symbol(name: str, qualified_name: str, query: str) -> float:
-    """Score a symbol against *query*.  Higher is more relevant."""
-    q = query.lower()
-    n = name.lower()
-
-    # Exact match
-    if n == q:
-        return 1000.0
-
-    # Prefix match — most common interactive pattern
-    if n.startswith(q):
-        return 900.0 - min((len(name) - len(query)) * 2, 100)
-
-    # Segment-start match (matches at _ or camelCase boundary)
-    segments = _split_identifier(name)
-    for i, seg in enumerate(segments):
-        if seg.lower().startswith(q):
-            return 800.0 - i * 50 - min((len(name) - len(query)) * 2, 100)
-
-    # Contiguous substring match
-    idx = n.find(q)
-    if idx >= 0:
-        # Bonus if just after a word boundary
-        if idx > 0 and name[idx - 1] == "_":
-            return 700.0 - min(idx * 5, 100)
-        return 600.0 - min(idx * 5, 100)
-
-    # Qualified-name substring
-    qn = qualified_name.lower()
-    if q in qn:
-        return 400.0
-
-    # Fuzzy match — query chars appear in order
-    j = 0
-    for ch in q:
-        pos = n.find(ch, j)
-        if pos < 0:
-            return 0.0
-        j = pos + 1
-    return 200.0 - min(j * 2, 100)
-
-
-# ---------------------------------------------------------------------------
-# Partial pattern normalization
-# ---------------------------------------------------------------------------
-
-# Common Python keywords we don't treat as search literals
-_KEYWORDS = frozenset({
-    "True", "False", "None", "and", "or", "not", "in", "is",
-    "if", "else", "elif", "for", "while", "return", "import",
-    "from", "as", "def", "class", "with", "try", "except",
-    "finally", "raise", "pass", "break", "continue", "yield",
-    "assert", "del", "global", "nonlocal", "lambda", "async", "await",
-})
-
-_IDENT_RE = re.compile(r"[a-zA-Z_]\w*")
+    """Score a symbol against *query* (Rust). Higher is more relevant."""
+    from emend import emend_core
+    return emend_core.score_symbol(name, qualified_name, query)
 
 
 def normalize_partial_pattern(raw: str) -> tuple[str | None, list[str]]:
-    """Try to make an incomplete pattern parseable.
-
-    Returns ``(normalized_pattern_or_None, literal_hints)``.
-
-    *literal_hints* are always returned even if normalization fails,
-    so callers can fall back to index-based literal search.
-    """
-    # Extract meaningful identifiers for index fallback
-    literals: list[str] = []
-    for m in _IDENT_RE.finditer(raw):
-        tok = m.group()
-        if tok not in _KEYWORDS and not tok.startswith("$"):
-            literals.append(tok)
-
-    # ----- normalize -----
-    normalized = raw.rstrip()
-
-    # Trailing bare ``$`` → ``$_``
-    normalized = re.sub(r"\$\s*$", "$_", normalized)
-    # Trailing ``$...`` without name → ``$...TAIL`` (metavar names are uppercase)
-    normalized = re.sub(r"\$\.\.\.\s*$", "$...TAIL", normalized)
-
-    # Close unclosed grouping characters
-    for open_ch, close_ch in [("(", ")"), ("[", "]"), ("{", "}")]:
-        diff = normalized.count(open_ch) - normalized.count(close_ch)
-        if diff > 0:
-            normalized += close_ch * diff
-
-    # Quick sanity: try to parse
-    try:
-        from emend.pattern import parse_pattern
-        parse_pattern(normalized)
-        return normalized, literals
-    except BUG_EXCEPTIONS:
-        raise
-    except Exception:
-        logger.debug("Normalized pattern %r did not parse", normalized, exc_info=True)
-
-    return None, literals
+    """Try to make an incomplete pattern parseable (Rust)."""
+    from emend import emend_core
+    return emend_core.normalize_partial_pattern(raw)
 
 
 # ---------------------------------------------------------------------------

@@ -6,14 +6,17 @@
 
 use std::path::Path;
 
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::fact_rows::{Cell, FactBatch};
 
-#[pyfunction]
+#[cfg_attr(feature = "python", pyfunction)]
 pub fn normalize_qn(value: &str) -> String {
     let trimmed = value.trim_matches(['\'', '"']);
     let replaced = trimmed.replace("::", ".").replace(['/', '\\'], ".");
@@ -44,6 +47,7 @@ pub(crate) struct ModuleCatalog {
 
 impl ModuleCatalog {
     /// Build catalog from normalized module names (no per-language index aliases).
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) fn from_module_names(modules: &[String]) -> Self {
         let mut aliases: FxHashMap<String, String> = FxHashMap::default();
         for module in modules {
@@ -455,6 +459,7 @@ pub(crate) fn link_batch_in_place(
 // PyO3 facade: PyModuleCatalog (single source of truth for analysis_linking.py)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 fn py_to_cell(obj: &Bound<'_, PyAny>) -> PyResult<Cell> {
     if obj.is_none() {
         return Ok(Cell::String(String::new()));
@@ -474,6 +479,7 @@ fn py_to_cell(obj: &Bound<'_, PyAny>) -> PyResult<Cell> {
     Ok(Cell::String(obj.str()?.to_string()))
 }
 
+#[cfg(feature = "python")]
 fn py_rows_to_cells(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<Vec<Cell>>> {
     let Some(val) = dict.get_item(key)? else {
         return Ok(Vec::new());
@@ -490,6 +496,7 @@ fn py_rows_to_cells(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<Vec<Cel
     Ok(rows)
 }
 
+#[cfg(feature = "python")]
 fn cell_to_py(py: Python<'_>, cell: &Cell) -> PyResult<Py<PyAny>> {
     Ok(match cell {
         Cell::String(s) => s.into_pyobject(py)?.into_any().unbind(),
@@ -499,6 +506,7 @@ fn cell_to_py(py: Python<'_>, cell: &Cell) -> PyResult<Py<PyAny>> {
     })
 }
 
+#[cfg(feature = "python")]
 fn cells_to_py_list<'py>(py: Python<'py>, rows: &[Vec<Cell>]) -> PyResult<Bound<'py, PyList>> {
     let outer = PyList::empty(py);
     for row in rows {
@@ -511,11 +519,13 @@ fn cells_to_py_list<'py>(py: Python<'py>, rows: &[Vec<Cell>]) -> PyResult<Bound<
     Ok(outer)
 }
 
+#[cfg(feature = "python")]
 #[pyclass]
 pub struct PyModuleCatalog {
     inner: ModuleCatalog,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyModuleCatalog {
     #[new]

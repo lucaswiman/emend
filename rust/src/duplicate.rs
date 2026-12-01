@@ -12,8 +12,11 @@
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyDict, PyList};
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
@@ -320,7 +323,7 @@ pub struct FileDuplicatePayload {
     pub sequences: Vec<SequencePayload>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DupMemberOut {
     pub file: String,
     pub symbol: String,
@@ -330,12 +333,62 @@ pub struct DupMemberOut {
     pub stmt_count: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DupClusterOut {
     pub kind: String,
     pub score: f64,
     pub members: Vec<DupMemberOut>,
     pub explanation: String,
+}
+
+/// High-level parallel duplicate-code detection across `files`.
+/// `mode` is one of `"all"`, `"exact"`, or `"sequence"`.
+pub fn find_duplicates_in_files_rs(
+    files: &[String],
+    mode: &str,
+    min_lines: usize,
+    min_score: f64,
+    limit: usize,
+) -> Vec<DupClusterOut> {
+    use rayon::prelude::*;
+    let payloads: Vec<(String, FileDuplicatePayload)> = files
+        .par_iter()
+        .filter_map(|fp| {
+            let content = std::fs::read_to_string(fp).ok()?;
+            let payload = extract_file_duplicate_payload(fp, &content, mode);
+            Some((fp.clone(), payload))
+        })
+        .collect();
+
+    let mut clusters: Vec<DupClusterOut> = Vec::new();
+    if mode == "all" || mode == "exact" {
+        clusters.extend(cluster_exact_duplicates_rs(&payloads, min_lines, None));
+    }
+    if mode == "all" || mode == "sequence" {
+        let mut seqs: Vec<SeqInput> = Vec::new();
+        for (fp, payload) in &payloads {
+            for s in &payload.sequences {
+                seqs.push(SeqInput {
+                    file: fp.clone(),
+                    function_qn: s.function_qn.clone(),
+                    hashes: s.hashes.clone(),
+                    line_ranges: s.line_ranges.clone(),
+                    kinds: s.kinds.clone(),
+                });
+            }
+        }
+        clusters.extend(cluster_sequence_duplicates_rs(&seqs, min_lines, None));
+    }
+    clusters.retain(|c| c.score >= min_score);
+    clusters.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if limit > 0 && clusters.len() > limit {
+        clusters.truncate(limit);
+    }
+    clusters
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,6 +1425,7 @@ pub fn cluster_sequence_duplicates_rs(
 // PyO3 conversions & entry points
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 fn payload_to_pydict<'py>(
     py: Python<'py>,
     payload: &FileDuplicatePayload,
@@ -1411,6 +1465,7 @@ fn payload_to_pydict<'py>(
     Ok(root)
 }
 
+#[cfg(feature = "python")]
 fn clusters_to_pylist<'py>(
     py: Python<'py>,
     clusters: &[DupClusterOut],
@@ -1440,6 +1495,7 @@ fn clusters_to_pylist<'py>(
 
 /// Build duplicate payload (`{"subtrees": [...], "sequences": [...]}`) for a
 /// single file using a single tree-sitter parse in Rust.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (file_path, content, mode="all"))]
 pub fn build_duplicate_payload<'py>(
@@ -1453,6 +1509,7 @@ pub fn build_duplicate_payload<'py>(
 }
 
 /// Build duplicate payloads for many `(file_path, content)` pairs in parallel.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (files, mode="all"))]
 pub fn build_duplicate_payloads_batch<'py>(
@@ -1479,6 +1536,7 @@ pub fn build_duplicate_payloads_batch<'py>(
 }
 
 /// Read files from disk and build duplicate payloads in parallel in Rust.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (file_paths, mode="all"))]
 pub fn extract_duplicate_payloads_from_paths<'py>(
@@ -1509,6 +1567,7 @@ pub fn extract_duplicate_payloads_from_paths<'py>(
 /// Cluster exact duplicate subtrees in Rust (including all boilerplate heuristics).
 ///
 /// `cached_subtrees` is a list of `(file_path, list[subtree_dict])` pairs.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (cached_subtrees, min_lines=3, cross_file=None))]
 pub fn cluster_exact_duplicates<'py>(
@@ -1580,6 +1639,7 @@ pub fn cluster_exact_duplicates<'py>(
 }
 
 /// Cluster contiguous statement-sequence duplicates in Rust using suffix-array LCP + DSU.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (all_seqs, min_lines=3, cross_file=None))]
 pub fn cluster_sequence_duplicates<'py>(
