@@ -1,4 +1,4 @@
-"""Cache management: SQLite parse.db and CozoDB facts.db."""
+"""Cache management: SQLite parse.db and facts.db."""
 from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,7 +13,7 @@ from emend.errors import BUG_EXCEPTIONS
 logger = logging.getLogger(__name__)
 
 # Parse/index cache version remains shared with ``index.py``.  FactGraph has
-# its own marker because its Cozo relation shape can change independently.
+# its own marker because its fact schema can change independently.
 _SCHEMA_VERSION = "15"
 
 
@@ -28,13 +28,9 @@ def _initialize_cache_connection(conn: sqlite3.Connection) -> None:
 def compact_cache_database(db_path: str | Path) -> None:
     """Give back the disk space a cache database no longer needs.
 
-    SQLite keeps the write-ahead log at its largest size while any connection
-    is open, and an index build writes tens of megabytes through it.  Pages
-    freed by dropping a table stay inside the database file.  This empties
-    the log, and rewrites the file when most of it is free pages.
-
-    Both need every other connection to be between transactions.  When one
-    is not, nothing waits: a later build reclaims the space.
+    Uses Python's sqlite3 here because parse.db is owned by Python sqlite3
+    in the Python process (mixing two separate libsqlite3 instances on the same
+    WAL file in one POSIX process releases fcntl locks and causes disk I/O errors).
     """
     import sqlite3
     from contextlib import closing
@@ -245,8 +241,8 @@ def _init_cache_schema(conn: sqlite3.Connection) -> None:
     parse.db holds data SQLite handles best: full-text / editor search
     (FTS5 trigram), freshness metadata (file_manifest, index_meta), the QN
     pre-filter cache. Structured analysis facts
-    (symbols, references, imports, CFG, def-use, calls) are owned by CozoDB
-    facts.db. ``symbol_index`` remains for editor search; references are
+    (symbols, references, imports, CFG, def-use, calls) are owned by the native
+    SQLite facts.db. ``symbol_index`` remains for editor search; references are
     read from the fact graph.
 
     A symbol row names its file by id (``symbol``, ``symbol_file``): a path

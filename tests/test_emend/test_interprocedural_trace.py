@@ -462,6 +462,101 @@ class TestMultiHopChainPropagation:
             for depth in (1, 2)
         ] == [False, True]
 
+    def test_summaries_follow_a_chain_of_any_depth(self, tmp_path):
+        """A summary is not cut off after some number of nested calls: the
+        first function of an eleven-call chain still reaches the sink at its
+        end, and still returns what the last one returns."""
+        depth = 11
+        lines = []
+        for index in range(depth - 1):
+            lines += [f"def f{index}(v):", f"    return f{index + 1}(v)", ""]
+        lines += [f"def f{depth - 1}(v):", "    cursor.execute(v)", "    return v", ""]
+        test_file = tmp_path / "app.py"
+        test_file.write_text("\n".join(lines))
+        sink_line = 3 * (depth - 1) + 2
+
+        result = run_interprocedural_trace([str(test_file)], _make_sql_config())
+
+        summaries = {qn.rsplit("::", 1)[-1]: summary
+                     for qn, summary in result.summaries.items()}
+        assert sorted(summaries) == sorted(f"f{index}" for index in range(depth))
+        for name, summary in summaries.items():
+            assert [line for _label, _pattern, line in summary.param_to_sink.get("v", ())] \
+                == [sink_line], name
+            assert summary.param_to_return.get("v") == {"user_input"}, name
+
+    def test_summary_follows_a_returned_parameter_into_the_caller(self, tmp_path):
+        """A summary follows the parameter as far as the evaluator's own walk
+        does, which includes back out through the function's return."""
+        test_file = tmp_path / "app.py"
+        test_file.write_text(
+            "def wrap(p):\n"
+            "    return p\n"
+            "\n"
+            "def caller():\n"
+            "    x = wrap(request.args.get('name'))\n"
+            "    cursor.execute(x)\n"
+        )
+
+        result = run_interprocedural_trace([str(test_file)], _make_sql_config())
+
+        wrap = next(s for qn, s in result.summaries.items() if qn.endswith("::wrap"))
+        assert [line for _label, _pattern, line in wrap.param_to_sink.get("p", ())] == [6]
+        assert wrap.param_to_return.get("p") == {"user_input"}
+
+    def test_parameters_are_walked_when_a_summary_is_read_not_when_counted(
+        self, tmp_path, monkeypatch,
+    ):
+        """Walking from every parameter of a project costs far more than the
+        trace.  The CLI and MCP only count the summaries, so the walk waits
+        for a reader, and one walk then serves every summary."""
+        import emend.checks.flow as flow
+
+        walks: list[int] = []
+        build = flow._build_rust_flow_engine
+
+        class Counting:
+            def __init__(self, engine):
+                self._engine = engine
+
+            def project_summaries(self, sink_nodes):
+                walks.append(len(sink_nodes))
+                return self._engine.project_summaries(sink_nodes)
+
+            def __getattr__(self, name):
+                return getattr(self._engine, name)
+
+        monkeypatch.setattr(
+            flow, "_build_rust_flow_engine",
+            lambda *args, **kwargs: Counting(build(*args, **kwargs)),
+        )
+        test_file = tmp_path / "app.py"
+        test_file.write_text(
+            "def leaf(query):\n"
+            "    cursor.execute(query)\n"
+            "\n"
+            "def mid(data):\n"
+            "    leaf(data)\n"
+            "\n"
+            "def top():\n"
+            "    name = request.args.get('name')\n"
+            "    mid(name)\n"
+        )
+
+        result = run_interprocedural_trace([str(test_file)], _make_sql_config())
+
+        assert sorted(qn.rsplit("::", 1)[-1] for qn in result.summaries) == ["leaf", "mid"]
+        assert result.iterations == 1
+        assert len(result.violations) == 1
+        assert walks == []
+
+        summaries = {qn.rsplit("::", 1)[-1]: s for qn, s in result.summaries.items()}
+        assert [line for _l, _p, line in summaries["leaf"].param_to_sink["query"]] == [2]
+        assert walks == [1]
+        assert [line for _l, _p, line in summaries["mid"].param_to_sink["data"]] == [2]
+        assert summaries["mid"].param_to_return == {}
+        assert walks == [1]
+
 
 class TestInterproceduralCli:
     """CLI ``trace --interprocedural`` reports occurrence-evaluator violations."""

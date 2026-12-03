@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- The fact database is plain SQLite read and written by emend's Rust
+  extension; CozoDB is no longer linked in, and `lark` is no longer a
+  dependency (selectors and patterns are parsed in Rust; the `.lark` files
+  remain as reference grammars). The fact database is rebuilt once after
+  upgrading.
+- Policy `datalog` checks run on emend's own evaluator of the CozoScript 0.7.6
+  subset emend uses (stored and inline relations, rules, recursion, stratified
+  negation, `or`, aggregates, the common functions, `:order`, `:limit`,
+  `:timeout`, `:assert`). A script that uses anything outside it, names an
+  unknown rule or function, or is unstratifiable is an error, not an empty
+  result.
+- Experimental: `make rust-bin` builds a standalone `emend` binary with no
+  Python dependency. It implements a subset of the CLI and MCP server and
+  exits with status 2 on anything it does not support; the Python package
+  remains the supported tool.
 - Cache rows are no longer unpickled. `.emend/cache` lives inside the analysed
   checkout, so a repository could ship a cache that ran code when read; every
   serialized row is now compressed JSON (via the new `msgspec` dependency).

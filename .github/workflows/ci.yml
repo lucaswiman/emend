@@ -29,6 +29,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # `make test-ci` depends on this target too; building it as its own step
+      # attributes a compile failure of the standalone binary to the right place.
+      - name: Build standalone Rust binary
+        run: make rust-bin
+
       - name: Run tests
         run: make test-ci
 

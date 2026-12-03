@@ -1,18 +1,9 @@
 """Extended selector parsing with component access."""
 import glob as glob_mod
-import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from lark import Lark, Transformer, Token
-from lark.exceptions import LarkError
-import importlib.resources
-
-
-class _PseudoClassMarker:
-    """Marker to distinguish pseudo_class values from accessor values."""
-    def __init__(self, value: str):
-        self.value = value
+from emend import emend_core
 
 
 def parse_selector(selector: str) -> tuple[str, str]:
@@ -119,106 +110,6 @@ class ExtendedSelector:
         return replace(self, language_override=language) if language else self
 
 
-class SelectorTransformer(Transformer):
-    """Transform parse tree to ExtendedSelector."""
-
-    def start(self, items):
-        return items[0]
-
-    def selector(self, items):
-        return items[0]
-
-    def explicit_selector(self, items):
-        # Filter out tokens (like ::), keep only transformed rules
-        transformed = [item for item in items if not isinstance(item, Token)]
-        return self._build_selector(transformed[0], transformed[1:])
-
-    def dotted_selector(self, items):
-        transformed = [item for item in items if not isinstance(item, Token)]
-        return self._build_selector("", transformed)
-
-    def _build_selector(self, file_path, rest):
-        # symbol_path is optional (for module-level components like imports)
-        symbol_path = []
-        type_filter = None
-        # Consume symbol_path (list), then optional type_filter (str), then components (dicts)
-        if rest and isinstance(rest[0], list):
-            symbol_path = rest[0]
-            rest = rest[1:]
-        if rest and isinstance(rest[0], str):
-            type_filter = rest[0]
-            rest = rest[1:]
-        comp = rest[0] if rest else {}
-        return ExtendedSelector(
-            file_path=file_path,
-            symbol_path=symbol_path,
-            component=comp.get("name"),
-            accessor=comp.get("accessor"),
-            pseudo_class=comp.get("pseudo_class"),
-            type_filter=type_filter,
-        )
-
-    def file_path(self, items):
-        return str(items[0])
-
-    def symbol_path(self, items):
-        return [str(item) for item in items]
-
-    def symbol_segment(self, items):
-        # Extract the token value (WILDCARD or IDENTIFIER)
-        return str(items[0])
-
-    def component(self, items):
-        result = {"name": str(items[0])}
-        for item in items[1:]:
-            if isinstance(item, _PseudoClassMarker):
-                result["pseudo_class"] = item.value
-            else:
-                result["accessor"] = item
-        return result
-
-    def type_filter(self, items):
-        # Strip leading ':' from the TYPE_FILTER token
-        return str(items[0])[1:]
-
-    def pseudo_class(self, items):
-        # Strip leading ':' from the PSEUDO_CLASS token and wrap with marker
-        return _PseudoClassMarker(str(items[0])[1:])
-
-    def accessor(self, items):
-        value = items[0]
-        # Try to parse as int, otherwise keep as string
-        try:
-            return int(value)
-        except (ValueError, TypeError):
-            return str(value)
-
-    def COMPONENT_NAME(self, token):
-        return str(token)
-
-    def IDENTIFIER(self, token):
-        return str(token)
-
-    def INT(self, token):
-        return int(token)
-
-    def PATH(self, token):
-        return str(token)
-
-    def PSEUDO_CLASS(self, token):
-        return str(token)
-
-
-# Load grammar from package
-_grammar_text = importlib.resources.read_text("emend.grammars", "selector.lark")
-_parser = Lark(
-    _grammar_text,
-    parser="lalr",
-    transformer=SelectorTransformer(),
-    start=["explicit_selector", "dotted_selector", "selector"]
-)
-
-
 def parse_extended_selector(selector_str: str) -> ExtendedSelector:
     """Parse extended selector string.
 
@@ -230,25 +121,23 @@ def parse_extended_selector(selector_str: str) -> ExtendedSelector:
     Returns:
         ExtendedSelector object with parsed components
     """
-    # Pre-check for line-based selectors (file.py:4 or file.py:4-10)
-    # Only match if there's no :: (which indicates a symbol selector)
-    if "::" not in selector_str:
-        line_match = re.match(r"^(.+):(\d+)(?:-(\d+))?$", selector_str)
-        if line_match:
-            file_path = line_match.group(1)
-            line_start = int(line_match.group(2))
-            line_end = int(line_match.group(3)) if line_match.group(3) else line_start
-            return ExtendedSelector(
-                file_path=file_path,
-                symbol_path=[],
-                line_start=line_start,
-                line_end=line_end,
-            )
-        # For dotted selectors without ::, use dotted_selector start rule
-        try:
-            return _parser.parse(selector_str, start="dotted_selector")
-        except LarkError:
-            # Fall back to default start (selector) which will probably fail but with a better error
-            pass
-
-    return _parser.parse(selector_str, start="explicit_selector")
+    (
+        file_path,
+        symbol_path,
+        component,
+        accessor,
+        pseudo_class,
+        line_start,
+        line_end,
+        type_filter,
+    ) = emend_core.parse_extended_selector(selector_str)
+    return ExtendedSelector(
+        file_path=file_path,
+        symbol_path=symbol_path,
+        component=component,
+        accessor=accessor,
+        pseudo_class=pseudo_class,
+        line_start=line_start,
+        line_end=line_end,
+        type_filter=type_filter,
+    )

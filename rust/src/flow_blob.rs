@@ -10,15 +10,18 @@
 
 use std::collections::HashMap;
 
-use miniz_oxide::deflate::compress_to_vec_zlib;
-use miniz_oxide::inflate::decompress_to_vec_zlib;
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
 
 use crate::cfg::{FlowEdge, FlowEvent};
 
-const FORMAT: u8 = 1;
+const FORMAT_ZLIB: u8 = 1;
+const FORMAT_LZ4: u8 = 2;
 const EVENT_FIELDS: usize = 19;
 
 #[derive(Default)]
@@ -245,10 +248,38 @@ pub fn encode(mut events: Vec<FlowEvent>, mut edges: Vec<FlowEdge>) -> Vec<u8> {
     body.block(&columns.bytes);
     body.bytes.extend_from_slice(&links.bytes);
 
-    let mut blob = Vec::with_capacity(body.bytes.len() / 4 + 16);
-    blob.push(FORMAT);
-    blob.extend_from_slice(&compress_to_vec_zlib(&body.bytes, 6));
+    let compressed = lz4_flex::compress_prepend_size(&body.bytes);
+    let mut blob = Vec::with_capacity(compressed.len() + 1);
+    blob.push(FORMAT_LZ4);
+    blob.extend_from_slice(&compressed);
     blob
+}
+
+/// LZ4 output is never more than this many times its input.
+const LZ4_MAX_EXPANSION: usize = 255;
+
+/// Maximum decompressed size accepted for any single file's flow blob (256 MiB).
+/// Protects against decompression bombs in untrusted cache databases for both
+/// zlib and LZ4 formats.
+const MAX_FLOW_BLOB_BYTES: usize = 256 * 1024 * 1024;
+
+/// Decompress an LZ4 body that carries its decompressed size in front.
+///
+/// The decoder reserves the declared size before it reads any data, and the
+/// blob is a row of a cache database, which is untrusted input.  A size no
+/// LZ4 stream of this length can produce, or exceeding `MAX_FLOW_BLOB_BYTES`,
+/// is therefore refused first.
+fn decompress_lz4(compressed: &[u8]) -> Result<Vec<u8>, String> {
+    let (size, data) = lz4_flex::block::uncompressed_size(compressed)
+        .map_err(|error| format!("flow blob is not readable: {error:?}"))?;
+    if size > data.len().saturating_mul(LZ4_MAX_EXPANSION) || size > MAX_FLOW_BLOB_BYTES {
+        return Err(format!(
+            "flow blob is not readable: {} bytes cannot hold the {size} bytes it declares",
+            data.len()
+        ));
+    }
+    lz4_flex::block::decompress(data, size)
+        .map_err(|error| format!("flow blob is not readable: {error:?}"))
 }
 
 /// The decompressed sections of one blob.
@@ -263,11 +294,12 @@ struct Sections {
 impl Sections {
     fn open(blob: &[u8]) -> Result<Self, String> {
         let (format, compressed) = blob.split_first().ok_or("flow blob is empty")?;
-        if *format != FORMAT {
-            return Err(format!("unknown flow blob format {format}"));
-        }
-        let body = decompress_to_vec_zlib(compressed)
-            .map_err(|error| format!("flow blob is not readable: {error:?}"))?;
+        let body = match *format {
+            FORMAT_ZLIB => decompress_to_vec_zlib_with_limit(compressed, MAX_FLOW_BLOB_BYTES)
+                .map_err(|error| format!("flow blob is not readable: {error:?}"))?,
+            FORMAT_LZ4 => decompress_lz4(compressed)?,
+            other => return Err(format!("unknown flow blob format {other}")),
+        };
         let mut reader = Reader::new(&body);
         let count = reader.count(1)?;
         let mut strings = Vec::with_capacity(count);
@@ -427,11 +459,13 @@ fn decode_edges(sections: &Sections) -> Result<Vec<(i64, i64, u64)>, String> {
     Ok(edges)
 }
 
+#[cfg(feature = "python")]
 fn invalid(error: String) -> PyErr {
     PyValueError::new_err(error)
 }
 
 /// Python strings for a blob's string table, each created once.
+#[cfg(feature = "python")]
 fn python_strings<'py>(
     py: Python<'py>,
     sections: &Sections,
@@ -448,6 +482,7 @@ fn python_strings<'py>(
 /// start_line, start_col, end_line, end_col, ordinal, call_id, arg_index,
 /// arg_name, text)``; ``var``, ``access_path``, ``call_id``, ``arg_index`` and
 /// ``arg_name`` may be ``None``.  Each edge is ``(from_event, to_event, kind)``.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn encode_flow_facts<'py>(
     py: Python<'py>,
@@ -493,6 +528,7 @@ pub fn encode_flow_facts<'py>(
 
 /// Decode the events of one flow blob as 19-item tuples (see
 /// ``encode_flow_facts``).  Raises ``ValueError`` for unreadable bytes.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn decode_flow_events<'py>(py: Python<'py>, payload: &[u8]) -> PyResult<Bound<'py, PyList>> {
     let sections = Sections::open(payload).map_err(invalid)?;
@@ -527,8 +563,146 @@ pub fn decode_flow_events<'py>(py: Python<'py>, payload: &[u8]) -> PyResult<Boun
     Ok(result)
 }
 
+/// Compact decoded representation of one file's flow blob for Rust consumers.
+///
+/// String fields are stored as indices into `strings` (`u32::MAX` for `None`),
+/// avoiding hundreds of thousands of heap allocations during flow-engine build.
+pub(crate) const NONE_STR: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactFlowEvent {
+    pub event_id: u32,
+    pub func_id_str: u32,
+    pub func_name_str: u32,
+    pub role_str: u32,
+    pub var_str: u32,
+    pub access_path_str: u32,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub ordinal: u32,
+    pub call_id: u32,
+    pub arg_index: u32,
+    pub arg_name_str: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactFlowEdge {
+    pub from_event: u32,
+    pub to_event: u32,
+    pub kind_str: u32,
+}
+
+pub(crate) struct CompactFlowFile {
+    pub strings: Vec<String>,
+    pub events: Vec<CompactFlowEvent>,
+    pub edges: Vec<CompactFlowEdge>,
+}
+
+/// Decode both events and edges of one flow blob into compact index-based
+/// Rust structs in a single decompression pass with one allocation per unique
+/// string in the file's string table.
+pub(crate) fn decode_compact(payload: &[u8]) -> Result<CompactFlowFile, String> {
+    let sections = Sections::open(payload)?;
+    let raw_events = decode_events(&sections)?;
+    let raw_edges = decode_edges(&sections)?;
+    let strings: Vec<String> = (0..sections.strings.len() as u64)
+        .map(|id| Ok(sections.string(id)?.to_owned()))
+        .collect::<Result<_, String>>()?;
+
+    let opt_idx = |v: i64| -> u32 {
+        if v == 0 { NONE_STR } else { (v - 1) as u32 }
+    };
+
+    let events = raw_events
+        .into_iter()
+        .map(|row| {
+            let n = row.numbers;
+            CompactFlowEvent {
+                event_id: n[ID] as u32,
+                func_id_str: n[FUNC_ID] as u32,
+                func_name_str: n[FUNC_NAME] as u32,
+                role_str: n[ROLE] as u32,
+                var_str: opt_idx(n[VAR]),
+                access_path_str: opt_idx(n[ACCESS_PATH]),
+                start_byte: n[START_BYTE] as usize,
+                end_byte: n[END_BYTE] as usize,
+                start_line: n[START_LINE] as u32,
+                start_col: n[START_COL] as u32,
+                end_line: n[END_LINE] as u32,
+                end_col: n[END_COL] as u32,
+                ordinal: n[ORDINAL] as u32,
+                call_id: opt_idx(n[CALL_ID]),
+                arg_index: opt_idx(n[ARG_INDEX]),
+                arg_name_str: opt_idx(n[ARG_NAME]),
+            }
+        })
+        .collect();
+
+    let edges = raw_edges
+        .into_iter()
+        .map(|(from, to, kind)| CompactFlowEdge {
+            from_event: from as u32,
+            to_event: to as u32,
+            kind_str: kind as u32,
+        })
+        .collect();
+
+    Ok(CompactFlowFile { strings, events, edges })
+}
+
+/// Decode both events and edges of one flow blob in a single decompression pass.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn decode_flow_facts<'py>(
+    py: Python<'py>,
+    payload: &[u8],
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+    let sections = Sections::open(payload).map_err(invalid)?;
+    let rows = decode_events(&sections).map_err(invalid)?;
+    let raw_edges = decode_edges(&sections).map_err(invalid)?;
+    let strings = python_strings(py, &sections).map_err(invalid)?;
+    let none = py.None().into_bound(py);
+
+    let events = PyList::empty(py);
+    for row in rows {
+        let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(EVENT_FIELDS);
+        for (index, number) in row.numbers.iter().enumerate() {
+            items.push(match index {
+                FUNC_ID | FUNC_NAME | ROLE | TEXT => strings[*number as usize].clone().into_any(),
+                VAR | ACCESS_PATH | ARG_NAME => {
+                    if *number == 0 {
+                        none.clone()
+                    } else {
+                        strings[*number as usize - 1].clone().into_any()
+                    }
+                }
+                CALL_ID | ARG_INDEX => {
+                    if *number == 0 {
+                        none.clone()
+                    } else {
+                        (*number - 1).into_pyobject(py)?.into_any()
+                    }
+                }
+                _ => number.into_pyobject(py)?.into_any(),
+            });
+        }
+        events.append(PyTuple::new(py, items)?)?;
+    }
+
+    let edges = PyList::empty(py);
+    for (from, to, kind) in raw_edges {
+        edges.append((from, to, strings[kind as usize].clone()))?;
+    }
+    Ok((events, edges))
+}
+
 /// Decode the edges of one flow blob as ``(from_event, to_event, kind)``.
 /// Raises ``ValueError`` for unreadable bytes.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn decode_flow_edges<'py>(py: Python<'py>, payload: &[u8]) -> PyResult<Bound<'py, PyList>> {
     let sections = Sections::open(payload).map_err(invalid)?;

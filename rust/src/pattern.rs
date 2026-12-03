@@ -413,3 +413,126 @@ pub fn collect_comments(source: &str, ext: &str) -> Vec<(u32, u32, String)> {
     collect_comment_nodes(root, source_bytes, &mut results);
     results
 }
+
+/// Collect both string literals and comments in a single tree-sitter parse.
+pub(crate) fn collect_strings_and_comments_from_tree(
+    source: &str,
+    tree: &Tree,
+) -> (
+    Vec<(u32, u32, u32, u32, u32, u32, String)>,
+    Vec<(u32, u32, String)>,
+) {
+    let source_bytes = source.as_bytes();
+    let mut strings = Vec::new();
+    let mut comments = Vec::new();
+
+    fn walk(
+        node: Node,
+        source: &[u8],
+        strings: &mut Vec<(u32, u32, u32, u32, u32, u32, String)>,
+        comments: &mut Vec<(u32, u32, String)>,
+    ) {
+        let kind = node.kind();
+        if matches!(
+            kind,
+            "string" | "string_literal" | "raw_string_literal" | "interpreted_string_literal"
+        ) {
+            let content = extract_string_content(node, source);
+            strings.push((
+                node.start_byte() as u32,
+                node.end_byte() as u32,
+                node.start_position().row as u32 + 1,
+                node.start_position().column as u32,
+                node.end_position().row as u32 + 1,
+                node.end_position().column as u32,
+                content,
+            ));
+            return;
+        }
+        if matches!(kind, "comment" | "line_comment" | "block_comment") {
+            let text =
+                std::str::from_utf8(&source[node.start_byte()..node.end_byte()]).unwrap_or("");
+            comments.push((
+                node.start_position().row as u32 + 1,
+                node.start_position().column as u32,
+                text.to_string(),
+            ));
+            return;
+        }
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                walk(cursor.node(), source, strings, comments);
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+
+    walk(tree.root_node(), source_bytes, &mut strings, &mut comments);
+    (strings, comments)
+}
+
+/// Parallel dead-code helper: return the subset of `candidate_names` that appear
+/// inside at least one string literal across `file_paths`.
+pub fn find_names_in_string_literals_rs(
+    file_paths: &[String],
+    candidate_names: &[String],
+) -> Vec<String> {
+    use rayon::prelude::*;
+    use rustc_hash::FxHashSet;
+
+    if file_paths.is_empty() || candidate_names.is_empty() {
+        return Vec::new();
+    }
+
+    let found_per_file: Vec<Vec<usize>> = file_paths
+        .par_iter()
+        .filter_map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            let content = String::from_utf8_lossy(&bytes);
+            // Fast prefilter: only collect names that appear anywhere in the raw file.
+            let present: Vec<usize> = candidate_names
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| content.contains(name.as_str()))
+                .map(|(idx, _)| idx)
+                .collect();
+            if present.is_empty() {
+                return None;
+            }
+            let ext = std::path::Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("py");
+            let literals = collect_string_literals(&content, ext);
+            if literals.is_empty() {
+                return None;
+            }
+            let matched: Vec<usize> = present
+                .into_iter()
+                .filter(|&idx| {
+                    let needle = candidate_names[idx].as_str();
+                    literals.iter().any(|lit| lit.6.contains(needle))
+                })
+                .collect();
+            if matched.is_empty() {
+                None
+            } else {
+                Some(matched)
+            }
+        })
+        .collect();
+
+    let mut seen: FxHashSet<usize> = FxHashSet::default();
+    let mut out = Vec::new();
+    for idxs in found_per_file {
+        for idx in idxs {
+            if seen.insert(idx) {
+                out.push(candidate_names[idx].clone());
+            }
+        }
+    }
+    out
+}

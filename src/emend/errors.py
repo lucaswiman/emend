@@ -7,7 +7,7 @@ emend itself: a broad ``except Exception`` around orchestration code once
 hid a ``NameError`` and silently produced empty analysis results.
 
 Where a broad catch is unavoidable (opaque failure modes from the Rust
-extension or CozoDB), guard it::
+extension or SQLite), guard it::
 
     except BUG_EXCEPTIONS:
         raise

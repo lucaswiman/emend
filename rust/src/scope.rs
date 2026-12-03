@@ -33,6 +33,21 @@ const SQL_CONFIG_TOML: &str = include_str!("../../src/emend/languages/sql/config
 const JINJA2_CONFIG_TOML: &str = include_str!("../../src/emend/languages/jinja2/config.toml");
 const DATALOG_CONFIG_TOML: &str = include_str!("../../src/emend/languages/datalog/config.toml");
 
+/// Return the embedded raw TOML language config string for a file extension.
+pub fn config_toml_for_ext(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "py" | "pyi" => PYTHON_CONFIG_TOML,
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => TS_CONFIG_TOML,
+        "rs" => RUST_CONFIG_TOML,
+        "html" | "htm" => HTML_CONFIG_TOML,
+        "css" => CSS_CONFIG_TOML,
+        "sql" => SQL_CONFIG_TOML,
+        "jinja" | "jinja2" | "j2" => JINJA2_CONFIG_TOML,
+        "dl" | "datalog" => DATALOG_CONFIG_TOML,
+        _ => PYTHON_CONFIG_TOML,
+    }
+}
+
 /// Return a cached `&'static LanguageConfig` for the given file extension.
 /// Defaults to Python config for unknown extensions.
 pub fn config_for_ext(ext: &str) -> &'static LanguageConfig {
@@ -349,6 +364,32 @@ pub struct LanguageConfig {
     pub pattern_matching: PatternMatchingSection,
     #[serde(default)]
     pub cfg: CfgSection,
+    #[serde(default)]
+    pub duplicates: DuplicatesSection,
+    #[serde(default)]
+    pub trace: TraceConfigSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DuplicatesSection {
+    #[serde(default)]
+    pub extra_keywords: Vec<String>,
+    #[serde(default)]
+    pub extra_candidate_nodes: Vec<String>,
+    #[serde(default)]
+    pub comment_nodes: Vec<String>,
+    #[serde(default)]
+    pub ignore_docstrings: bool,
+    #[serde(default)]
+    pub argument_nodes: Vec<String>,
+    #[serde(default)]
+    pub extra_label_fields: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TraceConfigSection {
+    #[serde(default)]
+    pub keywords: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1243,7 +1284,7 @@ fn canonical_node_import(
 
 /// Resolve a file-local fact import using the same identities as live scope
 /// resolution. `module` is the physical source module, including index stems.
-#[pyo3::pyfunction]
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn resolve_node_import(raw: &str, module: &str) -> Option<String> {
     let raw = raw.trim_matches(['\'', '"']);
     if !(raw.starts_with("./") || raw.starts_with("../")) {
@@ -1649,6 +1690,7 @@ impl ScopeResolver {
         )
     }
 
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) fn module_name_for_file(&self, file_path: &Path) -> String {
         self.derive_module_path(file_path, &self.config.qualified_names.module_separator)
     }
@@ -4516,7 +4558,142 @@ impl LanguageConfig {
                 ],
                 ..Default::default()
             },
+            duplicates: DuplicatesSection {
+                extra_keywords: vec!["self".to_string(), "cls".to_string()],
+                extra_candidate_nodes: vec!["decorated_definition".to_string()],
+                comment_nodes: vec!["comment".to_string()],
+                ignore_docstrings: true,
+                argument_nodes: vec!["argument_list".to_string()],
+                extra_label_fields: HashMap::from([(
+                    "keyword_argument".to_string(),
+                    "name".to_string(),
+                )]),
+            },
+            trace: TraceConfigSection {
+                keywords: vec![
+                    "False", "None", "True", "and", "as", "assert", "async", "await",
+                    "break", "class", "continue", "def", "del", "elif", "else",
+                    "except", "finally", "for", "from", "global", "if", "import",
+                    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
+                    "return", "try", "while", "with", "yield",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            },
         }
+    }
+}
+
+impl ScopeResolver {
+    /// Plan token edits for renaming `target` to `new_name` in `source` (already
+    /// indexed at `path`), then verify re-resolving preserves bindings.
+    pub fn rename_symbol_content_rs(
+        &self,
+        path: &Path,
+        source: &str,
+        target: &str,
+        new_name: &str,
+    ) -> Result<String, String> {
+        let fs = self
+            .file_scopes
+            .get(path)
+            .ok_or_else(|| "File is not indexed".to_string())?;
+        let sep = &self.config.qualified_names.module_separator;
+        let (owner, old_name) = target.rsplit_once(sep).unwrap_or(("", target));
+        let new_target = if owner.is_empty() {
+            new_name.to_string()
+        } else {
+            format!("{owner}{sep}{new_name}")
+        };
+        let mapped = |name: &str| {
+            if name == target {
+                new_target.clone()
+            } else if let Some(rest) = name.strip_prefix(&format!("{target}{sep}")) {
+                format!("{new_target}{sep}{rest}")
+            } else {
+                name.to_string()
+            }
+        };
+        if target != new_target
+            && fs.definitions.iter().any(|(qn, _)| qn.name == new_target)
+            && fs.definitions.iter().any(|(qn, _)| qn.name == target)
+        {
+            return Err(format!("Rename would collide with {new_target}"));
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let tree = crate::pattern::parse_by_extension(source, ext)
+            .ok_or_else(|| "Cannot parse rename source".to_string())?;
+        let mut edits = Vec::new();
+        for reference in &fs.references {
+            if reference.qn.name != target {
+                continue;
+            }
+            // Aggregate references end at their final name token. Never infer
+            // token boundaries from a textual suffix (aliases can share it).
+            let Some(token) = tree.root_node().descendant_for_byte_range(
+                reference.end_byte.saturating_sub(1),
+                reference.end_byte,
+            ) else {
+                continue;
+            };
+            if &source[token.start_byte()..token.end_byte()] != old_name {
+                continue;
+            }
+            let replacement = if reference.kind == ReferenceKind::Reexport {
+                format!("{new_name} as {old_name}")
+            } else {
+                new_name.to_string()
+            };
+            edits.push((token.start_byte(), token.end_byte(), replacement));
+        }
+        edits.sort();
+        edits.dedup();
+        let mut updated = source.to_string();
+        for (start, end, replacement) in edits.iter().rev() {
+            updated.replace_range(*start..*end, replacement);
+        }
+        if edits.is_empty() {
+            return Ok(updated);
+        }
+        let mut resolver = ScopeResolver::new_with_module_root(
+            self.config.clone(),
+            self.project_root.clone(),
+            self.module_root.clone(),
+            self.root_module_file.clone(),
+        );
+        let updated_tree = crate::pattern::parse_by_extension(&updated, ext)
+            .ok_or_else(|| "Cannot parse renamed source".to_string())?;
+        resolver.index_file(path, &updated, &updated_tree);
+        let after = &resolver.file_scopes[path];
+        let references: std::collections::HashSet<_> = after
+            .references
+            .iter()
+            .map(|r| (r.byte_offset, r.qn.name.as_str()))
+            .collect();
+        let mut shift = 0_isize;
+        let shifts: Vec<_> = edits
+            .iter()
+            .map(|(start, end, replacement)| {
+                shift += replacement.len() as isize - (end - start) as isize;
+                (*end, shift)
+            })
+            .collect();
+        for reference in &fs.references {
+            let index = shifts.partition_point(|(end, _)| *end <= reference.byte_offset);
+            let offset =
+                reference.byte_offset as isize + if index == 0 { 0 } else { shifts[index - 1].1 };
+            let expected = mapped(&reference.qn.name);
+            if !references.contains(&(offset as usize, expected.as_str())) {
+                return Err(format!(
+                    "Rename would change binding at {}:{} ({})",
+                    path.display(),
+                    reference.line,
+                    reference.lexical_qn,
+                ));
+            }
+        }
+        Ok(updated)
     }
 }
 

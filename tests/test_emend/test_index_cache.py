@@ -531,9 +531,21 @@ class TestTypeCacheWarming:
                     raise RuntimeError("types failed")
                 return dict.fromkeys(paths)
 
+        orig_native_extract = FactGraph.extract_and_replace_files
+
+        def checked_native_extract(self, inventory, changed_files, removed_paths, *, bulk_cold=False):
+            if failure == "facts":
+                raise RuntimeError("facts failed")
+            for item in changed_files:
+                extracted.append(item[0])
+            return orig_native_extract(
+                self, inventory, changed_files, removed_paths, bulk_cold=bulk_cold,
+            )
+
         monkeypatch.setattr(type_oracle, "create_type_oracle", lambda **kw: Oracle())
         monkeypatch.setattr(analysis_extraction, "_extract_file_facts", checked_extract)
         monkeypatch.setattr(FactGraph, "replace_extracted", checked_materialize)
+        monkeypatch.setattr(FactGraph, "extract_and_replace_files", checked_native_extract)
         callback_threads = set()
         def run():
             return warm_caches(

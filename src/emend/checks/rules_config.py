@@ -838,78 +838,13 @@ def load_compiled_rules(
     return compile_rules_document(data, source_path=path)
 
 
-def _glob_matches(candidate: str, pattern: str) -> bool:
-    """Match slash-separated path components without letting ``*`` cross ``/``."""
-    path_parts = tuple(part for part in candidate.split("/") if part)
-    pattern_parts = tuple(part for part in pattern.split("/") if part)
-
-    @lru_cache(maxsize=None)
-    def matches(path_index: int, pattern_index: int) -> bool:
-        if pattern_index == len(pattern_parts):
-            return path_index == len(path_parts)
-        part = pattern_parts[pattern_index]
-        if part == "**":
-            return matches(path_index, pattern_index + 1) or (
-                path_index < len(path_parts) and matches(path_index + 1, pattern_index)
-            )
-        return (
-            path_index < len(path_parts)
-            and fnmatchcase(path_parts[path_index], part)
-            and matches(path_index + 1, pattern_index + 1)
-        )
-
-    return matches(0, 0)
-
-
 def path_matches_glob(
     file_path: str | Path,
     pattern: str | Path,
     *,
     project_root: str | Path | None = None,
 ) -> bool:
-    """Match paths by components, with directory and ``**`` semantics.
-
-    A bare directory pattern (``tests``) matches that directory and all of its
-    descendants, but not similarly-prefixed files such as ``tests_helper.py``.
-    Relative patterns are evaluated from *project_root* when an absolute file
-    path is supplied.  ``**`` may match zero path components, so
-    ``src/**/*.py`` includes ``src/main.py``.
-    """
-    candidate = str(file_path).replace("\\", "/")
-    pat = str(pattern).replace("\\", "/")
-    candidate_path = Path(candidate)
-    pattern_path = Path(pat)
-
-    if candidate_path.is_absolute() and not pattern_path.is_absolute():
-        if project_root is not None:
-            try:
-                candidate = candidate_path.relative_to(Path(project_root).resolve()).as_posix()
-            except ValueError:
-                candidate = candidate_path.as_posix()
-        else:
-            candidate = candidate_path.as_posix()
-
-    # Plain directory patterns are intentionally component-aware.  This also
-    # handles absolute directory patterns without treating ``tests_helper.py``
-    # as a descendant of ``tests``.
-    if not any(char in pat for char in "*?["):
-        clean_pat = pat.strip("/")
-        clean_candidate = candidate.strip("/")
-        return clean_candidate == clean_pat or clean_candidate.startswith(clean_pat + "/")
-
-    # Unqualified globs (e.g. ``*.py``) match a basename at any depth.
-    if "/" not in pat and not pattern_path.is_absolute():
-        return any(fnmatchcase(part, pat) for part in candidate.split("/"))
-
-    # Preserve the established ``*/src/*.py`` spelling, where the leading
-    # component is intentionally an arbitrary absolute-path prefix.
-    if pat.startswith("*/"):
-        pat = "**/" + pat[2:]
-    variants = [candidate.strip("/")]
-    if not pattern_path.is_absolute():
-        # Absolute inputs are common even when config patterns are project-
-        # relative.  Try each path suffix so callers without an explicit root
-        # still get project-relative matching.
-        components = candidate.strip("/").split("/")
-        variants.extend("/".join(components[index:]) for index in range(1, len(components)))
-    return any(_glob_matches(variant, pat) for variant in variants)
+    """Match paths by components, with directory and ``**`` semantics (Rust)."""
+    from emend import emend_core
+    root_str = str(project_root) if project_root is not None else None
+    return emend_core.path_matches_glob_native(str(file_path), str(pattern), root_str)

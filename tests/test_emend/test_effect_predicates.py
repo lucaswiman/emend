@@ -1,8 +1,8 @@
 """Tests for Phase 1: Effect Predicates (Taint-CFG Precision).
 
 Tests cover:
-- `kind` field on DefUseFact and CozoDB def_use schema
-- MethodCallFact dataclass and method_call CozoDB relation
+- `kind` field on DefUseFact and `def_use` schema
+- MethodCallFact dataclass and `method_call` relation
 - Effect-based sinks in the public occurrence evaluator
 - Augmented assignment detection via DefUseFact (tree-sitter backed)
 - is_var_or_attr Datalog pattern (dotted-name prefix matching)
@@ -31,7 +31,7 @@ from emend.trace import (
 
 
 class TestDefUseKind:
-    """DefUseFact has a `kind` field stored in CozoDB."""
+    """DefUseFact has a `kind` field stored in FactGraph."""
 
     def test_def_use_fact_has_kind(self):
         """DefUseFact accepts a `kind` keyword argument."""
@@ -47,7 +47,7 @@ class TestDefUseKind:
         assert du.kind == "write"
 
     def test_add_and_query_def_use_with_kind(self):
-        """def_use CozoDB relation stores and retrieves `kind`."""
+        """def_use relation stores and retrieves `kind`."""
         g = FactGraph()
         g.add_def_use(DefUseFact(
             "app.py", "app.main", "x", kind="write",
@@ -132,7 +132,7 @@ class TestMethodCallFact:
         assert mc.method == "append"
 
     def test_add_and_query_method_call(self):
-        """method_call CozoDB relation stores and retrieves facts."""
+        """method_call relation stores and retrieves facts."""
         g = FactGraph()
         g.add_method_call(MethodCallFact(
             "app.py", "app.main", "obj", "append", block_id=0, line=5,

@@ -1,9 +1,9 @@
 """Pattern parsing with metavariables."""
 from __future__ import annotations
 from dataclasses import dataclass
-from lark import Lark, Transformer, Token
-import importlib.resources
 import re as _re
+
+from emend import emend_core
 
 
 @dataclass
@@ -28,83 +28,6 @@ class Pattern:
         return constraints
 
 
-class PatternTransformer(Transformer):
-    """Transform parse tree to Pattern with extracted metavars."""
-
-    def __init__(self):
-        super().__init__()
-        self.metavars = []
-
-    def start(self, items):
-        return items[0]
-
-    def pattern(self, items):
-        # Items are code chunks and metavars - we just need to extract metavars
-        return None
-
-    def type_constraint(self, items):
-        """Handle the type_constraint rule wrapping either terminal."""
-        return str(items[0])
-
-    def metavar(self, items):
-        # Separate type constraint strings from other items
-        type_constraint_str = None
-        other_items = []
-
-        for item in items:
-            if isinstance(item, Token):
-                if item.type in ("SIMPLE_TYPE_CONSTRAINT", "ORACLE_TYPE_CONSTRAINT"):
-                    type_constraint_str = str(item)
-                # Skip DOLLAR, UNDERSCORE, etc.
-            elif isinstance(item, str) and item.startswith(":"):
-                # Result of type_constraint rule
-                type_constraint_str = item
-            else:
-                other_items.append(item)
-
-        if not other_items:
-            # This is $_ (anonymous metavar)
-            metavar = MetaVar(name="_")
-        else:
-            # Check if first item is ellipsis marker
-            if other_items[0] == "...":
-                name = other_items[1]
-                ellipsis = True
-            else:
-                name = other_items[0]
-                ellipsis = False
-
-            # Extract type constraint (remove leading ':')
-            type_constraint = type_constraint_str[1:] if type_constraint_str else None
-
-            metavar = MetaVar(
-                name=name,
-                ellipsis=ellipsis,
-                type_constraint=type_constraint
-            )
-
-        self.metavars.append(metavar)
-        return metavar
-
-    def code_chunk(self, items):
-        # Handle both regular code chunks and standalone colons
-        # items can be empty if there's a standalone colon at the boundary
-        if not items:
-            return ""
-        return str(items[0])
-
-    def ELLIPSIS(self, token):
-        return "..."
-
-    def METAVAR_NAME(self, token):
-        return str(token)
-
-
-# Load grammar from package
-_grammar_text = importlib.resources.read_text("emend.grammars", "pattern.lark")
-_parser = Lark(_grammar_text, parser="lalr")
-
-
 def parse_pattern(pattern_str: str) -> Pattern:
     """Parse pattern with metavariables.
 
@@ -114,13 +37,13 @@ def parse_pattern(pattern_str: str) -> Pattern:
     Returns:
         Pattern object with raw string and extracted metavariables
     """
-    tree = _parser.parse(pattern_str)
-    transformer = PatternTransformer()
-    transformer.transform(tree)
-
+    raw_metavars = emend_core.parse_pattern_metavars(pattern_str)
     return Pattern(
         raw=pattern_str,
-        metavars=transformer.metavars
+        metavars=[
+            MetaVar(name=name, ellipsis=ellipsis, type_constraint=tc)
+            for name, ellipsis, tc in raw_metavars
+        ],
     )
 
 
@@ -157,103 +80,11 @@ def _build_metavar_map_and_replace(
     Returns (temp_code, metavar_map) where metavar_map maps placeholder names
     to MetaVar objects.
     """
-    temp_code = pattern.raw
-    metavar_map: dict[str, MetaVar] = {}
-
-    def _metavar_pattern_str(mv: MetaVar) -> str:
-        """Build the literal pattern string for a metavar (e.g. '$...X:int')."""
-        prefix = "$..." if mv.ellipsis else "$"
-        suffix = f":{mv.type_constraint}" if mv.type_constraint else ""
-        return f"{prefix}{mv.name}{suffix}"
-
-    # Sort longest first so that more specific patterns are replaced before
-    # shorter ones that are a prefix of them (e.g. '$X' before '$XY').
-    sorted_metavars = sorted(
-        pattern.metavars, key=lambda mv: -len(_metavar_pattern_str(mv))
-    )
-
-    for mv in sorted_metavars:
-        placeholder = f"__META_{mv.name}__"
-        metavar_map[placeholder] = mv
-        temp_code = temp_code.replace(_metavar_pattern_str(mv), placeholder)
-
-    if language != "python":
-        return temp_code, metavar_map
-
-    # Fix ellipsis metavars in dict context by appending `: None`.
-    #
-    # A single ellipsis metavar may appear multiple times in one pattern
-    # (e.g. `f({"k": 1, $...A}, {"k": 2, $...A})`), and each occurrence was
-    # replaced by the *same* placeholder above. We must therefore process
-    # every occurrence of every ellipsis placeholder, not just the first.
-    # Dedupe the metavars first so each placeholder is handled once, then
-    # walk all occurrences left-to-right. Inserting `: None` shifts later
-    # text, so we advance the search offset past the inserted text.
-    seen_placeholders: set[str] = set()
-    for mv in sorted_metavars:
-        if not mv.ellipsis:
-            continue
-        placeholder = f"__META_{mv.name}__"
-        if placeholder in seen_placeholders:
-            continue
-        seen_placeholders.add(placeholder)
-
-        search_from = 0
-        while True:
-            idx = temp_code.find(placeholder, search_from)
-            if idx == -1:
-                break
-            end = idx + len(placeholder)
-
-            after_placeholder = temp_code[end:].lstrip()
-            if after_placeholder.startswith(':'):
-                # Already a key:value pair (or a type constraint); skip it.
-                search_from = end
-                continue
-
-            inserted = False
-            brace_depth = 0
-            for i in range(idx - 1, -1, -1):
-                c = temp_code[i]
-                if c == '}':
-                    brace_depth += 1
-                elif c == '{':
-                    if brace_depth == 0:
-                        found_colon = False
-                        inner_depth = 0
-                        for j in range(i + 1, len(temp_code)):
-                            cj = temp_code[j]
-                            if cj in '{[(':
-                                inner_depth += 1
-                            elif cj in '}])':
-                                if inner_depth == 0:
-                                    break
-                                inner_depth -= 1
-                            elif cj == ':' and inner_depth == 0:
-                                found_colon = True
-                                break
-
-                        if found_colon:
-                            temp_code = (
-                                temp_code[:end]
-                                + ': None'
-                                + temp_code[end:]
-                            )
-                            inserted = True
-                        break
-                    brace_depth -= 1
-
-            # Advance past this occurrence (and any inserted `: None`) so the
-            # next iteration finds the following occurrence.
-            search_from = end + (len(': None') if inserted else 0)
-
-    # Replace literal `...` in dict context with `**__EMEND_SPREAD__`
-    temp_code = _re.sub(
-        r'\.\.\.\s*}',
-        '**__EMEND_SPREAD__}',
-        temp_code
-    )
-
+    temp_code, entries = emend_core.replace_pattern_metavars(pattern.raw, language)
+    metavar_map = {
+        placeholder: MetaVar(name=name, ellipsis=ellipsis, type_constraint=tc)
+        for placeholder, name, ellipsis, tc in entries
+    }
     return temp_code, metavar_map
 
 

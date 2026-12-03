@@ -27,8 +27,6 @@ from emend.dsl import (
     resolve_graphql_links,
     analyze_file,
     format_symbols,
-    _singularize,
-    _to_pascal_case,
     _find_tablename_mapping,
 )
 
@@ -87,18 +85,34 @@ def graphql_region(content, **kwargs):
     return _region(DslKind.GRAPHQL, content, **kwargs)
 
 
+def _orm_class_hint(table: str) -> str:
+    """Class name the SQL extractor proposes for *table*: singular, PascalCase.
+
+    The naming rules live in the native extractor; this reads them off the
+    ``orm_model`` link hint that ``resolve_orm_links`` matches against classes.
+    """
+    (symbol,) = [
+        s for s in extract_sql_symbols(sql_region(f"SELECT 1 FROM {table}"))
+        if s.kind == DslSymbolKind.TABLE
+    ]
+    assert symbol.name == table.lower()
+    (hint,) = symbol.link_hints
+    assert (hint.strategy, hint.target_kind) == ("orm_model", "class")
+    return hint.target_pattern
+
+
 class TestNamingHelpers:
     def test_singularize_regular(self):
-        assert _singularize("users") == "user"
-        assert _singularize("posts") == "post"
+        assert _orm_class_hint("users") == "User"
+        assert _orm_class_hint("posts") == "Post"
 
     def test_singularize_ies(self):
-        assert _singularize("categories") == "category"
-        assert _singularize("entries") == "entry"
+        assert _orm_class_hint("categories") == "Category"
+        assert _orm_class_hint("entries") == "Entry"
 
     def test_singularize_ses(self):
-        assert _singularize("addresses") == "address"
-        assert _singularize("buses") == "bus"
+        assert _orm_class_hint("addresses") == "Address"
+        assert _orm_class_hint("buses") == "Bus"
 
     def test_singularize_xes_zes_sses(self):
         """Words ending in xes/zes/sses should strip 'es', not just 's'.
@@ -107,37 +121,40 @@ class TestNamingHelpers:
         The plural suffix is 'es', so singularizing must remove 2 chars.
         Removing only 1 char ('s') produces wrong stems like 'boxe', 'buzze', 'classe'.
         """
-        assert _singularize("boxes") == "box"
-        assert _singularize("classes") == "class"
-        assert _singularize("buzzes") == "buzz"
+        assert _orm_class_hint("boxes") == "Box"
+        assert _orm_class_hint("classes") == "Class"
+        assert _orm_class_hint("buzzes") == "Buzz"
 
     def test_singularize_already_singular(self):
-        assert _singularize("user") == "user"
-        assert _singularize("class") == "class"  # ends in ss
+        assert _orm_class_hint("user") == "User"
+        assert _orm_class_hint("class") == "Class"  # ends in ss
 
     def test_singularize_ches_shes(self):
         """Words ending in -ches/-shes need 'es' stripped, not just 's'."""
-        assert _singularize("watches") == "watch"
-        assert _singularize("batches") == "batch"
-        assert _singularize("churches") == "church"
-        assert _singularize("dishes") == "dish"
-        assert _singularize("crashes") == "crash"
+        assert _orm_class_hint("watches") == "Watch"
+        assert _orm_class_hint("batches") == "Batch"
+        assert _orm_class_hint("churches") == "Church"
+        assert _orm_class_hint("dishes") == "Dish"
+        assert _orm_class_hint("crashes") == "Crash"
         # vowel + ches: singular ends in -che, just strip -s
-        assert _singularize("caches") == "cache"
-        assert _singularize("niches") == "niche"
+        assert _orm_class_hint("caches") == "Cache"
+        assert _orm_class_hint("niches") == "Niche"
 
     def test_singularize_already_singular_ending_in_s(self):
         """Words like 'status' are already singular—must not strip the trailing 's'."""
         # 'status' ends in 's' but NOT 'ss', so the naive rule would strip it to 'statu'.
         # The correct answer is 'status' (unchanged) because the word is already singular.
-        assert _singularize("status") == "status"
-        assert _singularize("nexus") == "nexus"
-        assert _singularize("corpus") == "corpus"
+        assert _orm_class_hint("status") == "Status"
+        assert _orm_class_hint("nexus") == "Nexus"
+        assert _orm_class_hint("corpus") == "Corpus"
+        assert _orm_class_hint("analysis") == "Analysis"
 
     def test_to_pascal_case(self):
-        assert _to_pascal_case("user") == "User"
-        assert _to_pascal_case("user_profile") == "UserProfile"
-        assert _to_pascal_case("order_item") == "OrderItem"
+        assert _orm_class_hint("user") == "User"
+        assert _orm_class_hint("user_profile") == "UserProfile"
+        assert _orm_class_hint("order_item") == "OrderItem"
+        assert _orm_class_hint("order_items") == "OrderItem"
+        assert _orm_class_hint("USER_PROFILES") == "UserProfile"
 
 
 class TestFindTablenameMapping:
@@ -253,17 +270,17 @@ class TestDetectDslRegions:
     def test_detect_with_cte_multi_char_name(self, tmp_path):
         """WITH clause with multi-character CTE name must be detected.
 
-        The SQL regex previously used WITH\\s+\\w (exactly one word char) which
-        missed 'WITH cte AS ...' while matching 'WITH x AS ...'.
-        Test uses a magic comment so that the string is parsed as SQL regardless
-        of keyword detection, then checks the raw regex directly.
+        The SQL detector previously used WITH\\s+\\w (exactly one word char)
+        which missed 'WITH cte AS ...' while matching 'WITH x AS ...'.
         """
-        from emend.dsl import _SQL_KEYWORD_RE
-        # Single-char CTE name: should match
-        assert _SQL_KEYWORD_RE.search("WITH x AS (...)") is not None
-        # Multi-char CTE name: should also match
-        assert _SQL_KEYWORD_RE.search("WITH cte AS (...)") is not None, (
-            "WITH with multi-char CTE name must be detected by the SQL keyword regex"
+        f_single = tmp_path / "single.py"
+        f_single.write_text('q = "WITH x AS (VALUES (1))"\n')
+        assert [r.dsl for r in detect_dsl_regions(str(f_single))] == [DslKind.SQL]
+
+        f_multi = tmp_path / "multi.py"
+        f_multi.write_text('q = "WITH cte AS (VALUES (1))"\n')
+        assert [r.dsl for r in detect_dsl_regions(str(f_multi))] == [DslKind.SQL], (
+            "WITH with multi-char CTE name must be detected as SQL"
         )
 
     def test_two_triple_quoted_strings_are_detected_separately(self, tmp_path):
@@ -1539,32 +1556,187 @@ class TestGraphqlFindInDsl:
 
 
 def test_detection_reads_a_files_comments_and_strings_once(tmp_path, monkeypatch):
-    """Three detectors look at the same file; it is parsed for them once."""
-    from collections import Counter
+    """Three detectors look at the same file; it is parsed for them once.
+
+    The parse now happens inside ``emend_core.detect_dsl_regions`` (one tree,
+    one walk collecting strings and comments for the SQL, Jinja and GraphQL
+    detectors) and cannot be counted from Python.  What is observable is the
+    boundary: one native call for the file, whatever DSLs are asked for, and
+    no use of the per-detector collectors that each parse the source again.
+    """
+    from unittest.mock import Mock
 
     from emend import emend_core
     from emend.dsl import DslKind, detect_dsl_regions
 
-    calls = Counter()
-
-    def counted(name):
-        collect = getattr(emend_core, name)
-
-        def wrapper(source, ext):
-            calls[name] += 1
-            return collect(source, ext)
-
-        monkeypatch.setattr(emend_core, name, wrapper)
-
-    counted("collect_comments")
-    counted("collect_string_literals")
+    collectors = ("collect_comments", "collect_string_literals", "parse_source")
+    watched = {
+        name: Mock(wraps=getattr(emend_core, name))
+        for name in ("detect_dsl_regions", *collectors)
+    }
+    for name, mock in watched.items():
+        monkeypatch.setattr(emend_core, name, mock)
     path = tmp_path / "queries.py"
-    path.write_text(
+    source = (
+        '# language=sql\n'
         'QUERY = "SELECT id, email FROM users WHERE id = 1"\n'
-        'PAGE = "{% for user in users %}{{ user.email }}{% endfor %}"\n'
+        'TEMPLATE = "Hello {{ name }}"\n'
+        'SCHEMA = "type User { id: ID }"\n'
     )
+    path.write_text(source)
 
     regions = detect_dsl_regions(str(path))
 
-    assert {region.dsl for region in regions} >= {DslKind.SQL, DslKind.JINJA}
-    assert calls == {"collect_comments": 1, "collect_string_literals": 1}
+    assert {region.dsl for region in regions} == {DslKind.SQL, DslKind.JINJA, DslKind.GRAPHQL}
+    # The magic comment was seen by the same pass that found the strings.
+    assert {region.trigger for region in regions if region.dsl == DslKind.SQL} == {"magic_comment"}
+    native = watched["detect_dsl_regions"]
+    assert native.call_count == 1
+    assert native.call_args.args == (str(path), source, None)
+    assert {name: watched[name].call_count for name in collectors} == dict.fromkeys(collectors, 0)
+
+    # Narrowing the DSLs is still one call, not one per kind.
+    native.reset_mock()
+    detect_dsl_regions(str(path), source=source, dsls=[DslKind.SQL, DslKind.GRAPHQL])
+    assert native.call_count == 1
+    assert native.call_args.args == (str(path), source, ["sql", "graphql"])
+    assert {name: watched[name].call_count for name in collectors} == dict.fromkeys(collectors, 0)
+
+
+# ---------------------------------------------------------------------------
+# Non-ASCII identifiers and columns
+# ---------------------------------------------------------------------------
+#
+# The scanners replace regexes whose ``\w``, ``\b`` and ``\s`` were Unicode
+# aware and whose columns counted characters.  Identifiers such as
+# ``employés`` must come out whole, not cut at the first non-ASCII letter.
+
+
+class TestNonAsciiIdentifiers:
+    def test_sql_table_and_columns(self):
+        symbols = extract_sql_symbols(sql_region("SELECT nom, prénom FROM employés WHERE id = 1"))
+        assert [(s.name, s.kind) for s in symbols] == [
+            ("employés", DslSymbolKind.TABLE),
+            ("nom", DslSymbolKind.COLUMN),
+            ("prénom", DslSymbolKind.COLUMN),
+        ]
+        assert symbols[0].link_hints[0].target_pattern == "Employé"
+
+    @pytest.mark.parametrize("sql, table, class_name", [
+        ("UPDATE straße SET a = 1", "straße", "Straße"),
+        ("INSERT INTO ÉCOLES VALUES (1)", "écoles", "École"),
+        ("DELETE FROM `catégories` WHERE id = 1", "catégories", "Catégory"),
+        ("SELECT * FROM 用户", "用户", "用户"),
+        ("CREATE TABLE IF NOT EXISTS journal_entrées (id INT)", "journal_entrées", "JournalEntrée"),
+    ])
+    def test_sql_table_names_are_not_truncated(self, sql, table, class_name):
+        tables = [s for s in extract_sql_symbols(sql_region(sql)) if s.kind == DslSymbolKind.TABLE]
+        assert [(s.name, s.link_hints[0].target_pattern) for s in tables] == [(table, class_name)]
+
+    def test_sql_alias_and_keyword_boundaries(self):
+        # ``AS`` aliases may be non-ASCII; ``FROMé`` is one word, not the keyword FROM.
+        symbols = extract_sql_symbols(sql_region("SELECT nom AS prénom, âge FROM gens JOIN FROMé x"))
+        assert [s.name for s in symbols if s.kind == DslSymbolKind.COLUMN] == ["nom", "âge"]
+        assert [s.name for s in symbols if s.kind == DslSymbolKind.TABLE] == ["gens", "fromé"]
+
+    def test_sql_accepts_unicode_whitespace(self):
+        symbols = extract_sql_symbols(sql_region("SELECT nom FROM employés"))
+        assert [(s.name, s.kind) for s in symbols] == [
+            ("employés", DslSymbolKind.TABLE),
+            ("nom", DslSymbolKind.COLUMN),
+        ]
+
+    def test_jinja_variables_blocks_and_macros(self):
+        content = (
+            "{{ prénom }} {{ utilisateur.prénom|upper }}\n"
+            "{% for élément in éléments %}{{ élément }}{% endfor %}\n"
+            "{% block entête %}{% endblock %}\n"
+            "{% macro rendu_élément(x) %}{% endmacro %}\n"
+        )
+        symbols = extract_jinja_symbols(jinja_region(content))
+        assert [(s.name, s.host_line) for s in symbols] == [
+            ("prénom", 1),
+            ("utilisateur", 1),
+            ("élément", 2),
+            ("éléments", 2),
+            ("entête", 3),
+            ("rendu_élément", 4),
+        ]
+
+    def test_graphql_types_fields_and_operations(self):
+        content = "type Café {\n  nom: String\n  propriétaire(id: ID!): Gérant\n}\nquery GetCafé { café { nom } }\n"
+        symbols = extract_graphql_symbols(graphql_region(content))
+        assert [(s.name, s.kind) for s in symbols] == [
+            ("Café", DslSymbolKind.GRAPHQL_TYPE),
+            ("nom", DslSymbolKind.GRAPHQL_FIELD),
+            ("propriétaire", DslSymbolKind.GRAPHQL_FIELD),
+            ("GetCafé", DslSymbolKind.GRAPHQL_TYPE),
+        ]
+        assert [h.target_pattern for h in symbols[0].link_hints] == ["Café", "CaféResolver"]
+        assert symbols[1].link_hints[0].module_hint == "Café"
+
+    @pytest.mark.parametrize("literal, kinds", [
+        ("UPDATE été SET x = 1", [DslKind.SQL]),            # UPDATE\s+\w+ with a non-ASCII word
+        ("WITH données AS (VALUES (1))", [DslKind.SQL]),
+        ("type Été", [DslKind.GRAPHQL]),
+        ("éSELECT x", []),                                  # no word boundary before SELECT
+        ("SELECTé x", []),
+        ("UPDATE — x", []),                                 # a dash is not a word
+        ("étype User", []),
+    ])
+    def test_detection_uses_unicode_word_boundaries(self, tmp_path, literal, kinds):
+        path = tmp_path / "q.py"
+        path.write_text(f'Q = "{literal}"\n', encoding="utf-8")
+        assert [r.dsl for r in detect_dsl_regions(str(path))] == kinds
+
+    def test_orm_link_and_impact_for_a_non_ascii_table(self, tmp_path):
+        (tmp_path / "models.py").write_text(
+            'class Employe(Base):\n    __tablename__ = "employés"\n', encoding="utf-8",
+        )
+        queries = tmp_path / "queries.py"
+        queries.write_text('Q = "SELECT nom FROM employés WHERE id = 1"\n', encoding="utf-8")
+
+        symbols, links = analyze_file(str(queries), project_root=str(tmp_path))
+        assert [(s.name, s.kind) for s in symbols] == [
+            ("employés", DslSymbolKind.TABLE), ("nom", DslSymbolKind.COLUMN),
+        ]
+        assert [(l.dsl_symbol.name, l.target_qualified_name, l.confidence) for l in links] == [
+            ("employés", "models.Employe", 0.95),
+        ]
+        impacted = find_dsl_impact(["models.py::Employe"], str(tmp_path))
+        assert [(file, line) for file, line, _reason in impacted] == [(str(queries), "1")]
+
+
+class TestColumnsCountCharacters:
+    """Regex-derived columns are 0-based character offsets, as before the port."""
+
+    def test_regex_group_columns(self, tmp_path):
+        source = (
+            'é = re.compile(r"ß(?P<year>\\d{4})")\n'
+            'ü = "é"; y = m.group("year"); z = m.group( \'year\' )\n'
+        )
+        path = tmp_path / "re_mod.py"
+        path.write_text(source, encoding="utf-8")
+        (group,) = extract_regex_named_groups(str(path), source)
+        first, second = source.splitlines()
+        assert (group.definition_line, group.definition_col) == (1, first.index("(?P<year>"))
+        assert group.usages == [
+            (str(path), 2, second.index('.group("year")')),
+            (str(path), 2, second.index(".group( 'year' )")),
+        ]
+        assert find_regex_group_references("year", str(tmp_path)) == group.usages
+
+    @pytest.mark.parametrize("name", ["page.html", "schema.graphql"])
+    def test_standalone_file_region_end_column(self, name):
+        source = "{{ a }}\nlast line é"
+        (region,) = detect_dsl_regions(name, source=source)
+        assert (region.host_end_line, region.host_end_col) == (2, len("last line é"))
+
+    def test_embedded_dsl_region_columns_count_characters(self, tmp_path):
+        source = 'requête = "SELECT id FROM users"\n'
+        path = tmp_path / "q.py"
+        path.write_text(source, encoding="utf-8")
+        (region,) = detect_dsl_regions(str(path))
+        assert region.host_start_line == 1
+        assert region.host_start_col == source.index('"SELECT')
+        assert region.host_end_col == source.index('\n')

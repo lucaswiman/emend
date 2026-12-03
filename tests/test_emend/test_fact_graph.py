@@ -1,4 +1,4 @@
-"""Tests for the CozoDB-backed relational fact graph."""
+"""Tests for the SQLite-backed relational fact graph."""
 
 import json
 from pathlib import Path
@@ -40,19 +40,13 @@ def test_batched_fact_mutations_abort_as_one_transaction(tmp_path, request, pers
     graph = FactGraph(db_path=str(tmp_path / "facts.db") if persistent else None)
     request.addfinalizer(graph.close)
     graph.add_symbol(SymbolFact("a.py", "before", "a.before", "function", 1, 1))
-    put = (
-        "?[qualified_name, file_path, name, kind, line, end_line, parent] <- $rows "
-        ":put symbol {qualified_name, file_path => name, kind, line, end_line, parent}"
-    )
 
-    with pytest.raises(RuntimeError, match="CozoDB query error"):
-        graph._run_mutations(
-            [
-                # The cells at positions 0, 1 and 6 are stored as ids.
-                (put, {"rows": [["a.after", "a.py", "after", "function", 2, 2, ""]]},
-                 {"rows": (0, 1, 6)}),
-                ("?[x] := *missing_relation[x]", {}),
-            ]
+    with pytest.raises(RuntimeError, match="unknown relation"):
+        graph._client.put_relations(
+            {
+                "symbol": [["a.after", "a.py", "after", "function", 2, 2, ""]],
+                "missing_relation": [["x"]],
+            }
         )
 
     assert [symbol.name for symbol in graph.symbols()] == ["before"]
@@ -61,96 +55,106 @@ def test_batched_fact_mutations_abort_as_one_transaction(tmp_path, request, pers
 def test_batched_fact_mutations_use_streaming_transaction():
     class Client:
         def __init__(self):
-            self.operations = None
+            self.calls = []
 
-        def run_transaction(self, operations):
-            self.operations = operations
+        def put_relations(self, data, *, remove_paths=None, auto_namespaces=None):
+            self.calls.append((data, remove_paths, auto_namespaces))
 
     graph = FactGraph()
     graph._client = client = Client()
-    operations = [("?[x] <- $rows", {"rows": [[1]]})]
+    graph.add_symbols_batch([
+        SymbolFact("a.py", "f", "a.f", "function", 1, 2),
+        SymbolFact("a.py", "g", "a.g", "function", 3, 4),
+    ])
 
-    graph._run_mutations(operations)
+    assert len(client.calls) == 1
+    assert len(client.calls[0][0]["symbol"]) == 2
 
-    assert client.operations is operations
 
+@pytest.mark.parametrize("holder_begin", ["BEGIN", "BEGIN IMMEDIATE"])
+def test_native_transaction_reports_commit_failure_and_releases_locks(tmp_path, holder_begin):
+    """A write that cannot finish leaves nothing behind on the handle.
 
-def test_native_transaction_reports_commit_failure_and_releases_locks(tmp_path):
+    A reader in another process (``BEGIN``) lets the write run and refuses its
+    ``COMMIT``; a writer (``BEGIN IMMEDIATE``) refuses it at ``BEGIN``.  Either
+    way the rows are gone, the ids interned for them are forgotten, and the
+    next write starts a transaction of its own.
+    """
     import subprocess
     import sys
-    from emend.emend_core import PyCozoDb
+    from emend.emend_core import PyFactDb
 
     path = str(tmp_path / "facts.db")
-    db = PyCozoDb("sqlite", path)
-    db.run(":create values {id: Int}")
+    db = PyFactDb(path, busy_timeout_ms=50)
+    stored = "?[qn] := *symbol[qn, _, _, _, _, _, _]"
     # A separate process also avoids mixing Python's and Rust's SQLite builds.
     with subprocess.Popen(
         [sys.executable, "-c", "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); "
-         "db.execute('BEGIN'); db.execute('SELECT * FROM cozo').fetchall(); "
+         f"db.execute({holder_begin!r}); db.execute('SELECT * FROM symbol').fetchall(); "
          "print('ready', flush=True); sys.stdin.read()", path],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    ) as reader:
+    ) as holder:
         try:
-            assert reader.stdout.readline() == "ready\n"
-            with pytest.raises(RuntimeError, match="locked"):
-                db.run_transaction([("?[id] <- [[1]] :put values {id}", {})])
+            assert holder.stdout.readline() == "ready\n"
+            with pytest.raises(RuntimeError, match="locked|busy"):
+                db.put_relations(
+                    {"symbol": [["m.blocked", "new.py", "blocked", "function", 1, 1, ""]]}
+                )
         finally:
-            reader.communicate(timeout=5)
-    assert db.run("?[id] := *values[id]")["rows"] == []
-    db.run_transaction([("?[id] <- [[2]] :put values {id}", {})])
-    assert db.run("?[id] := *values[id]")["rows"] == [[2]]
+            holder.communicate(timeout=5)
+    assert db.run(stored)["rows"] == []
+    assert db.intern_ids(["m.blocked", "new.py"]) == [-1, -1]
+    db.put_relations({"symbol": [["m.after", "new.py", "after", "function", 2, 2, ""]]})
+    assert db.run(stored)["rows"] == [["m.after"]]
+    db.close()
 
 
-@pytest.mark.parametrize("transaction", [False, True])
-def test_native_database_parameter_types(transaction):
-    from emend.emend_core import PyCozoDb
+def test_native_database_parameter_types():
+    from emend.emend_core import PyFactDb
 
     class IndexedString(str):
         def __index__(self):
             return 7
 
-    db = PyCozoDb()
-    db.run(":create values {id: Int => value}")
+    db = PyFactDb()
     values = [None, True, False, 42, -3, 1.25, "λ", ["nested", [2]], 2**80, IndexedString("7")]
-    script = "?[id, value] <- $rows :put values {id => value}"
     params = {"rows": [[i, value] for i, value in enumerate(values)]}
-    if transaction:
-        db.run_transaction([(script, params)])
-    else:
-        db.run(script, params)
-    actual = [row[1] for row in db.run("?[id, value] := *values[id, value]")["rows"]]
+    actual = [
+        row[1]
+        for row in db.run("?[id, value] <- $rows :order id", params)["rows"]
+    ]
     assert actual == [*values[:-2], float(2**80), 7]
     assert [type(value) for value in actual] == [
         type(None), bool, bool, int, int, float, str, list, float, int,
     ]
+    db.close()
 
 
-@pytest.mark.parametrize("transaction", [False, True])
-def test_native_database_wait_does_not_stall_python_gc(transaction):
+def test_native_database_wait_does_not_stall_python_gc():
     import gc
     import time
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    from emend.emend_core import PyCozoDb
+    from emend.emend_core import PyFactDb
 
-    db, started = PyCozoDb(), Event()
+    db, started = PyFactDb(), Event()
+    db.put_relations({
+        "entry_point_name": [[f"name_{i}"] for i in range(20_000)],
+    })
+
     def query():
         started.set()
-        script = "?[x] <- [[1]] :sleep 2"
-        if transaction:
-            db.run_transaction([(script, {})])
-        else:
-            db.run(script)
+        for _ in range(15):
+            db.run("?[n] := *entry_point_name[n]")
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(query)
         assert started.wait(5)
-        time.sleep(0.05)  # Let the worker enter the deliberately slow native call.
-        assert not pending.done()
         before = time.monotonic()
         gc.collect()
         assert time.monotonic() - before < 1, "native query held Python's GC barrier"
         pending.result()
+    db.close()
 
 
 def _make_graph() -> FactGraph:
@@ -402,7 +406,7 @@ class TestRstSectionParser:
 
 
 # ---------------------------------------------------------------------------
-# CozoDB-specific tests
+# Datalog / CozoScript query tests
 # ---------------------------------------------------------------------------
 
 
@@ -558,6 +562,28 @@ class TestImpactClosure:
         result = g.impact_closure({"lib.compute"})
         assert "lib.compute" not in result["impacted"]
 
+    @pytest.mark.parametrize("max_depth", [3, 10**12, 2**62])
+    def test_impact_depth_beyond_the_graph_is_no_bound(self, max_depth):
+        """The depth bound limits the walk; it is not a size to reserve.
+
+        Callers are followed until none are left, so a bound far beyond the
+        call graph costs nothing, a cycle through the changed symbol included.
+        """
+        g = FactGraph()
+        for name in "abcd":
+            g.add_symbol(SymbolFact(f"{name}.py", name, f"{name}.{name}", "function", 1, 5, None))
+        g.add_call(CallFact("a.a", "b.b", "a.py", 2, 0))
+        g.add_call(CallFact("b.b", "a.a", "b.py", 2, 0))
+        g.add_call(CallFact("c.c", "b.b", "c.py", 2, 0))
+        g.add_call(CallFact("d.d", "c.c", "d.py", 2, 0))
+
+        result = g.impact_closure({"a.a"}, max_depth=max_depth)
+
+        assert result["impacted"] == {"b.b", "c.c", "d.d"}
+        assert sorted(result["edges"]) == [("b.b", "a.a"), ("c.c", "b.b"), ("d.d", "c.c")]
+        changed = [(g.namespace_for_file("a.py"), "a.a")]
+        assert g.impact_with_selectors(changed, max_depth) == g.impact_with_selectors(changed, 3)
+
     def test_impact_edges_are_witness_pairs(self):
         """Each edge is a (caller, callee) witness for why the caller is impacted."""
         g = _make_graph()
@@ -650,7 +676,7 @@ class TestUnreferencedSymbols:
 
 
 class TestPersistence:
-    """Test that CozoDB SQLite backend persists data."""
+    """Test that the SQLite fact backend persists data."""
 
     def test_persist_and_reload(self, tmp_path):
         db_file = str(tmp_path / "test.db")
@@ -1459,7 +1485,7 @@ class TestReferenceLookupForSearch:
 
 
 class _CountingClient:
-    """Count the scripts a graph runs."""
+    """Count the read queries a graph runs."""
 
     def __init__(self, graph):
         self._client = graph._client
@@ -1469,6 +1495,14 @@ class _CountingClient:
     def run(self, *args, **kwargs):
         self.runs += 1
         return self._client.run(*args, **kwargs)
+
+    def file_namespaces(self, *args, **kwargs):
+        self.runs += 1
+        return self._client.file_namespaces(*args, **kwargs)
+
+    def imports(self, *args, **kwargs):
+        self.runs += 1
+        return self._client.imports(*args, **kwargs)
 
     def __getattr__(self, name):
         return getattr(self._client, name)

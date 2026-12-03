@@ -50,8 +50,6 @@ _UNOWNED_GENERATION_AGE = 3600
 # A generation from another host or container shares no process table with
 # this one, so only age can retire it.
 _FOREIGN_GENERATION_AGE = 7 * 24 * 3600
-# Files whose extracted facts are held in memory before they are stored.
-_EXTRACTION_BATCH_FILES = 32
 _LIVE_STORES: "weakref.WeakSet[AnalysisStore]" = weakref.WeakSet()
 _LIVE_STORES_LOCK = threading.Lock()
 
@@ -833,20 +831,6 @@ class AnalysisStore:
         ):
             yield extracted
 
-    def _extract_batches(
-        self, revisions: Iterable[FileRevision], contents: dict[str, str],
-    ) -> Iterable[list[ExtractedFile]]:
-        """Extract revisions a few files at a time.
-
-        A whole project's facts are several times larger in memory than in the
-        database, so a writer stores each batch before the next is parsed.
-        """
-        from itertools import islice
-
-        extracted = iter(self._extract_revisions(revisions, contents))
-        while batch := list(islice(extracted, _EXTRACTION_BATCH_FILES)):
-            yield batch
-
     def _prepare_revisions(
         self,
         revisions: Iterable[FileRevision],
@@ -1005,22 +989,6 @@ class AnalysisStore:
         else:
             shutil.copyfile(source_path, destination_path)
 
-    def _compact_generation(self, path: Path) -> None:
-        """Rewrite a bulk-saved generation with full pages.
-
-        The save leaves about a tenth of every page empty.  Rewriting costs
-        a second on a 400 MB database, once per full build; every later copy
-        and read of the generation is that much smaller.
-        """
-        compact = self._temporary_db_path("facts-next-")
-        try:
-            with closing(sqlite3.connect(path)) as conn:
-                conn.execute("VACUUM INTO ?", (str(compact),))
-            os.replace(compact, path)
-        except BaseException:
-            self._unlink(compact)
-            raise
-
     def _snapshot_copy(self, source_path: Path, prefix: str) -> Path:
         """Create a stable private copy of one SQLite generation."""
         path = self._temporary_db_path(prefix)
@@ -1069,19 +1037,23 @@ class AnalysisStore:
         if path is None:
             path = self._snapshot_copy(source_path, "facts-open-")
         try:
-            # The engine aborts on a file that is not a database and would
-            # initialize an empty one in place; reject both before it opens.
-            # A table from before keys were stored once is rebuilt, since
-            # copying it forward would keep its doubled size forever.
+            # Verify this is a current native SQLite fact store (not an empty
+            # file or legacy CozoDB layout).
             with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
-                row = db.execute(
-                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cozo'"
-                ).fetchone()
-                if row is None or "WITHOUT ROWID" not in str(row[0]).upper():
+                tables = {
+                    str(name)
+                    for (name,) in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' "
+                        "AND name IN ('facts_meta', 'intern', 'cozo')"
+                    )
+                }
+                if "cozo" in tables or not {"facts_meta", "intern"} <= tables:
                     raise sqlite3.DatabaseError(
                         f"no current fact storage in {source_path}"
                     )
-            graph = FactGraph(db_path=str(path), initialize_schema=False)
+            graph = FactGraph(
+                db_path=str(path), initialize_schema=False, read_only=shared,
+            )
         except BaseException:
             self._unlink(path)
             raise
@@ -1109,20 +1081,75 @@ class AnalysisStore:
         if previous_path != self._graph_path(graph):
             self._unlink(previous_path)
 
+    def _prepare_native_sources(
+        self, revisions: list[FileRevision], contents: dict[str, str],
+    ) -> list[tuple[FileRevision, str, str]]:
+        """Ensure every revision's source text is preserved in source_artifact."""
+        if not revisions:
+            return []
+        hashes = list({r.content_hash for r in revisions})
+        existing_hashes: set[str] = set()
+        need_load_hashes: set[str] = set()
+        for r in revisions:
+            if r.analysis_config is None:
+                raise RuntimeError(f"snapshot lacks language config for {r.file_path}")
+            if r.file_path not in contents:
+                need_load_hashes.add(r.content_hash)
+
+        stored_sources: dict[str, str] = {}
+        new_blobs: list[tuple[str, bytes]] = []
+        with self._artifact_writer() as conn:
+            for offset in range(0, len(hashes), 900):
+                chunk = hashes[offset:offset + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                for (h,) in conn.execute(
+                    f"SELECT content_hash FROM source_artifact WHERE content_hash IN ({placeholders})",
+                    chunk,
+                ):
+                    existing_hashes.add(h)
+            if need_load_hashes:
+                load_list = list(need_load_hashes & existing_hashes)
+                for offset in range(0, len(load_list), 900):
+                    chunk = load_list[offset:offset + 900]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for h, payload in conn.execute(
+                        f"SELECT content_hash, payload FROM source_artifact WHERE content_hash IN ({placeholders})",
+                        chunk,
+                    ):
+                        stored_sources[h] = zlib.decompress(payload).decode()
+
+            prepared: list[tuple[FileRevision, str, str]] = []
+            seen_new: set[str] = set()
+            for r in revisions:
+                content = contents.get(r.file_path)
+                if r.content_hash not in existing_hashes:
+                    if content is None:
+                        content = Path(r.file_path).read_text(encoding="utf-8")
+                    if hashlib.sha256(content.encode()).hexdigest() != r.content_hash:
+                        raise RuntimeError(f"source changed after inventory: {r.file_path}")
+                    if r.content_hash not in seen_new:
+                        seen_new.add(r.content_hash)
+                        new_blobs.append((r.content_hash, zlib.compress(content.encode())))
+                elif content is None:
+                    content = stored_sources[r.content_hash]
+                prepared.append((r, self._stored_path(r), content))
+
+            if new_blobs:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO source_artifact (content_hash, payload) VALUES (?, ?)",
+                    new_blobs,
+                )
+        return prepared
+
     def _updated_graph(self, previous, snapshot: AnalysisSnapshot, contents, extract=None):
         """Apply one revision delta, equally for disk and overlay generations."""
         from emend.analysis_linking import ModuleCatalog, link_extracted_files
-        from emend.fact_graph import FactGraph, prepare_cozo_storage
+        from emend.fact_graph import FactGraph
+        from emend.project_config import module_resolution_context
 
         def module_inventory(revisions):
             return {(r.file_path, r.language, r.module_name) for r in revisions}
 
-        # Import targets depend on the module inventory (for example TS index
-        # aliases), so a changed inventory relinks every file, as a changed
-        # analysis context does.  Nothing of the previous generation survives
-        # that: build a new one, which costs a fraction of deleting and
-        # re-inserting every row of a copy.  Ordinary body edits still replace
-        # only the edited file.
         if previous is not None and (
             previous.snapshot.analysis_context_id != snapshot.analysis_context_id
             or module_inventory(previous.snapshot.files) != module_inventory(snapshot.files)
@@ -1130,7 +1157,7 @@ class AnalysisStore:
             previous = None
         if previous is None:
             path = self._temporary_db_path("facts-next-")
-            graph = FactGraph()
+            graph = FactGraph(db_path=str(path), initialize_indexes=(extract is not None))
             before = {}
         else:
             graph, path = self._clone_graph(Path(previous._db_path), snapshot)
@@ -1142,24 +1169,73 @@ class AnalysisStore:
         removed = before.keys() - after.keys()
         try:
             graph.clear_snapshot_marker()
-            catalog = ModuleCatalog.from_revisions(snapshot.files)
-            batches = (extract or self._extract_batches)(changed, contents)
-            stored_paths = [graph.stored_path(file_path)
-                            for file_path in [*(r.file_path for r in changed), *removed]]
-            # This private generation is invisible until publication. Stream
-            # file transactions into it; any failure discards the generation.
-            graph.replace_extracted([], stored_paths=stored_paths)
-            for batch in batches:
-                graph.replace_extracted(link_extracted_files(batch, catalog), stored_paths=[])
+            if extract is None:
+                # Native Rust parallel extraction + linking + direct SQLite write.
+                prepared = self._prepare_native_sources(changed, contents)
+                inventory = [
+                    (r.file_path, r.language, r.module_name) for r in snapshot.files
+                ]
+                module_root_cache: dict[tuple[str, str], str] = {}
+                rust_changed = []
+                rev_by_rel: dict[str, FileRevision] = {}
+                for r, stored_path, content in prepared:
+                    rev_by_rel[stored_path] = r
+                    cfg = r.analysis_config
+                    assert cfg is not None
+                    ext = Path(r.file_path).suffix.lstrip(".") or "py"
+                    if r.language == "python":
+                        cache_key = (r.project_root, r.language)
+                        mod_root = module_root_cache.get(cache_key)
+                        if mod_root is None:
+                            mod_root = str(module_resolution_context(
+                                r.project_root, r.language, file_path=r.file_path,
+                            )[0])
+                            module_root_cache[cache_key] = mod_root
+                    else:
+                        mod_root = str(module_resolution_context(
+                            r.project_root, r.language, file_path=r.file_path,
+                        )[0])
+                    rust_changed.append((
+                        r.file_path,
+                        stored_path,
+                        r.module_name,
+                        r.language,
+                        cfg.language,
+                        ext,
+                        cfg.payload,
+                        r.project_root,
+                        mod_root,
+                        content,
+                    ))
+                removed_stored = [graph.stored_path(fp) for fp in removed]
+                file_imports = graph.extract_and_replace_files(
+                    inventory, rust_changed, removed_stored,
+                    bulk_cold=(previous is None),
+                )
+                if file_imports:
+                    learned = [
+                        (self._import_artifact_key(rev_by_rel[rel_path]), cache_codec.encode(imps))
+                        for rel_path, imps in file_imports
+                        if rel_path in rev_by_rel
+                    ]
+                    if learned:
+                        with self._artifact_writer() as conn:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO revision_import_artifact "
+                                "(artifact_key, payload) VALUES (?, ?)",
+                                learned,
+                            )
+            else:
+                catalog = ModuleCatalog.from_revisions(snapshot.files)
+                batches = extract(changed, contents)
+                stored_paths = [graph.stored_path(file_path)
+                                for file_path in [*(r.file_path for r in changed), *removed]]
+                graph.replace_extracted([], stored_paths=stored_paths)
+                for batch in batches:
+                    graph.replace_extracted(link_extracted_files(batch, catalog), stored_paths=[])
             graph.publish_snapshot(snapshot)
             if previous is None:
-                # Bulk-save the cold build once; subsequent edits keep using
-                # disk-backed deltas rather than loading the graph into RAM.
-                prepare_cozo_storage(path)
-                graph._client.backup(str(path))
-                graph.close()
-                self._compact_generation(path)
-                graph = FactGraph(db_path=str(path))
+                graph.compact()
             graph.bind_snapshot(
                 snapshot,
                 source_overrides={r.file_path: contents[r.file_path]

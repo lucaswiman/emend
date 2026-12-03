@@ -32,12 +32,11 @@ from emend.analysis_snapshot import (
     TypeFact,
 )
 from emend.analysis_store import AnalysisStore
-from emend.emend_core import PyCozoDb
+from emend.emend_core import PyFactDb
 from emend.fact_graph import (
     FACT_GRAPH_SCHEMA_VERSION,
     ID_BASE,
     FactGraph,
-    prepare_cozo_storage,
 )
 
 SOURCE_APP = (
@@ -637,16 +636,11 @@ def test_failed_transaction_stores_no_dictionary_rows():
     try:
         graph.add_symbol(SymbolFact("a.py", "before", "a.before", "function", 1, 1))
         dictionary = _dictionary(graph)
-        put = (
-            "?[qualified_name, file_path, name, kind, line, end_line, parent] <- $rows "
-            ":put symbol {qualified_name, file_path => name, kind, line, end_line, parent}"
-        )
-        with pytest.raises(RuntimeError, match="CozoDB query error"):
-            graph._run_mutations([
-                (put, {"rows": [["a.after", "new.py", "after", "function", 2, 2, ""]]},
-                 {"rows": (0, 1, 6)}),
-                ("?[x] := *missing_relation[x]", {}),
-            ])
+        with pytest.raises(RuntimeError, match="unknown relation"):
+            graph._client.put_relations({
+                "symbol": [["a.after", "new.py", "after", "function", 2, 2, ""]],
+                "missing_relation": [["x"]],
+            })
 
         assert _dictionary(graph) == dictionary
         assert graph._ids(["a.after", "new.py"]) == [-1, -1]
@@ -658,6 +652,29 @@ def test_failed_transaction_stores_no_dictionary_rows():
         assert sorted(added.values()) == ["c.later", "c.py"]
     finally:
         graph.close()
+
+
+@pytest.mark.parametrize("stored_id", [2**63 - 1, 2**62, 5, -7])
+def test_dictionary_ids_outside_the_id_range_are_refused(tmp_path, stored_id):
+    """A cache row cannot move the id counter out of the id range.
+
+    Ids are dense from ``ID_BASE``.  A stored id near the top of the integer
+    range would wrap the counter, so the next name would get a negative id
+    that every query treats as "never seen"; one below ``ID_BASE`` would be
+    read back as an ordinary number.
+    """
+    path = str(tmp_path / "facts.db")
+    db = PyFactDb(path)
+    db.put_relations({"symbol": [["m.f", "a.py", "f", "function", 1, 2, ""]]})
+    db.close()
+    with closing(sqlite3.connect(path)) as raw:
+        raw.execute("INSERT INTO intern (id, text) VALUES (?, ?)", (stored_id, "hostile"))
+        raw.commit()
+
+    db = PyFactDb(path, initialize_schema=False)
+    with pytest.raises(RuntimeError, match="intern"):
+        db.intern_ids(["m.f"])
+    db.close()
 
 
 def test_persisted_copy_carries_its_dictionary(project_graph, tmp_path):
@@ -719,46 +736,34 @@ def test_schema_version_marks_the_storage_change(project_graph):
     )["rows"] == [[FACT_GRAPH_SCHEMA_VERSION]]
 
 
-# -- The bridge ---------------------------------------------------------------
+# -- The native FactDb bridge -------------------------------------------------
 
-def _dictionary_db(path=None) -> PyCozoDb:
-    if path is None:
-        db = PyCozoDb("mem", "")
-    else:
-        prepare_cozo_storage(path)
-        db = PyCozoDb("sqlite", str(path))
-    db.run(":create intern {text: String => id: Int}")
-    db.run(":create interned {id: Int => text: String}")
-    db.run(":create edge {source: Int, target: Int => label: String}")
-    return db
+def _dictionary_db(path=None) -> PyFactDb:
+    return PyFactDb(str(path) if path is not None else None)
+
+
+def _sym_rows(triples: list[list[str]]) -> list[list]:
+    return [[src, tgt, label, "fn", 1, 1, ""] for src, tgt, label in triples]
 
 
 def test_bridge_shares_the_id_base():
-    assert PyCozoDb.ID_BASE == ID_BASE == 2**40
+    assert PyFactDb.ID_BASE == ID_BASE == 2**40
 
 
-@pytest.mark.parametrize("bulk", [True, False], ids=["import", "transaction"])
-def test_bridge_interns_named_positions_on_write(bulk):
+def test_bridge_interns_named_positions_on_write():
     db = _dictionary_db()
-    rows = [["b", "a", "first"], ["a", "c", "second"], ["b", "", "third"]]
-    if bulk:
-        db.import_relations(
-            {"edge": (["source", "target", "label"], rows)}, {"edge": (0, 1)},
-        )
-    else:
-        db.run_transaction([(
-            "?[source, target, label] <- $rows :put edge {source, target => label}",
-            {"rows": rows}, {"rows": (0, 1)},
-        )])
+    rows = _sym_rows([["b", "a", "first"], ["a", "c", "second"], ["b", "", "third"]])
+    snapshot = [list(r) for r in rows]
+    db.put_relations({"symbol": rows})
 
-    assert rows == [["b", "a", "first"], ["a", "c", "second"], ["b", "", "third"]]
+    assert rows == snapshot
     assert db.run("?[id, text] := *interned[id, text]", decode=False)["rows"] == [
         [ID_BASE, ""], [ID_BASE + 1, "b"], [ID_BASE + 2, "a"], [ID_BASE + 3, "c"],
     ]
     assert db.run("?[text, id] := *intern[text, id]", decode=False)["rows"] == [
         ["", ID_BASE], ["a", ID_BASE + 2], ["b", ID_BASE + 1], ["c", ID_BASE + 3],
     ]
-    query = "?[source, target, label] := *edge[source, target, label]"
+    query = "?[source, target, label] := *symbol[source, target, label, _, _, _, _]"
     assert db.run(query, decode=False)["rows"] == [
         [ID_BASE + 1, ID_BASE, "third"],
         [ID_BASE + 1, ID_BASE + 2, "first"],
@@ -768,104 +773,95 @@ def test_bridge_interns_named_positions_on_write(bulk):
         ["a", "c", "second"], ["b", "", "third"], ["b", "a", "first"],
     ]
     assert db.intern_ids(["c", "missing", "", "b"]) == [ID_BASE + 3, -1, ID_BASE, ID_BASE + 1]
+    db.close()
 
 
 def test_bridge_rejects_a_non_text_cell_in_an_interned_position():
     db = _dictionary_db()
     with pytest.raises(TypeError, match="interned"):
-        db.import_relations(
-            {"edge": (["source", "target", "label"], [[7, "a", "x"]])}, {"edge": (0, 1)},
-        )
+        db.put_relations({"symbol": [[7, "a", "x", "fn", 1, 1, ""]]})
     assert db.run("?[id] := *interned[id, _]", decode=False)["rows"] == []
+    db.close()
 
 
 def test_bridge_leaves_unknown_large_integers_alone():
     db = _dictionary_db()
-    db.import_relations(
-        {"edge": (["source", "target", "label"], [["a", "b", "x"]])}, {"edge": (0, 1)},
-    )
+    db.put_relations({"symbol": _sym_rows([["a", "b", "x"]])})
     assert db.run("?[value, nested] <- [[$known, [$unknown, $known, 3]], [$unknown, []]]", {
         "known": ID_BASE + 1, "unknown": ID_BASE + 99,
     })["rows"] == [[ID_BASE + 99, []], ["a", [ID_BASE + 99, "a", 3]]]
-    # A database with no dictionary is read as it is.
-    plain = PyCozoDb("mem", "")
+    plain = PyFactDb()
     assert plain.run("?[value] <- [[$value]]", {"value": ID_BASE + 1})["rows"] == [[ID_BASE + 1]]
+    db.close()
+    plain.close()
 
 
 def test_bridge_reopened_database_finds_and_extends_its_dictionary(tmp_path):
     path = tmp_path / "facts.db"
     first = _dictionary_db(path)
-    columns = ["source", "target", "label"]
-    first.import_relations({"edge": (columns, [["a", "b", "x"]])}, {"edge": (0, 1)})
+    first.put_relations({"symbol": _sym_rows([["a", "b", "x"]])})
     first.backup(str(tmp_path / "copy.db"))
-    del first
+    first.close()
 
-    second = PyCozoDb("sqlite", str(tmp_path / "copy.db"))
+    second = PyFactDb(str(tmp_path / "copy.db"))
     assert second.intern_ids(["b", "a"]) == [ID_BASE + 2, ID_BASE + 1]
-    second.run_transaction([(
-        "?[source, target, label] <- $rows :put edge {source, target => label}",
-        {"rows": [["c", "a", "y"], ["a", "d", "z"]]}, {"rows": (0, 1)},
-    )])
+    second.put_relations({"symbol": _sym_rows([["c", "a", "y"], ["a", "d", "z"]])})
 
     assert second.run("?[id, text] := *interned[id, text]", decode=False)["rows"] == [
         [ID_BASE, ""], [ID_BASE + 1, "a"], [ID_BASE + 2, "b"],
         [ID_BASE + 3, "c"], [ID_BASE + 4, "d"],
     ]
-    assert second.run("?[source, target, label] := *edge[source, target, label]")["rows"] == [
+    assert second.run("?[s, t, l] := *symbol[s, t, l, _, _, _, _]")["rows"] == [
         ["a", "b", "x"], ["a", "d", "z"], ["c", "a", "y"],
     ]
+    second.close()
 
 
 def test_bridge_remembers_a_missing_text_until_it_is_written():
     db = _dictionary_db()
-    columns = ["source", "target", "label"]
-    db.import_relations({"edge": (columns, [["a", "b", "x"]])}, {"edge": (0, 1)})
+    db.put_relations({"symbol": _sym_rows([["a", "b", "x"]])})
 
     assert db.intern_ids(["late"]) == [-1]
     assert db.intern_ids(["late"]) == [-1]
-    db.import_relations({"edge": (columns, [["late", "a", "y"]])}, {"edge": (0, 1)})
+    db.put_relations({"symbol": _sym_rows([["late", "a", "y"]])})
 
     assert db.intern_ids(["late", "a"]) == [ID_BASE + 3, ID_BASE + 1]
-    assert db.run("?[source] := *edge[source, _, _]")["rows"] == [["a"], ["late"]]
+    assert db.run("?[source] := *symbol[source, _, _, _, _, _, _]")["rows"] == [["a"], ["late"]]
+    db.close()
 
 
 def test_bridge_transaction_shares_new_texts_between_its_scripts():
     db = _dictionary_db()
-    put = "?[source, target, label] <- $rows :put edge {source, target => label}"
-    db.run_transaction([
-        (put, {"rows": [["a", "b", "first"]]}, {"rows": (0, 1)}),
-        ("?[source, target] <- [[1, 2]] :rm edge {source, target}", {}),
-        (put, {"rows": [["b", "c", "second"]]}, {"rows": (0, 1)}),
-    ])
+    db.put_relations({"symbol": _sym_rows([["a", "b", "first"], ["b", "c", "second"]])})
 
     assert db.run("?[id, text] := *interned[id, text]", decode=False)["rows"] == [
         [ID_BASE, ""], [ID_BASE + 1, "a"], [ID_BASE + 2, "b"], [ID_BASE + 3, "c"],
     ]
-    assert db.run("?[source, target, label] := *edge[source, target, label]")["rows"] == [
+    assert db.run("?[s, t, l] := *symbol[s, t, l, _, _, _, _]")["rows"] == [
         ["a", "b", "first"], ["b", "c", "second"],
     ]
+    db.close()
 
 
 def test_bridge_handles_a_dictionary_too_large_to_look_up_piecewise(tmp_path):
     """Many unknown texts or ids are resolved by reading the dictionary once."""
     path = tmp_path / "facts.db"
     names = [f"pkg.module_{index % 97}.name_{index:05d}" for index in range(6_500)]
-    rows = [[name, names[(index * 7) % len(names)], "x"] for index, name in enumerate(names)]
-    columns = ["source", "target", "label"]
+    rows = _sym_rows([[name, names[(index * 7) % len(names)], "x"] for index, name in enumerate(names)])
     first = _dictionary_db(path)
-    first.import_relations({"edge": (columns, rows[:6_000])}, {"edge": (0, 1)})
+    first.put_relations({"symbol": rows[:6_000]})
     stored = dict(first.run("?[text, id] := *intern[text, id]", decode=False)["rows"])
-    del first
+    first.close()
 
     # A new handle knows nothing yet: decoding needs every stored id at once.
-    reader = PyCozoDb("sqlite", str(path))
-    query = "?[source, target] := *edge[source, target, _]"
+    reader = PyFactDb(str(path))
+    query = "?[source, target] := *symbol[source, target, _, _, _, _, _]"
     assert reader.run(query)["rows"] == sorted([row[0], row[1]] for row in rows[:6_000])
-    del reader
+    reader.close()
 
     # So does a write that names every stored text and some new ones.
-    writer = PyCozoDb("sqlite", str(path))
-    writer.import_relations({"edge": (columns, rows)}, {"edge": (0, 1)})
+    writer = PyFactDb(str(path))
+    writer.put_relations({"symbol": rows})
     after = dict(writer.run("?[text, id] := *intern[text, id]", decode=False)["rows"])
     assert {text: after[text] for text in stored} == stored
     assert sorted(after.values()) == list(range(ID_BASE, ID_BASE + len(names) + 1))
@@ -873,13 +869,14 @@ def test_bridge_handles_a_dictionary_too_large_to_look_up_piecewise(tmp_path):
     assert writer.intern_ids(names + ["absent"]) == [after[name] for name in names] + [-1]
 
     # Having read everything, the handle still learns what it writes later.
-    writer.import_relations({"edge": (columns, [["zz.added", names[0], "y"]])}, {"edge": (0, 1)})
-    assert writer.run("?[source, target] := *edge[source, target, 'y']")["rows"] == [
+    writer.put_relations({"symbol": _sym_rows([["zz.added", names[0], "y"]])})
+    assert writer.run("?[source, target] := *symbol[source, target, 'y', _, _, _, _]")["rows"] == [
         ["zz.added", names[0]],
     ]
     assert writer.run("?[value] <- [[$value]]", {"value": ID_BASE + 10**9})["rows"] == [
         [ID_BASE + 10**9],
     ]
+    writer.close()
 
 
 def test_bridge_reads_ahead_after_many_small_lookups(tmp_path):
@@ -887,35 +884,37 @@ def test_bridge_reads_ahead_after_many_small_lookups(tmp_path):
     path = tmp_path / "facts.db"
     names = [f"pkg.name_{index:05d}" for index in range(9_000)]
     first = _dictionary_db(path)
-    first.import_relations(
-        {"edge": (["source", "target", "label"], [[name, "", str(index // 1000)]
-                                                  for index, name in enumerate(names)])},
-        {"edge": (0, 1)},
-    )
-    del first
+    first.put_relations({
+        "symbol": _sym_rows([[name, "", str(index // 1000)] for index, name in enumerate(names)])
+    })
+    first.close()
 
-    reader = PyCozoDb("sqlite", str(path))
+    reader = PyFactDb(str(path))
     for label in range(9):
-        rows = reader.run("?[source] := *edge[source, _, $label]", {"label": str(label)})["rows"]
+        rows = reader.run(
+            "?[source] := *symbol[source, _, $label, _, _, _, _]", {"label": str(label)}
+        )["rows"]
         assert rows == [[name] for name in names[label * 1000:(label + 1) * 1000]]
     for start in range(0, 9_000, 1_000):
         chunk = names[start:start + 1_000]
         assert reader.intern_ids(chunk) == [ID_BASE + 1 + start + offset for offset in range(1_000)]
     assert reader.intern_ids(["pkg.name_99999"]) == [-1]
+    reader.close()
 
 
 def test_bridge_orders_a_long_result_by_text():
     db = _dictionary_db()
     # Later rows get larger ids but sort first as text.
     names = [f"n{index:05d}" for index in reversed(range(60_000))]
-    rows = [[name, names[0], "x"] for name in names]
-    db.import_relations({"edge": (["source", "target", "label"], rows)}, {"edge": (0, 1)})
+    rows = _sym_rows([[name, names[0], "x"] for name in names])
+    db.put_relations({"symbol": rows})
 
-    result = db.run("?[source, label] := *edge[source, _, label]")["rows"]
+    result = db.run("?[source, label] := *symbol[source, _, label, _, _, _, _]")["rows"]
 
     assert len(result) == 60_000
     assert result[:2] == [["n00000", "x"], ["n00001", "x"]]
     assert result == sorted(result)
+    db.close()
 
 
 @pytest.mark.parametrize("persistent", [False, True], ids=["memory", "sqlite"])
@@ -924,21 +923,15 @@ def test_bridge_concurrent_writes_keep_the_dictionary_dense(tmp_path, persistent
     import threading
 
     db = _dictionary_db(tmp_path / "facts.db" if persistent else None)
-    columns = ["source", "target", "label"]
-    put = "?[source, target, label] <- $rows :put edge {source, target => label}"
     workers, batches, size = 4, 12, 25
 
     def write(worker: int) -> None:
         for batch in range(batches):
-            rows = [[f"w{worker}.b{batch}.{index}", f"shared.{index}", "x"] for index in range(size)]
-            if (batch + worker) % 2:
-                db.import_relations({"edge": (columns, rows)}, {"edge": (0, 1)})
-            else:
-                # The transaction is already open when it first needs an id.
-                db.run_transaction([
-                    ("?[source, target] <- [[1, 2]] :rm edge {source, target}", {}),
-                    (put, {"rows": rows}, {"rows": (0, 1)}),
-                ])
+            rows = _sym_rows([
+                [f"w{worker}.b{batch}.{index}", f"shared.{index}", "x"]
+                for index in range(size)
+            ])
+            db.put_relations({"symbol": rows})
 
     threads = [threading.Thread(target=write, args=(worker,), daemon=True)
                for worker in range(workers)]
@@ -953,9 +946,10 @@ def test_bridge_concurrent_writes_keep_the_dictionary_dense(tmp_path, persistent
     assert len(by_id) == 1 + workers * batches * size + size
     assert sorted(by_id) == list(range(ID_BASE, ID_BASE + len(by_id)))
     assert by_text == {text: ident for ident, text in by_id.items()}
-    assert len(db.run("?[source, target] := *edge[source, target, _]")["rows"]) == (
+    assert len(db.run("?[source, target] := *symbol[source, target, _, _, _, _, _]")["rows"]) == (
         workers * batches * size
     )
+    db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -963,15 +957,11 @@ def test_bridge_concurrent_writes_keep_the_dictionary_dense(tmp_path, persistent
 # ---------------------------------------------------------------------------
 
 
-def _store_texts(db: PyCozoDb, texts: list[str]) -> None:
-    db.run_transaction([(
-        "?[source, target, label] <- $rows :put edge {source, target => label}",
-        {"rows": [[text, "", "x"] for text in texts]},
-        {"rows": (0, 1)},
-    )])
+def _store_texts(db: PyFactDb, texts: list[str]) -> None:
+    db.put_relations({"symbol": _sym_rows([[text, "", "x"] for text in texts])})
 
 
-def _searchable_db() -> PyCozoDb:
+def _searchable_db() -> PyFactDb:
     db = _dictionary_db()
     _store_texts(db, ["pkg.Zeta", "pkg.alpha", "pkg.Alpha_one", "other.beta", "src/pkg/a.py"])
     return db
@@ -983,6 +973,7 @@ def test_bridge_finds_stored_texts_by_fragment_in_text_order():
     assert [text for text, _ in found] == ["pkg.Alpha_one", "pkg.Zeta", "pkg.alpha"]
     assert [ident for _, ident in found] == db.intern_ids([text for text, _ in found])
     assert all(ident >= ID_BASE for _, ident in found)
+    db.close()
 
 
 def test_bridge_fragment_search_keeps_the_first_texts_under_a_limit():
@@ -991,6 +982,7 @@ def test_bridge_fragment_search_keeps_the_first_texts_under_a_limit():
         "pkg.Alpha_one", "pkg.Zeta",
     ]
     assert db.texts_containing(["pkg."], 0) == []
+    db.close()
 
 
 def test_bridge_fragment_search_matches_any_fragment_and_can_ignore_case():
@@ -1004,6 +996,7 @@ def test_bridge_fragment_search_matches_any_fragment_and_can_ignore_case():
     ]
     assert db.texts_containing(["absent"], 10) == []
     assert db.texts_containing([], 10) == []
+    db.close()
 
 
 def test_bridge_fragment_search_sees_texts_added_after_it_first_ran():
@@ -1014,6 +1007,7 @@ def test_bridge_fragment_search_sees_texts_added_after_it_first_ran():
     assert db.texts_containing(["gamma"], 10) == []
     _store_texts(db, ["pkg.gamma"])
     assert [text for text, _ in db.texts_containing(["gamma"], 10)] == ["pkg.gamma"]
+    db.close()
 
 
 def test_bridge_fragment_search_reads_a_reopened_database(tmp_path):
@@ -1021,7 +1015,7 @@ def test_bridge_fragment_search_reads_a_reopened_database(tmp_path):
     first = _dictionary_db(str(path))
     _store_texts(first, ["pkg.stored"])
     first.close()
-    reopened = PyCozoDb("sqlite", str(path))
+    reopened = PyFactDb(str(path))
     try:
         assert [text for text, _ in reopened.texts_containing(["stored"], 10)] == ["pkg.stored"]
     finally:
@@ -1032,16 +1026,14 @@ def test_bridge_fragment_search_reads_a_dictionary_larger_than_one_page():
     """The dictionary is read in pages; none may be skipped or read twice."""
     db = _dictionary_db()
     texts = [f"name.{number:06}" for number in range(45_000)]
-    db.import_relations(
-        {"edge": (["source", "target", "label"], [[text, "", "x"] for text in texts])},
-        {"edge": (0, 1)},
-    )
+    db.put_relations({"symbol": _sym_rows([[text, "", "x"] for text in texts])})
     found = db.texts_containing(["name."], 100_000)
     assert [text for text, _ in found] == texts
     assert [ident for _, ident in found] == db.intern_ids(texts)
     assert [text for text, _ in db.texts_containing(["0444"], 3)] == [
         "name.000444", "name.004440", "name.004441",
     ]
+    db.close()
 
 
 # ---------------------------------------------------------------------------

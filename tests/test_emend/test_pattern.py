@@ -171,3 +171,77 @@ def test_shared_compiler_statements(tmp_path, extension, pattern, source, captur
     path = tmp_path / f"sample.{extension}"
     path.write_text(source)
     assert [match.captures for match in find_pattern(pattern, str(path))] == [captures]
+
+
+class TestTypeConstraintSyntax:
+    """Constraint syntax pinned against grammars/pattern.lark."""
+
+    @pytest.mark.parametrize("pattern, constraint", [
+        ("$X:int", "int"),
+        ("f($X:int)", "int"),
+        ("f($X:!str, $Y)", "!str"),
+        ("$X:str.upper()", "str"),
+        ("{$K:int: $V}", "int"),
+    ])
+    def test_simple_constraint_ends_at_a_word_boundary(self, pattern, constraint):
+        assert parse_pattern(pattern).metavars[0].type_constraint == constraint
+
+    @pytest.mark.parametrize("pattern", [
+        "$X:integer",
+        "{$K:int_value}",
+        "x[$A:strlen]",
+        "($X:string) => $Y",
+        "def f($X:intern): pass",
+        "$X:any1",
+        "$X:!integer",
+    ])
+    def test_constraint_keyword_inside_a_longer_word_is_code(self, pattern):
+        """``$X:string`` is ``$X`` followed by the code ``:string``, not ``$X:str`` + ``ing``."""
+        from emend.pattern import _build_metavar_map_and_replace
+
+        parsed = parse_pattern(pattern)
+        assert parsed.metavars[0].type_constraint is None
+        code, _ = _build_metavar_map_and_replace(parsed, "python")
+        name = parsed.metavars[0].name
+        assert code == pattern.replace(f"${name}", f"__META_{name}__").replace("$Y", "__META_Y__")
+
+    def test_reference_grammar_lists_exactly_the_simple_constraints_the_parser_accepts(self):
+        import importlib.resources
+        import re
+
+        text = importlib.resources.read_text("emend.grammars", "pattern.lark")
+        (line,) = [l for l in text.splitlines() if l.startswith("SIMPLE_TYPE_CONSTRAINT:")]
+        keywords = re.search(r"\(\?:([a-z|]+)\)", line).group(1).split("|")
+        assert sorted(keywords) == sorted(
+            ["expr", "stmt", "identifier", "int", "str", "float", "call", "attr", "any"]
+        )
+        # The word boundary the parser enforces is written into the terminal.
+        assert "(?![A-Za-z0-9_])" in line
+        for keyword in keywords:
+            assert parse_pattern(f"$X:{keyword}").metavars[0].type_constraint == keyword
+            assert parse_pattern(f"$X:!{keyword}").metavars[0].type_constraint == f"!{keyword}"
+            assert parse_pattern(f"$X:{keyword}_").metavars[0].type_constraint is None
+        for unknown in ("number", "bool", "Int", "expression"):
+            assert parse_pattern(f"$X:{unknown}").metavars[0].type_constraint is None
+
+    @pytest.mark.parametrize("constraint", [
+        "type[int]",
+        "returns[Dict[str, List[int]]]",
+        "returns[Dict[str, List[Optional[Tuple[int, str]]]]]",
+        "type[]",
+    ])
+    def test_oracle_constraint_brackets_nest_to_any_depth(self, constraint):
+        parsed = parse_pattern(f"f($X:{constraint}, $Y)")
+        assert [(m.name, m.type_constraint) for m in parsed.metavars] == [("X", constraint), ("Y", None)]
+
+    @pytest.mark.parametrize("pattern", ["$X:type[int", "$X:returns[Dict[str, int]", "$X:type [int]"])
+    def test_unbalanced_oracle_constraint_is_code(self, pattern):
+        """The grammar falls back to ``":"`` as a code chunk; no error, no constraint."""
+        assert parse_pattern(pattern).metavars[0].type_constraint is None
+
+    def test_reference_grammar_names_the_parser_it_documents(self):
+        import importlib.resources
+
+        text = importlib.resources.read_text("emend.grammars", "pattern.lark")
+        assert "rust/src/syntax.rs" in text
+        assert "nest to any depth" in text
