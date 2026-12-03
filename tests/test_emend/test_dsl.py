@@ -1731,3 +1731,12 @@ class TestColumnsCountCharacters:
         source = "{{ a }}\nlast line é"
         (region,) = detect_dsl_regions(name, source=source)
         assert (region.host_end_line, region.host_end_col) == (2, len("last line é"))
+
+    def test_embedded_dsl_region_columns_count_characters(self, tmp_path):
+        source = 'requête = "SELECT id FROM users"\n'
+        path = tmp_path / "q.py"
+        path.write_text(source, encoding="utf-8")
+        (region,) = detect_dsl_regions(str(path))
+        assert region.host_start_line == 1
+        assert region.host_start_col == source.index('"SELECT')
+        assert region.host_end_col == source.index('\n')

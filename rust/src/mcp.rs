@@ -157,8 +157,17 @@ fn validate_tool_args(name: &str, args: &Value) -> Result<(), String> {
             _ if value.is_null() => true,
             Some("string") => value.is_string(),
             Some("boolean") => value.is_boolean(),
-            Some("integer") => value.is_i64() || value.is_u64(),
-            Some("array") => value.is_array(),
+            Some("integer") => {
+                if matches!(key.as_str(), "limit" | "min_lines" | "max_depth") {
+                    value.as_u64().is_some()
+                } else {
+                    value.is_i64() || value.is_u64()
+                }
+            }
+            Some("array") => value.as_array().is_some_and(|arr| {
+                property["items"]["type"].as_str() != Some("string")
+                    || arr.iter().all(|v| v.is_string())
+            }),
             _ => true,
         };
         if !ok {
@@ -289,12 +298,12 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
                 return Err("rename takes a symbol selector without a [component]".to_string());
             }
             let rename_root = match text("project") {
-                Some(project) => find_project_root_rs(Path::new(project)),
+                Some(project) => find_project_root_rs(&project_path(root, project)),
                 None => root.to_path_buf(),
             };
             let diffs = rename_symbol_in_project_rs(
                 &rename_root,
-                &project_path(root, &sel.file_path),
+                &project_path(&rename_root, &sel.file_path),
                 &sel.symbol_path,
                 new_name,
                 apply,
@@ -380,7 +389,7 @@ fn dispatch_tool_call(
                     let min_lines = args.get("min_lines").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
                     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                     let files = match args.get("path").and_then(|v| v.as_str()) {
-                        Some(p) => crate::store::collect_target_files_rs(Path::new(p), &[]),
+                        Some(p) => crate::store::collect_target_files_rs(&project_path(&root, p), &[]),
                         None => collect_source_files_rs(&root),
                     };
                     let clusters = find_duplicates_in_files_rs(&files, "all", min_lines, 0.0, limit);
@@ -398,8 +407,9 @@ fn dispatch_tool_call(
                         .get("path")
                         .and_then(|v| v.as_str())
                         .ok_or("missing 'path' for cfg")?;
-                    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-                    let ext = Path::new(path)
+                    let full_path = project_path(&root, path);
+                    let content = std::fs::read_to_string(&full_path).map_err(|e| e.to_string())?;
+                    let ext = full_path
                         .extension()
                         .and_then(|e| e.to_str())
                         .unwrap_or("py");
@@ -422,7 +432,7 @@ fn dispatch_tool_call(
         }
         "check" => {
             let cfg_path = match args.get("config").and_then(|v| v.as_str()) {
-                Some(p) => Path::new(p).to_path_buf(),
+                Some(p) => project_path(&root, p),
                 None => root.join(".emend").join("rules.yaml"),
             };
             let doc = load_rules_doc_rs(&cfg_path)?;
@@ -489,6 +499,23 @@ fn dispatch_tool_call(
                         "matched_text": h.matched_text,
                     }));
                 }
+            }
+            let mut noqa_files = std::collections::BTreeSet::new();
+            for v in &violations {
+                if let Some(f) = v["file"].as_str() {
+                    let path = project_path(&root, f);
+                    if std::fs::read_to_string(&path)
+                        .is_ok_and(|text| text.to_ascii_lowercase().contains("noqa"))
+                    {
+                        noqa_files.insert(f.to_string());
+                    }
+                }
+            }
+            if !noqa_files.is_empty() {
+                return Err(format!(
+                    "the native MCP check tool does not evaluate `noqa` suppression comments found in: {}",
+                    noqa_files.into_iter().collect::<Vec<_>>().join(", ")
+                ));
             }
             Ok(json!({ "count": violations.len(), "violations": violations }))
         }

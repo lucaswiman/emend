@@ -329,6 +329,8 @@ impl Dictionary {
             .prepare("SELECT id, text FROM intern")
             .map_err(|e| e.to_string())?;
         let mut max_id = ID_BASE - 1;
+        let mut text_to_id = FxHashMap::default();
+        let mut id_to_text = FxHashMap::default();
         while let State::Row = stmt.next().map_err(|e| e.to_string())? {
             let id: i64 = stmt.read(0).map_err(|e| e.to_string())?;
             let text: String = stmt.read(1).map_err(|e| e.to_string())?;
@@ -340,9 +342,14 @@ impl Dictionary {
             if id > max_id {
                 max_id = id;
             }
-            self.text_to_id.insert(text.clone(), id);
-            self.id_to_text.insert(id, text);
+            text_to_id.insert(text.clone(), id);
+            id_to_text.insert(id, text);
         }
+        if max_id >= ID_LIMIT - 1 {
+            return Err(format!("intern table id {max_id} leaves no room in the id range"));
+        }
+        self.text_to_id = text_to_id;
+        self.id_to_text = id_to_text;
         self.next_id = max_id + 1;
         self.loaded = true;
         Ok(())
@@ -4919,8 +4926,10 @@ impl NativeFactDb {
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let tmp = dir.join(format!("native-build-{}.facts.db", std::process::id()));
+        let tmp = dir.join(format!("native-build-{}-{seq}.facts.db", std::process::id()));
         remove_sqlite_files(&tmp);
         let built = (|| -> Result<usize, String> {
             let mut db = Self::open(tmp.to_str(), false)?;
@@ -5182,12 +5191,18 @@ impl NativeFactDb {
             Ok(())
         })();
 
-        self.inner.finish_tx(res, &new_interns)?;
-        self.inner
-            .conn()?
-            .execute(SCHEMA_INDEXES)
-            .map_err(|e| e.to_string())?;
-        let _ = self.inner.conn()?.execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        let finish = self.inner.finish_tx(res, &new_interns);
+        let idx_res = match finish {
+            Ok(()) => self
+                .inner
+                .conn()
+                .and_then(|c| c.execute(SCHEMA_INDEXES).map_err(|e| e.to_string())),
+            Err(e) => Err(e),
+        };
+        if let Ok(conn) = self.inner.conn() {
+            let _ = conn.execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        }
+        idx_res?;
         Ok(indexed)
     }
 
@@ -5340,8 +5355,16 @@ impl NativeFactDb {
         let Some(leaf) = sel.symbol_path.last() else {
             return Err(format!("selector {selector:?} must name a symbol (file.py::Symbol)"));
         };
-        let abs = std::fs::canonicalize(&sel.file_path)
-            .map_err(|e| format!("{}: {e}", sel.file_path))?;
+        let raw_path = Path::new(&sel.file_path);
+        let abs = if raw_path.is_relative() {
+            let under_root = project_root.join(raw_path);
+            std::fs::canonicalize(&under_root)
+                .or_else(|_| std::fs::canonicalize(raw_path))
+                .map_err(|e| format!("{}: {e}", sel.file_path))?
+        } else {
+            std::fs::canonicalize(raw_path)
+                .map_err(|e| format!("{}: {e}", sel.file_path))?
+        };
         let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
         let rel = abs
             .strip_prefix(&root)
@@ -5350,26 +5373,38 @@ impl NativeFactDb {
             })?
             .to_string_lossy()
             .replace('\\', "/");
-        // Every qualified name in one file is `<module>.<path>`, so the
-        // shortest name ending in the path is the module-level one.
+        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("py");
+        let stored_module = {
+            let conn = self.inner.conn()?;
+            let mut stmt = conn
+                .prepare("SELECT module_name FROM file_revision WHERE file_path = ?")
+                .map_err(|e| e.to_string())?;
+            stmt.bind((1, rel.as_str())).map_err(|e| e.to_string())?;
+            if let State::Row = stmt.next().map_err(|e| e.to_string())? {
+                Some(stmt.read::<String, _>(0).map_err(|e| e.to_string())?)
+            } else {
+                None
+            }
+        };
+        let module_name = stored_module
+            .unwrap_or_else(|| module_name_for_rel_path(&rel, ext))
+            .replace("::", ".");
         let suffix = sel.symbol_path.join(".");
-        let tail = format!(".{suffix}");
-        let mut candidates: Vec<String> = self
+        let exact = if module_name.is_empty() {
+            suffix.clone()
+        } else {
+            format!("{module_name}.{suffix}")
+        };
+        let matching: Vec<String> = self
             .symbols(Some(leaf), None, Some(&rel))?
             .into_iter()
             .map(|row| row.2)
-            .filter(|qn| *qn == suffix || qn.ends_with(&tail))
+            .filter(|qn| *qn == exact)
             .collect();
-        candidates.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-        candidates.dedup();
-        match candidates.as_slice() {
-            [] => Err(format!("Symbol {suffix} not found in {rel}")),
-            [only] => Ok(only.clone()),
-            [first, second, ..] if first.len() < second.len() => Ok(first.clone()),
-            _ => Err(format!(
-                "Symbol {suffix} is ambiguous in {rel}: {}",
-                candidates.join(", ")
-            )),
+        if let Some(found) = matching.into_iter().next() {
+            Ok(found)
+        } else {
+            Err(format!("Symbol {suffix} not found in {rel}"))
         }
     }
 

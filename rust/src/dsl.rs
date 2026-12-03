@@ -350,7 +350,7 @@ pub fn detect_dsl_regions_rs(
             "literal"
         };
         let mut seen: FxHashSet<String> = FxHashSet::default();
-        for &(_sb, _eb, sl, sc, el, ec, ref content) in &strings {
+        for &(sb, eb, _sl, _sc, _el, _ec, ref content) in &strings {
             let stripped = strip(content);
             if stripped.is_empty() || seen.contains(stripped) {
                 continue;
@@ -359,14 +359,16 @@ pub fn detect_dsl_regions_rs(
                 continue;
             }
             seen.insert(stripped.to_string());
+            let (sl, sc) = line_col_1_0(source, sb as usize);
+            let (el, ec) = line_col_1_0(source, eb as usize);
             regions.push((
                 "sql".to_string(),
                 stripped.to_string(),
                 file_path.to_string(),
-                sl as usize,
-                sc as usize,
-                el as usize,
-                ec as usize,
+                sl,
+                sc,
+                el,
+                ec,
                 trigger.to_string(),
             ));
         }
@@ -379,7 +381,7 @@ pub fn detect_dsl_regions_rs(
             "literal"
         };
         let mut seen: FxHashSet<String> = FxHashSet::default();
-        for &(_sb, _eb, sl, sc, el, ec, ref content) in &strings {
+        for &(sb, eb, _sl, _sc, _el, _ec, ref content) in &strings {
             let stripped = strip(content);
             if stripped.is_empty() || seen.contains(stripped) {
                 continue;
@@ -388,14 +390,16 @@ pub fn detect_dsl_regions_rs(
                 continue;
             }
             seen.insert(stripped.to_string());
+            let (sl, sc) = line_col_1_0(source, sb as usize);
+            let (el, ec) = line_col_1_0(source, eb as usize);
             regions.push((
                 "jinja".to_string(),
                 stripped.to_string(),
                 file_path.to_string(),
-                sl as usize,
-                sc as usize,
-                el as usize,
-                ec as usize,
+                sl,
+                sc,
+                el,
+                ec,
                 trigger.to_string(),
             ));
         }
@@ -408,7 +412,7 @@ pub fn detect_dsl_regions_rs(
             "literal"
         };
         let mut seen: FxHashSet<String> = FxHashSet::default();
-        for &(_sb, _eb, sl, sc, el, ec, ref content) in &strings {
+        for &(sb, eb, _sl, _sc, _el, _ec, ref content) in &strings {
             let stripped = strip(content);
             if stripped.is_empty() || seen.contains(stripped) {
                 continue;
@@ -417,14 +421,16 @@ pub fn detect_dsl_regions_rs(
                 continue;
             }
             seen.insert(stripped.to_string());
+            let (sl, sc) = line_col_1_0(source, sb as usize);
+            let (el, ec) = line_col_1_0(source, eb as usize);
             regions.push((
                 "graphql".to_string(),
                 stripped.to_string(),
                 file_path.to_string(),
-                sl as usize,
-                sc as usize,
-                el as usize,
-                ec as usize,
+                sl,
+                sc,
+                el,
+                ec,
                 trigger.to_string(),
             ));
         }

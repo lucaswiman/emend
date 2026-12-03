@@ -1571,3 +1571,85 @@ def test_check_does_not_judge_files_with_noqa_suppressions(tmp_path: Path) -> No
     res = _run(["check", ".", "--json"], rust_root)
     assert res.returncode == 1
     assert [v["line"] for v in json.loads(res.stdout)] == [1, 2]
+
+
+def test_inline_body_method_is_refused_without_corrupting_header(tmp_path: Path) -> None:
+    """`edit set ...[body]` must not delete `def foo(self):` on an inline-body method."""
+    source = "class C:\n    def foo(self): pass\n"
+    root = _project(tmp_path, {"src/app.py": source})
+    res = _run(["edit", "set", "src/app.py::C.foo[body]", "return 2", "--apply"], root)
+    assert res.returncode != 0
+    assert (root / "src/app.py").read_text(encoding="utf-8") == source
+
+
+def test_policy_evaluates_unified_rules_section(tmp_path: Path) -> None:
+    """`emend policy` must not report 0 violations when unified `rules:` fail or are unsupported."""
+    rules = "rules:\n  no-print:\n    find: 'print($X)'\n    message: 'no print'\n"
+    root = _project(tmp_path, {"src/app.py": "print(1)\n", ".emend/rules.yaml": rules})
+    res = _run(["policy", ".", "--json"], root)
+    assert res.returncode == 1, res.stderr
+    assert [v["rule"] for v in json.loads(res.stdout)] == ["no-print"]
+
+    unsupported_rules = (
+        "rules:\n  typed:\n    flows-from: 'a($X)'\n    flows-to: 'b($X)'\n"
+        "    type-constraint: 'str'\n    message: 'typed'\n"
+    )
+    (root / ".emend/rules.yaml").write_text(unsupported_rules, encoding="utf-8")
+    res2 = _run(["policy", "."], root)
+    assert res2.returncode == 2
+    assert "type-constraint" in res2.stderr
+
+
+def test_check_refuses_uppercase_noqa_without_printing_violations(tmp_path: Path) -> None:
+    rules = "rules:\n  no-print:\n    find: 'print($X)'\n    replace: 'log($X)'\n    message: 'no print'\n"
+    source = "print(1)  # NOQA: emend:no-print\n"
+    root = _project(tmp_path, {"src/app.py": source, ".emend/rules.yaml": rules})
+    res = _run(["check", ".", "--json"], root)
+    assert res.returncode == 2
+    assert res.stdout == ""
+    assert "noqa" in res.stderr
+
+
+def test_missing_top_level_selector_does_not_steal_nested_method(tmp_path: Path) -> None:
+    source = "class A:\n    def foo(self):\n        return 1\n"
+    root = _project(tmp_path, {"src/app.py": source})
+    for cmd in (
+        ["analyze", "refs", "src/app.py::foo"],
+        ["edit", "rename", "src/app.py::foo", "bar"],
+    ):
+        res = _run(cmd, root)
+        assert res.returncode != 0, (cmd, res.stdout)
+
+
+def test_replace_interpolation_preserves_longer_identifier_tokens(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"src/app.py": "y = f(1)\n"})
+    res = _run(["edit", "replace", "f($X)", 'g($X, "$X_suffix")', "src/app.py", "--apply"], root)
+    assert res.returncode == 0, res.stderr
+    assert (root / "src/app.py").read_text(encoding="utf-8") == 'y = g(1, "$X_suffix")\n'
+
+
+def test_inline_effect_sink_is_refused_as_unsupported(tmp_path: Path) -> None:
+    rules = (
+        "rules:\n  write-sink:\n    flows-from: 'src()'\n"
+        "    flows-to: 'writes($X)'\n    message: 'wrote'\n"
+    )
+    root = _project(tmp_path, {"src/app.py": "x = src()\n", ".emend/rules.yaml": rules})
+    res = _run(["check", "."], root)
+    assert res.returncode == 2
+    assert "writes($X)" in res.stderr
+
+
+def test_mcp_check_refuses_noqa_and_rejects_negative_limit(tmp_path: Path) -> None:
+    rules = "rules:\n  no-print:\n    find: 'print($X)'\n    message: 'no print'\n"
+    root = _project(tmp_path, {"src/app.py": "print(1)  # noqa\n", ".emend/rules.yaml": rules})
+    reqs = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "check", "arguments": {}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search", "arguments": {"query": "print", "limit": -5}}}),
+    ]) + "\n"
+    res = _run(["tool", "mcp"], root, input_text=reqs)
+    assert res.returncode == 0, res.stderr
+    lines = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+    assert lines[0]["result"]["isError"] is True
+    assert "noqa" in lines[0]["result"]["content"][0]["text"]
+    assert lines[1]["result"]["isError"] is True
+    assert "limit" in lines[1]["result"]["content"][0]["text"]

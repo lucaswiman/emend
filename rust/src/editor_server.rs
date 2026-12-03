@@ -315,8 +315,19 @@ impl NativeEditorEngine {
                     .or_else(|| params.get("path"))
                     .and_then(|v| v.as_str())
                     .ok_or("missing 'file' parameter")?;
-                let content = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
-                let ext = Path::new(file)
+                let raw = Path::new(file);
+                let resolved = if raw.is_relative() {
+                    let under_root = self.project_root.join(raw);
+                    if under_root.is_file() {
+                        under_root
+                    } else {
+                        raw.to_path_buf()
+                    }
+                } else {
+                    raw.to_path_buf()
+                };
+                let content = std::fs::read_to_string(&resolved).map_err(|e| e.to_string())?;
+                let ext = resolved
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("py");
@@ -455,9 +466,20 @@ impl NativeEditorEngine {
                 let apply = method == "rename_apply"
                     || params.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
                 let sym_path: Vec<String> = old_name.split('.').map(str::to_string).collect();
+                let raw_target = Path::new(target_file);
+                let resolved_target = if raw_target.is_relative() {
+                    let under_root = self.project_root.join(raw_target);
+                    if under_root.is_file() {
+                        under_root
+                    } else {
+                        raw_target.to_path_buf()
+                    }
+                } else {
+                    raw_target.to_path_buf()
+                };
                 let diffs = rename_symbol_in_project_rs(
                     &self.project_root,
-                    Path::new(target_file),
+                    &resolved_target,
                     &sym_path,
                     new_name,
                     apply,
@@ -526,6 +548,15 @@ pub fn run_editor_server_rs(project_root: &Path) -> Result<(), String> {
                 continue;
             }
         };
+        if !req.is_object() {
+            let resp = json!({
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "invalid request: expected a JSON object" }
+            });
+            let _ = writeln!(out, "{resp}");
+            let _ = out.flush();
+            continue;
+        }
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         if method == "shutdown" || method == "exit" {

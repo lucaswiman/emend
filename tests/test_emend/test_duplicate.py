@@ -1467,3 +1467,19 @@ class TestMalformedDuplicatePayloads:
         result = CliRunner().invoke(app, ["analyze", "dupes", str(project_with_malformed_cache_row)])
         assert result.exit_code == 1
         assert isinstance(result.exception, KeyError)
+
+    def test_exact_clustering_handles_max_usize_end_line_without_overflow(self):
+        from emend import emend_core
+
+        max_u64 = (1 << 64) - 1
+        entry = {
+            "symbol": "f",
+            "root_kind": "function_definition",
+            "start_line": 0,
+            "end_line": max_u64,
+            "node_count": 20,
+            "canonical_hash": "abc",
+            "token_seq": ["a", "b", "c"],
+        }
+        # Missing total_lines and total_lines=0 must saturate, not overflow/panic.
+        emend_core.cluster_exact_duplicates([("a.py", [entry]), ("b.py", [{**entry, "total_lines": 0}])])

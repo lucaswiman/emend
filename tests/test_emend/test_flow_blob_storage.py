@@ -250,3 +250,17 @@ def test_flow_blob_is_much_smaller_than_its_rows():
     assert len(events) > 1000
     # One byte-oriented database row per event was over 300 bytes.
     assert len(payload) < 12 * (len(events) + len(edges))
+
+
+def test_corrupt_zlib_bomb_blob_is_rejected():
+    """A crafted zlib-format flow blob expanding beyond the cap raises ValueError."""
+    import zlib
+
+    # 300 MiB of zeros compresses to ~300 KiB of zlib data, exceeding the 256 MiB cap.
+    compressor = zlib.compressobj(level=9)
+    chunk = b"\x00" * (1024 * 1024)
+    parts = [compressor.compress(chunk) for _ in range(300)]
+    parts.append(compressor.flush())
+    bomb = b"\x01" + b"".join(parts)
+    with pytest.raises(ValueError, match="not readable"):
+        emend_core.decode_flow_events(bomb)

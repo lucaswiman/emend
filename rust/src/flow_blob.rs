@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use miniz_oxide::inflate::decompress_to_vec_zlib;
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 #[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
 #[cfg(feature = "python")]
@@ -258,15 +258,21 @@ pub fn encode(mut events: Vec<FlowEvent>, mut edges: Vec<FlowEdge>) -> Vec<u8> {
 /// LZ4 output is never more than this many times its input.
 const LZ4_MAX_EXPANSION: usize = 255;
 
+/// Maximum decompressed size accepted for any single file's flow blob (256 MiB).
+/// Protects against decompression bombs in untrusted cache databases for both
+/// zlib and LZ4 formats.
+const MAX_FLOW_BLOB_BYTES: usize = 256 * 1024 * 1024;
+
 /// Decompress an LZ4 body that carries its decompressed size in front.
 ///
 /// The decoder reserves the declared size before it reads any data, and the
 /// blob is a row of a cache database, which is untrusted input.  A size no
-/// LZ4 stream of this length can produce is therefore refused first.
+/// LZ4 stream of this length can produce, or exceeding `MAX_FLOW_BLOB_BYTES`,
+/// is therefore refused first.
 fn decompress_lz4(compressed: &[u8]) -> Result<Vec<u8>, String> {
     let (size, data) = lz4_flex::block::uncompressed_size(compressed)
         .map_err(|error| format!("flow blob is not readable: {error:?}"))?;
-    if size > data.len().saturating_mul(LZ4_MAX_EXPANSION) {
+    if size > data.len().saturating_mul(LZ4_MAX_EXPANSION) || size > MAX_FLOW_BLOB_BYTES {
         return Err(format!(
             "flow blob is not readable: {} bytes cannot hold the {size} bytes it declares",
             data.len()
@@ -289,7 +295,7 @@ impl Sections {
     fn open(blob: &[u8]) -> Result<Self, String> {
         let (format, compressed) = blob.split_first().ok_or("flow blob is empty")?;
         let body = match *format {
-            FORMAT_ZLIB => decompress_to_vec_zlib(compressed)
+            FORMAT_ZLIB => decompress_to_vec_zlib_with_limit(compressed, MAX_FLOW_BLOB_BYTES)
                 .map_err(|error| format!("flow blob is not readable: {error:?}"))?,
             FORMAT_LZ4 => decompress_lz4(compressed)?,
             other => return Err(format!("unknown flow blob format {other}")),

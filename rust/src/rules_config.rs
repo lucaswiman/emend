@@ -408,15 +408,39 @@ fn flow_endpoint(
     what: &str,
     unsupported: &mut Vec<String>,
 ) -> Option<String> {
+    let check_effect = |expanded: &str, unsupported: &mut Vec<String>| -> bool {
+        let trimmed = expanded.trim();
+        if let Some((pred, _)) = trimmed.split_once('(') {
+            if trimmed.ends_with(')') && matches!(pred.trim(), "writes" | "reads") {
+                unsupported.push(format!("{what} (inline effect predicate `{trimmed}`)"));
+                return true;
+            }
+        }
+        false
+    };
     match value {
-        serde_json::Value::String(s) => Some(expand_macros(s, macros)),
+        serde_json::Value::String(s) => {
+            let expanded = expand_macros(s, macros);
+            if check_effect(&expanded, unsupported) {
+                None
+            } else {
+                Some(expanded)
+            }
+        }
         serde_json::Value::Object(o) => {
             for key in o.keys().filter(|k| k.as_str() != "pattern") {
                 unsupported.push(format!("{what}.{key} (endpoint effects and type constraints)"));
             }
             o.get("pattern")
                 .and_then(|p| p.as_str())
-                .map(|p| expand_macros(p, macros))
+                .and_then(|p| {
+                    let expanded = expand_macros(p, macros);
+                    if check_effect(&expanded, unsupported) {
+                        None
+                    } else {
+                        Some(expanded)
+                    }
+                })
         }
         _ => {
             unsupported.push(format!("{what} (expected one pattern)"));
@@ -457,19 +481,19 @@ fn compile_deadcode(
             unsupported.push(format!("{what}.{}", key.replace('_', "-")));
         }
     }
-    if truthy(values.get("include-test-references"), false)
-        || !truthy(values.get("exclude-test-references"), true)
+    if truthy(yaml_key(values, "include_test_references"), false)
+        || !truthy(yaml_key(values, "exclude_test_references"), true)
     {
         unsupported.push(format!("{what}.include-test-references"));
     }
-    for key in ["strings-count-as-references", "unused-modules"] {
-        if values.contains_key(key) && truthy(values.get(key), true) {
-            unsupported.push(format!("{what}.{key}"));
+    for key in ["strings_count_as_references", "unused_modules"] {
+        if yaml_key(values, key).is_some_and(|v| truthy(Some(v), true)) {
+            unsupported.push(format!("{what}.{}", key.replace('_', "-")));
         }
     }
     let mut decorators = json_str_list(yaml_key(values, "entry_point_decorators"));
     let mut names = json_str_list(yaml_key(values, "entry_point_names"));
-    if let Some(serde_json::Value::Object(entry_points)) = values.get("entry-points") {
+    if let Some(serde_json::Value::Object(entry_points)) = yaml_key(values, "entry_points") {
         if decorators.is_empty() {
             decorators = json_str_list(entry_points.get("decorators"));
         }
@@ -484,7 +508,7 @@ fn compile_deadcode(
             .and_then(scalar_text)
             .unwrap_or_else(|| "Symbol appears to be unused".to_string()),
         kind: values.get("kind").and_then(scalar_text),
-        include_private: truthy(values.get("include-private"), true),
+        include_private: truthy(yaml_key(values, "include_private"), true),
         entry_point_decorators: decorators,
         entry_point_names: names,
         exclude_paths: json_str_list(yaml_key(values, "exclude_paths")),
@@ -598,6 +622,7 @@ pub fn compile_rules_doc_rs(root: &Yaml) -> Result<CompiledRulesDocRs, String> {
                 ("dsl", "embedded-DSL rules"),
                 ("where", "where constraints"),
                 ("type_check", "type checks"),
+                ("type_constraint", "type constraints"),
                 ("not_through_scope", "scope sanitizers"),
                 ("scope_sanitizers", "scope sanitizers"),
                 ("effect", "effect predicates"),
@@ -621,7 +646,7 @@ pub fn compile_rules_doc_rs(root: &Yaml) -> Result<CompiledRulesDocRs, String> {
                 .and_then(scalar_text)
                 .unwrap_or_else(|| "warning".to_string());
             let message = def.get("message").and_then(scalar_text).unwrap_or_default();
-            let files = json_str_list(def.get("files"));
+            let files = json_str_list(yaml_key(def, "files").or_else(|| def.get("file")));
             let languages = json_str_list(def.get("language"));
             let mut evaluated = false;
 
@@ -967,6 +992,29 @@ fn module_mapping_from_yaml(entry: &yaml_rust2::yaml::Hash) -> ModuleMappingRs {
     }
 }
 
+fn json_to_yaml(value: &serde_json::Value) -> Yaml {
+    match value {
+        serde_json::Value::Null => Yaml::Null,
+        serde_json::Value::Bool(b) => Yaml::Boolean(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Yaml::Integer(i)
+            } else {
+                Yaml::Real(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => Yaml::String(s.clone()),
+        serde_json::Value::Array(arr) => Yaml::Array(arr.iter().map(json_to_yaml).collect()),
+        serde_json::Value::Object(map) => {
+            let mut h = yaml_rust2::yaml::Hash::new();
+            for (k, v) in map {
+                h.insert(Yaml::String(k.clone()), json_to_yaml(v));
+            }
+            Yaml::Hash(h)
+        }
+    }
+}
+
 /// Serialize like `knowledge.py::_identifier_mapping_to_yaml`: defaults are omitted.
 fn identifier_mapping_to_yaml(m: &IdentifierMappingRs) -> Yaml {
     let mut entry = yaml_rust2::yaml::Hash::new();
@@ -995,6 +1043,9 @@ fn identifier_mapping_to_yaml(m: &IdentifierMappingRs) -> Yaml {
     if (m.confidence - 1.0).abs() > f64::EPSILON {
         entry.insert(ykey("confidence"), Yaml::Real(m.confidence.to_string()));
     }
+    if m.metadata.as_object().is_some_and(|o| !o.is_empty()) {
+        entry.insert(ykey("metadata"), json_to_yaml(&m.metadata));
+    }
     Yaml::Hash(entry)
 }
 
@@ -1017,6 +1068,9 @@ fn module_mapping_to_yaml(m: &ModuleMappingRs) -> Yaml {
     }
     if m.provenance != "manual" {
         put("provenance", &m.provenance);
+    }
+    if m.metadata.as_object().is_some_and(|o| !o.is_empty()) {
+        entry.insert(ykey("metadata"), json_to_yaml(&m.metadata));
     }
     Yaml::Hash(entry)
 }

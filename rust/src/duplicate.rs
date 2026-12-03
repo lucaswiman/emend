@@ -1042,7 +1042,7 @@ pub fn cluster_exact_duplicates_rs(
             let total_lines = if s.total_lines > 0 {
                 s.total_lines
             } else {
-                s.end_line.saturating_sub(s.start_line) + 1
+                s.end_line.saturating_sub(s.start_line).saturating_add(1)
             };
             if total_lines < min_lines {
                 continue;
@@ -1615,7 +1615,7 @@ pub fn cluster_exact_duplicates<'py>(
             let end_line: usize = required_item(d, "end_line")?.extract()?;
             let total_lines: usize = match d.get_item("total_lines")? {
                 Some(v) => v.extract()?,
-                None => end_line.saturating_sub(start_line) + 1,
+                None => end_line.saturating_sub(start_line).saturating_add(1),
             };
             let symbol: String = match d.get_item("symbol")? {
                 Some(v) => v.extract()?,

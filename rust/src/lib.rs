@@ -166,8 +166,8 @@ fn read_and_filter_files(files: Vec<String>, hints: Vec<String>) -> PyResult<Vec
 
 /// Extract all import statements from Python files in parallel.
 ///
-/// Returns a list of (file_path, module_name) tuples representing
-/// what each file imports from.
+/// Returns a list of `(file_path, list[module_name])` tuples for files that
+/// contain at least one import.
 #[cfg(feature = "python")]
 #[pyfunction]
 fn extract_imports(files: Vec<String>) -> PyResult<Vec<(String, Vec<String>)>> {
@@ -186,15 +186,11 @@ fn extract_imports(files: Vec<String>) -> PyResult<Vec<(String, Vec<String>)>> {
     Ok(results)
 }
 
-/// Find files that import from a specific target module.
+/// Find files that import or reference a specific target module.
 ///
-/// For each file (in parallel):
-/// 1. Read the file
-/// 2. Text check: skip files not containing the target module name as a string
-/// 3. Parse with tree-sitter, extract import modules (with prefix expansion)
-/// 4. Check if target_module is among the extracted modules
-///
-/// Returns paths of files that import from the target module.
+/// Parses and scope-indexes each file in parallel using the configured
+/// language grammar, returning paths whose scoped imports or qualified
+/// references match `target_module`.
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (files, target_module, project_root=None, module_root=None, root_module_file=None))]
@@ -274,9 +270,7 @@ fn collect_identifier_positions(
 /// Returns a list of (start_byte, end_byte, start_line, start_col, end_line, end_col, content)
 /// tuples where content is the unquoted inner text of the string.
 ///
-/// Convention exception: lines are **1-indexed**, columns are **0-indexed**.
-/// This matches the `DslRegion` contract (host_start_line 1-based,
-/// host_start_col 0-based) consumed by `dsl.py`.
+/// Lines are **1-indexed**, columns are **0-indexed UTF-8 byte offsets**.
 ///
 /// The `ext` parameter selects the tree-sitter language (e.g. "py", "ts", "rs").
 /// Defaults to "py" if not provided.
@@ -431,6 +425,7 @@ fn has_error_or_missing(node: tree_sitter::Node, block_nodes: &[String]) -> bool
     false
 }
 
+/// Scan source files in parallel for candidate symbol names occurring inside string literals.
 #[cfg(feature = "python")]
 #[pyfunction]
 fn find_names_in_string_literals(

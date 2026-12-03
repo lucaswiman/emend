@@ -1882,10 +1882,7 @@ impl FlowEngineInner {
             }
         }
 
-        if calls.is_empty() || symbols.is_empty() {
-            return Self::collect_resolved_calls(events, value_adj);
-        }
-
+        if !calls.is_empty() && !symbols.is_empty() {
         let mut symbols_by_qn: FxHashMap<&str, Vec<&SymbolInput>> = FxHashMap::default();
         for sym in symbols {
             symbols_by_qn.entry(sym.qualified_name.as_str()).or_default().push(sym);
@@ -2045,6 +2042,7 @@ impl FlowEngineInner {
                     }
                 }
             }
+        }
         }
 
         let mut resolved_calls = Self::collect_resolved_calls(events, value_adj);
@@ -2697,11 +2695,17 @@ impl FlowEngineInner {
         quantifier: &str,
         max_call_depth: Option<usize>,
         value_state_limit: Option<usize>,
-    ) -> Vec<FlowHit> {
-        let return_sanitizers: Vec<u32> = return_sanitizers.to_vec();
-        let scope_sanitizers: Vec<u32> = scope_sanitizers.to_vec();
+    ) -> Result<Vec<FlowHit>, String> {
         let engine = self;
-        let is_all_paths = quantifier == "all_paths";
+        let is_all_paths = match quantifier {
+            "all_paths" => true,
+            "some_path" => false,
+            other => {
+                return Err(format!(
+                    "unknown flow sanitizer quantifier {other:?}; expected \"all_paths\" or \"some_path\""
+                ));
+            }
+        };
         let state_limit = value_state_limit.unwrap_or(VALUE_STATE_LIMIT);
 
         let san_pairs: Vec<(u32, u32)> = sanitizers.iter().map(|&(n, cn, _, _, _)| (n, cn)).collect();
@@ -2786,8 +2790,8 @@ impl FlowEngineInner {
                             &scope_funcs,
                             engine,
                             if is_all_paths { &san_pairs } else { &[] },
-                            if is_all_paths { &scope_sanitizers } else { &[] },
-                            if is_all_paths { &return_sanitizers } else { &[] },
+                            if is_all_paths { scope_sanitizers } else { &[] },
+                            if is_all_paths { return_sanitizers } else { &[] },
                             &mut rn_cache,
                         );
                         walker.walk(
@@ -2855,7 +2859,7 @@ impl FlowEngineInner {
                                     controls.insert(cn);
                                 }
                             }
-                            for &cn in &scope_sanitizers {
+                            for &cn in scope_sanitizers {
                                 controls.insert(cn);
                             }
                             if !controls.is_empty() {
@@ -2938,7 +2942,7 @@ impl FlowEngineInner {
                 })
                 .collect()
         };
-        per_source.into_iter().flatten().collect()
+        Ok(per_source.into_iter().flatten().collect())
     }
 
     /// The `param_in` occurrence of every parameter, in event order.
@@ -2975,10 +2979,12 @@ impl FlowEngineInner {
             if self.events[st.node as usize].role == Role::FunctionExit {
                 reaches_exit = true;
             }
-            if let Some(indices) = sinks_by_node.get(&st.node) {
-                for &si in indices {
-                    if seen_sinks.insert(si) {
-                        hit_sinks.push(si);
+            if st.part.is_empty() {
+                if let Some(indices) = sinks_by_node.get(&st.node) {
+                    for &si in indices {
+                        if seen_sinks.insert(si) {
+                            hit_sinks.push(si);
+                        }
                     }
                 }
             }
@@ -3333,18 +3339,20 @@ impl PyFlowEngine {
         value_state_limit: Option<usize>,
     ) -> PyResult<Bound<'py, PyList>> {
         let engine = &self.inner;
-        let hits = py.detach(|| {
-            engine.evaluate_rule(
-                &sources,
-                &sinks,
-                &sanitizers,
-                &return_sanitizers,
-                &scope_sanitizers,
-                quantifier,
-                max_call_depth,
-                value_state_limit,
-            )
-        });
+        let hits = py
+            .detach(|| {
+                engine.evaluate_rule(
+                    &sources,
+                    &sinks,
+                    &sanitizers,
+                    &return_sanitizers,
+                    &scope_sanitizers,
+                    quantifier,
+                    max_call_depth,
+                    value_state_limit,
+                )
+            })
+            .map_err(PyValueError::new_err)?;
 
         let output = PyList::empty(py);
         for FlowHit { source_idx, sink_idx, via_call, path } in hits {
@@ -3471,28 +3479,27 @@ impl NativeFlowEngine {
         constructors.insert("rust".to_string(), vec!["new".to_string()]);
 
         let mut parent_receivers: FxHashMap<String, String> = FxHashMap::default();
-        parent_receivers.insert("python".to_string(), "self".to_string());
-        parent_receivers.insert("typescript".to_string(), "this".to_string());
-        parent_receivers.insert("rust".to_string(), "self".to_string());
+        parent_receivers.insert("python".to_string(), "super".to_string());
+        parent_receivers.insert("typescript".to_string(), "super".to_string());
 
         let mut container_mutations: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
         container_mutations.insert(
             "python".to_string(),
-            ["append", "extend", "insert", "update", "add", "setdefault"]
+            ["append", "extend", "update", "insert", "add", "pop", "remove"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
         );
         container_mutations.insert(
             "typescript".to_string(),
-            ["push", "unshift", "splice", "set", "add"]
+            ["push", "splice", "unshift", "concat", "set", "add", "delete", "pop", "shift"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
         );
         container_mutations.insert(
             "rust".to_string(),
-            ["push", "insert", "extend", "push_str"]
+            ["push", "insert", "extend", "push_back", "push_front", "append", "remove", "pop"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
@@ -3608,19 +3615,19 @@ impl NativeFlowEngine {
         scope_sanitizers: &[u32],
         quantifier: &str,
         max_call_depth: Option<usize>,
-    ) -> Vec<NativeFlowHit> {
+    ) -> Result<Vec<NativeFlowHit>, String> {
         let engine = &self.inner;
-        engine
-            .evaluate_rule(
-                sources,
-                sinks,
-                sanitizers,
-                return_sanitizers,
-                scope_sanitizers,
-                quantifier,
-                max_call_depth,
-                None,
-            )
+        let hits = engine.evaluate_rule(
+            sources,
+            sinks,
+            sanitizers,
+            return_sanitizers,
+            scope_sanitizers,
+            quantifier,
+            max_call_depth,
+            None,
+        )?;
+        Ok(hits
             .into_iter()
             .map(|hit| NativeFlowHit {
                 source_idx: hit.source_idx,
@@ -3641,7 +3648,7 @@ impl NativeFlowEngine {
                     })
                     .collect(),
             })
-            .collect()
+            .collect())
     }
 
     /// `evaluate_rule` for a rule that has only value sanitizers, each of
@@ -3655,6 +3662,7 @@ impl NativeFlowEngine {
         max_call_depth: Option<usize>,
     ) -> Vec<NativeFlowHit> {
         self.evaluate_rule(sources, sinks, sanitizers, &[], &[], "all_paths", max_call_depth)
+            .expect("all_paths is a valid quantifier")
     }
 }
 
@@ -3770,7 +3778,9 @@ def every_path():
     #[test]
     fn a_sanitizer_must_be_met_on_every_path_by_default() {
         let lines = reported(|engine, sources, sinks, sanitizers| {
-            engine.evaluate_rule(sources, sinks, sanitizers, &[], &[], "all_paths", None)
+            engine
+                .evaluate_rule(sources, sinks, sanitizers, &[], &[], "all_paths", None)
+                .unwrap()
         });
         // `enclosed`: the sanitizer call holds the source but validates `x`.
         // `one_branch`: the path that skips the `if` is not sanitized.
@@ -3780,7 +3790,9 @@ def every_path():
     #[test]
     fn some_path_accepts_a_sanitizer_on_one_branch() {
         let lines = reported(|engine, sources, sinks, sanitizers| {
-            engine.evaluate_rule(sources, sinks, sanitizers, &[], &[], "some_path", None)
+            engine
+                .evaluate_rule(sources, sinks, sanitizers, &[], &[], "some_path", None)
+                .unwrap()
         });
         assert_eq!(lines, vec![4]);
     }
@@ -3819,7 +3831,9 @@ def every_path():
             .map(|row| row.1)
             .collect();
 
-        let hits = engine.evaluate_rule(&sources, &sinks, &[], &[], &[], "all_paths", None);
+        let hits = engine
+            .evaluate_rule(&sources, &sinks, &[], &[], &[], "all_paths", None)
+            .unwrap();
 
         // Without a sanitizer both `sink(x)` are reached, each from the
         // `source()` of its own function.

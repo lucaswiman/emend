@@ -679,10 +679,12 @@ pub fn get_symbol_component_range_rs(
                 {
                     start = first_stmt.start_byte();
                     let mut i = start;
-                    while i > 0 && source_bytes[i - 1] != b'\n' && source_bytes[i - 1] != b'\r' {
+                    while i > 0 && matches!(source_bytes[i - 1], b' ' | b'\t') {
                         i -= 1;
                     }
-                    start = i;
+                    if i == 0 || source_bytes[i - 1] == b'\n' || source_bytes[i - 1] == b'\r' {
+                        start = i;
+                    }
                 }
                 return Ok(Some((start, body.end_byte())));
             }

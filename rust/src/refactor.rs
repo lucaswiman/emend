@@ -1051,7 +1051,14 @@ pub fn interpolate_replacement(template: &str, captures: &HashMap<String, String
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
         let reference = after.strip_prefix("...").unwrap_or(after);
-        match names.iter().find(|name| reference.starts_with(**name)) {
+        let matched = names.iter().find(|name| {
+            reference.starts_with(**name)
+                && !reference[name.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        });
+        match matched {
             Some(name) => {
                 out.push_str(&captures[*name]);
                 rest = &reference[name.len()..];
@@ -1208,12 +1215,14 @@ pub fn edit_breaks_syntax_rs(before: &str, after: &str, ext: &str) -> bool {
 /// reader never observes a truncated file and a failed write leaves the
 /// original in place.
 pub fn write_file_atomic_rs(path: &Path, contents: &str) -> Result<(), String> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
     let name = path
         .file_name()
         .ok_or_else(|| format!("{}: not a file path", path.display()))?
         .to_string_lossy();
-    let tmp_name = format!(".{name}.emend-tmp-{}", std::process::id());
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(".{name}.emend-tmp-{}-{seq}", std::process::id());
     let tmp = match dir {
         Some(d) => d.join(&tmp_name),
         None => std::path::PathBuf::from(&tmp_name),
@@ -1262,29 +1271,7 @@ fn definition_qn_for_path(
     if scope.definitions.iter().any(|(qn, _)| qn.name == exact) {
         return Ok(exact);
     }
-    // Module names are derived per language; if the derivation here differs
-    // from the indexer's, the module-level definition is still the shortest
-    // name ending in the path. Anything less certain is refused.
-    let tail = format!("{sep}{suffix}");
-    let mut candidates: Vec<&str> = scope
-        .definitions
-        .iter()
-        .map(|(qn, _)| qn.name.as_str())
-        .filter(|name| *name == suffix || name.ends_with(&tail))
-        .collect();
-    candidates.sort_by_key(|name| name.len());
-    candidates.dedup();
-    match candidates.as_slice() {
-        [] => Err(not_found()),
-        [only] => Ok((*only).to_string()),
-        [first, second, ..] if first.len() < second.len() => Ok((*first).to_string()),
-        _ => Err(format!(
-            "Symbol {} is ambiguous in {}: {}",
-            symbol_path.join("."),
-            file.display(),
-            candidates.join(", ")
-        )),
-    }
+    Err(not_found())
 }
 
 /// Scope-aware cross-file symbol rename in pure Rust.
@@ -1305,6 +1292,9 @@ pub fn rename_symbol_in_project_rs(
     if !is_identifier_like(new_name) {
         return Err(format!("Invalid new name {new_name:?}: not an identifier"));
     }
+    let project_root_buf =
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let project_root = project_root_buf.as_path();
     let abs_file = std::fs::canonicalize(file_path)
         .map_err(|e| format!("{}: {e}", file_path.display()))?;
     let ext = abs_file
@@ -1676,6 +1666,12 @@ fn set_component_edit(
         }
         "body" if stripped.is_empty() => {
             return Err("Cannot set an empty body".to_string());
+        }
+        "body" if start > 0 && bytes[start - 1] != b'\n' && bytes[start - 1] != b'\r' => {
+            return Err(format!(
+                "Cannot set the body of {}: it is not an indented block",
+                sel.symbol_path.join(".")
+            ));
         }
         "body" if !value.starts_with('\n') => {
             // The range starts at the first body line; keep that line's indentation.

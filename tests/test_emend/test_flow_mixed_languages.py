@@ -163,3 +163,32 @@ def test_a_failed_flow_evaluation_is_reported_not_passed_off_as_clean(tmp_path, 
     assert any("new Function($X)" in record.getMessage() for record in warnings), (
         [record.getMessage() for record in caplog.records]
     )
+
+
+def test_interprocedural_summaries_work_on_mixed_language_projects(tmp_path):
+    """Reading lazy summary attributes on a mixed-language project with
+    ``language=None`` compiles each rule's sink patterns only for its language."""
+    from emend.trace import TraceConfig, TraceSink, TraceSource, run_interprocedural_trace
+
+    python, typescript = _project(tmp_path)
+    config = TraceConfig(
+        labels=["py", "ts"],
+        sources=[
+            TraceSource(pattern="request.args.get($X)", label="py", rule_id="py"),
+            TraceSource(pattern="req.query.$X", label="ts", rule_id="ts"),
+        ],
+        sinks=[
+            TraceSink(pattern="cursor.execute($X)", label="py", message="py sqli",
+                      rule_id="py", languages=["python"]),
+            TraceSink(pattern="new Function($X)", label="ts", message="ts eval",
+                      rule_id="ts", languages=["typescript"]),
+        ],
+    )
+    # Scope each rule's sink to its language via CompiledFlowConfig / TraceConfig:
+    result = run_interprocedural_trace(
+        [str(python), str(typescript)], config, language=None, project_path=str(tmp_path),
+    )
+    # Accessing param_to_sink must not crash on mixed-language files.
+    for summary in result.summaries.values():
+        assert isinstance(summary.param_to_sink, dict)
+        assert isinstance(summary.param_to_return, dict)

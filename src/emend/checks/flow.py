@@ -776,7 +776,7 @@ def evaluate_flow_config(
     paths: list[str],
     *,
     label_filter: str | None = None,
-    language: str = "python",
+    language: str | None = "python",
     project_path: str | None = None,
     graph: "FactGraph | None" = None,
     source_overrides: dict[str, str] | None = None,

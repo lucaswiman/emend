@@ -483,7 +483,7 @@ fn project_root_from(opt: Option<&str>) -> PathBuf {
 fn project_root_for_selector(project: Option<&str>, selector: &str) -> PathBuf {
     if project.is_none() {
         if let Some((file, _)) = selector.split_once("::") {
-            if Path::new(file).exists() {
+            if Path::new(file).is_file() {
                 return find_project_root_rs(Path::new(file));
             }
         }
@@ -727,6 +727,9 @@ fn run_rename(args: RenameArgs) -> Result<i32, String> {
     let sel = parse_extended_selector_rs(&args.selector)?;
     if sel.symbol_path.is_empty() {
         return Err("selector must include a symbol name (file.py::symbol)".to_string());
+    }
+    if sel.component.is_some() {
+        return Err("rename takes a symbol selector without a [component]".to_string());
     }
     let target_path = Path::new(&sel.file_path);
     let root = match args.project.as_deref() {
@@ -1365,12 +1368,20 @@ fn evaluate_flow_rules(
 fn files_with_noqa<'a>(files: impl Iterator<Item = &'a str>, root: &Path) -> Vec<String> {
     let mut found = std::collections::BTreeSet::new();
     for file in files {
-        let path = if Path::new(file).exists() {
-            PathBuf::from(file)
+        let raw = Path::new(file);
+        let path = if raw.is_absolute() {
+            raw.to_path_buf()
         } else {
-            root.join(file)
+            let under_root = root.join(raw);
+            if under_root.is_file() {
+                under_root
+            } else {
+                raw.to_path_buf()
+            }
         };
-        if std::fs::read_to_string(&path).is_ok_and(|text| text.contains("noqa")) {
+        if std::fs::read_to_string(&path)
+            .is_ok_and(|text| text.to_ascii_lowercase().contains("noqa"))
+        {
             found.insert(file.to_string());
         }
     }
@@ -1409,18 +1420,37 @@ fn run_check(mode: CheckMode, args: &CheckArgs, fix: bool) -> Result<i32, String
     };
     let doc = load_rules_doc_rs(&cfg_path)?;
 
+    let command_name = match mode {
+        CheckMode::Lint => "lint",
+        CheckMode::Policy => "policy",
+        CheckMode::Check => "check",
+    };
+
+    // Refuse unsupported config sections BEFORE running `--fix` or emitting
+    // partial results.
+    let mut unsupported_cfg = Vec::new();
+    if mode != CheckMode::Lint {
+        unsupported_cfg.extend(doc.unsupported_policies.iter().cloned());
+    }
+    unsupported_cfg.extend(doc.unsupported_rules.iter().cloned());
+    if !unsupported_cfg.is_empty() {
+        return Err(unsupported_config_error(command_name, &cfg_path, &unsupported_cfg));
+    }
+
     if mode == CheckMode::Policy {
-        // No policy check kind is evaluated natively: with policies present
-        // there is nothing truthful to report.
-        if !doc.unsupported_policies.is_empty() {
-            return Err(unsupported_config_error("policy", &cfg_path, &doc.unsupported_policies));
+        let has_unified = !doc.patterns.is_empty()
+            || !doc.flows.is_empty()
+            || !doc.datalog.is_empty()
+            || doc.deadcode.is_some()
+            || doc.duplicates.is_some();
+        if !has_unified {
+            if args.json {
+                println!("[]");
+            } else {
+                println!("No policy violations found.");
+            }
+            return Ok(0);
         }
-        if args.json {
-            println!("[]");
-        } else {
-            println!("No policy violations found.");
-        }
-        return Ok(0);
     }
 
     let files = resolve_input_files(&args.paths);
@@ -1590,8 +1620,22 @@ fn run_check(mode: CheckMode, args: &CheckArgs, fix: bool) -> Result<i32, String
         };
         key(a).cmp(&key(b))
     });
+
+    // Check for `noqa` suppression comments BEFORE printing violations so a
+    // refused run never prints misleading output to stdout.
+    let reported = violations.iter().filter_map(|v| v["file"].as_str());
+    let noqa_issues: Vec<String> = files_with_noqa(reported, &root)
+        .into_iter()
+        .map(|file| format!("`noqa` suppression comments in {file}"))
+        .collect();
+    if !noqa_issues.is_empty() {
+        return Err(unsupported_config_error(command_name, &cfg_path, &noqa_issues));
+    }
+
     if args.json {
         println!("{}", serde_json::to_string_pretty(&violations).unwrap_or_default());
+    } else if mode == CheckMode::Policy && violations.is_empty() {
+        println!("No policy violations found.");
     } else {
         for v in &violations {
             println!(
@@ -1604,24 +1648,6 @@ fn run_check(mode: CheckMode, args: &CheckArgs, fix: bool) -> Result<i32, String
                 v["message"].as_str().unwrap_or(""),
             );
         }
-    }
-
-    // Anything that was not evaluated makes the run inconclusive, whatever
-    // the evaluated part found.
-    let mut unsupported = doc.unsupported_rules.clone();
-    if mode == CheckMode::Check {
-        unsupported.extend(doc.unsupported_policies.iter().cloned());
-    }
-    // Some of the violations above may be suppressed by `noqa` comments.
-    let reported = violations.iter().filter_map(|v| v["file"].as_str());
-    unsupported.extend(
-        files_with_noqa(reported, &root)
-            .into_iter()
-            .map(|file| format!("`noqa` suppression comments in {file}")),
-    );
-    if !unsupported.is_empty() {
-        let command = if mode == CheckMode::Lint { "lint" } else { "check" };
-        return Err(unsupported_config_error(command, &cfg_path, &unsupported));
     }
     Ok(if violations.is_empty() { 0 } else { 1 })
 }
@@ -1741,7 +1767,11 @@ fn run_map(sub: MapSub) -> Result<i32, String> {
                 println!("{}", serde_json::to_string_pretty(&modules).unwrap_or_default());
             } else {
                 for m in &modules {
-                    println!("{} -> {}:{}", m.module_prefix, m.repo, m.subpath);
+                    if !m.repo.is_empty() {
+                        println!("{} -> {}:{}", m.module_prefix, m.repo, m.subpath);
+                    } else {
+                        println!("{} -> {}", m.module_prefix, m.local_path);
+                    }
                 }
             }
             Ok(0)

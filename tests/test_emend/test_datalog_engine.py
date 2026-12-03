@@ -806,3 +806,45 @@ class TestIdLiterals:
             ]
         finally:
             store.close()
+
+    def test_string_param_in_interned_column_is_rewritten(self, facts):
+        assert rows(
+            facts,
+            "?[callee] := *call[$caller, callee, _, _, _, _, _]",
+            {"caller": "pkg.a.main"},
+        ) == [["pkg.a.Service"]]
+
+    def test_bind_before_each_does_not_deadlock(self, db):
+        assert rows(db, "?[x, y] := x = y + 1, x in [1, 2], y = x - 1") == [
+            [1, 0], [2, 1],
+        ]
+
+    def test_trailing_comma_before_another_named_rule(self, db):
+        script = (
+            "a[x] <- [[1], [2]]\n"
+            "b[x] := a[x],\n"
+            "c[x] := b[x]\n"
+            "?[x] := c[x]\n"
+        )
+        assert rows(db, script) == [[1], [2]]
+
+    def test_reserved_literals_and_wildcards_in_bindings_and_heads(self, db):
+        for bad in (
+            "?[x] := x = 1, true = false",
+            "?[x] := x = 1, true in [false]",
+            "?[true] := true = 1",
+            "?[_] := _ = 1",
+            "?[count(x)] <- [[1]]",
+            "::relations extra",
+            "?[x] := x = '\\u+041'",
+        ):
+            with pytest.raises(RuntimeError):
+                db.run(bad)
+        # `_` on LHS of `=` / `in` acts as a wildcard, not a unified variable.
+        assert rows(db, "?[x] := _ = 1, _ = 2, x = 5") == [[5]]
+        assert rows(db, "?[x] := _ in [1, 2], _ in [3, 4], x = 5") == [[5]]
+
+    def test_assert_runs_after_limit_and_offset(self, db):
+        assert rows(db, "?[a] <- [[1]] :limit 0 :assert none") == []
+        with pytest.raises(RuntimeError, match="assertion failed"):
+            db.run("?[a] <- [[1]] :offset 5 :assert some")

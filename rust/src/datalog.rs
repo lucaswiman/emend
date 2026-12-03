@@ -291,7 +291,8 @@ fn escaped_string(input: &str, quote: usize) -> Result<(String, usize), String> 
                     't' => text.push('\t'),
                     'u' => {
                         let digits: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
-                        let scalar = (digits.len() == 4)
+                        let scalar = (digits.len() == 4
+                            && digits.bytes().all(|b| b.is_ascii_hexdigit()))
                             .then(|| u32::from_str_radix(&digits, 16).ok())
                             .flatten()
                             .and_then(char::from_u32);
@@ -844,7 +845,7 @@ fn bound_variables(body: &[BodyItem]) -> FxHashSet<String> {
         let mut changed = false;
         for item in body {
             if let BodyItem::Bind { var, expr } | BodyItem::Each { var, expr } = item {
-                if bound.contains(var) {
+                if var == "_" || bound.contains(var) {
                     continue;
                 }
                 let mut needed = FxHashSet::default();
@@ -961,8 +962,12 @@ fn deeper(depth: usize) -> Result<usize, String> {
 
 /// An option that is not a sort key or a row range.
 enum QueryOption {
-    Timeout(f64),
+    Timeout(Option<f64>),
     Assert(bool),
+}
+
+fn is_reserved_var_name(name: &str) -> bool {
+    matches!(name, "true" | "false" | "null")
 }
 
 #[derive(Clone, Copy)]
@@ -1054,6 +1059,7 @@ impl Parser {
             self.next();
             if let Tok::Ident(cmd) = self.next() {
                 if cmd == "relations" {
+                    self.expect(&Tok::Eof)?;
                     return Ok(Program {
                         meta_relations: true,
                         inline_rules: Vec::new(),
@@ -1083,7 +1089,7 @@ impl Parser {
                 Tok::Eof => break,
                 Tok::Colon => {
                     match self.parse_directive(read_only, &mut order_by, &mut limit, &mut offset)? {
-                        Some(QueryOption::Timeout(seconds)) => timeout = Some(seconds),
+                        Some(QueryOption::Timeout(seconds)) => timeout = seconds,
                         Some(QueryOption::Assert(some)) => assertion = Some(some),
                         None => {}
                     }
@@ -1099,6 +1105,14 @@ impl Parser {
                     self.expect(&Tok::RBracket)?;
                     match self.next() {
                         Tok::LeftArrow => {
+                            if let Some(HeadCol::Agg { func, var }) = head
+                                .iter()
+                                .find(|c| matches!(c, HeadCol::Agg { .. }))
+                            {
+                                return Err(format!(
+                                    "inline relation {name} cannot have aggregate column {func}({var})"
+                                ));
+                            }
                             let cols: Vec<String> =
                                 head.into_iter().map(|c| c.header_name()).collect();
                             let source = self.parse_inline_source()?;
@@ -1206,7 +1220,7 @@ impl Parser {
                 };
                 // Zero means no limit, as in CozoScript.
                 let limited = seconds > 0.0 && seconds.is_finite() && seconds < 1e9;
-                return Ok(limited.then_some(QueryOption::Timeout(seconds)));
+                return Ok(Some(QueryOption::Timeout(limited.then_some(seconds))));
             }
             // `:assert none` / `:assert some`: fail unless the result is empty / not empty.
             "assert" => {
@@ -1245,6 +1259,11 @@ impl Parser {
                 let Tok::Ident(var) = self.next() else {
                     return Err(format!("expected variable inside aggregate {name}(...)"));
                 };
+                if is_reserved_var_name(&var) {
+                    return Err(format!(
+                        "cannot use reserved name {var:?} as variable in aggregate {name}(...)"
+                    ));
+                }
                 if matches!(self.peek(), Tok::Comma) {
                     return Err(format!(
                         "aggregation arguments, as in {name}({var}, ...), are not supported; \
@@ -1254,6 +1273,11 @@ impl Parser {
                 self.expect(&Tok::RParen)?;
                 cols.push(HeadCol::Agg { func: name, var });
             } else {
+                if is_reserved_var_name(&name) {
+                    return Err(format!(
+                        "cannot use reserved name {name:?} as a rule head variable"
+                    ));
+                }
                 cols.push(HeadCol::Var(name));
             }
             if matches!(self.peek(), Tok::Comma) {
@@ -1309,15 +1333,46 @@ impl Parser {
             }
             self.next();
             // A trailing comma: the body ends at a `)`, a query option, the
-            // entry rule or the end of the query.
+            // entry rule, another named rule head, or the end of the query.
             if matches!(
                 self.peek(),
                 Tok::RParen | Tok::RBrace | Tok::Colon | Tok::Question | Tok::Eof
-            ) {
+            ) || self.is_rule_head_start(self.pos)
+            {
                 break;
             }
         }
         Ok(Body::And(items))
+    }
+
+    /// True if `self.toks[offset..]` begins a rule head (`name[...] :=` or `name[...] <-`).
+    fn is_rule_head_start(&self, offset: usize) -> bool {
+        if !matches!(self.toks.get(offset), Some(Tok::Ident(_))) {
+            return false;
+        }
+        if !matches!(self.toks.get(offset + 1), Some(Tok::LBracket)) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut i = offset + 1;
+        while let Some(tok) = self.toks.get(i) {
+            match tok {
+                Tok::LBracket => depth += 1,
+                Tok::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(
+                            self.toks.get(i + 1),
+                            Some(Tok::Assign | Tok::LeftArrow)
+                        );
+                    }
+                }
+                Tok::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
     }
 
     /// `atom or atom or ...`: `or` binds tighter than the comma.
@@ -1366,6 +1421,9 @@ impl Parser {
             let Tok::Ident(var) = self.next() else {
                 unreachable!();
             };
+            if matches!(var.as_str(), "true" | "false" | "null") {
+                return Err(format!("cannot bind literal {var:?} with `=`"));
+            }
             self.next(); // consume '='
             let expr = self.parse_expr()?;
             return Ok(Body::Item(BodyItem::Bind { var, expr }));
@@ -1378,6 +1436,9 @@ impl Parser {
             let Tok::Ident(var) = self.next() else {
                 unreachable!();
             };
+            if matches!(var.as_str(), "true" | "false" | "null") {
+                return Err(format!("cannot bind literal {var:?} with `in`"));
+            }
             self.next(); // consume 'in'
             let expr = self.parse_expr()?;
             return Ok(Body::Item(BodyItem::Each { var, expr }));
@@ -1671,7 +1732,9 @@ impl Context<'_> {
         if let Some(regex) = self.regexes.borrow().get(pattern) {
             return Ok(regex.is_match(text));
         }
-        let regex = regex::Regex::new(pattern)
+        let regex = regex::RegexBuilder::new(pattern)
+            .size_limit(1 << 20)
+            .build()
             .map_err(|error| format!("invalid regular expression {pattern:?}: {error}"))?;
         let matched = regex.is_match(text);
         let mut cache = self.regexes.borrow_mut();
@@ -2349,7 +2412,11 @@ fn interned_id(db: &mut FactDbInner, text: &str) -> Result<i64, String> {
 /// through [`run_datalog`].  Only a literal that is the whole argument is
 /// converted; a comparison such as `caller == "pkg.mod.func"` still compares
 /// an id with text (bind the id with `*intern["pkg.mod.func", caller]`).
-fn literals_as_ids(db: &mut FactDbInner, program: &mut Program) -> Result<(), String> {
+fn literals_as_ids(
+    db: &mut FactDbInner,
+    program: &mut Program,
+    params: &FxHashMap<String, DValue>,
+) -> Result<(), String> {
     let mut known: FxHashMap<String, i64> = FxHashMap::default();
     for rule in &mut program.rules {
         for item in &mut rule.body {
@@ -2371,17 +2438,22 @@ fn literals_as_ids(db: &mut FactDbInner, program: &mut Program) -> Result<(), St
                     .collect(),
             };
             for (column, term) in targets {
-                let Term::Lit(DValue::Str(text)) = term else {
-                    continue;
-                };
                 if !interned.contains(&column) {
                     continue;
                 }
+                let text = match term {
+                    Term::Lit(DValue::Str(s)) => s.clone(),
+                    Term::Param(p) => match params.get(p) {
+                        Some(DValue::Str(s)) => s.clone(),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
                 let id = match known.get(text.as_str()) {
                     Some(id) => *id,
                     None => {
-                        let id = interned_id(db, text)?;
-                        known.insert(text.clone(), id);
+                        let id = interned_id(db, &text)?;
+                        known.insert(text, id);
                         id
                     }
                 };
@@ -2413,7 +2485,7 @@ fn evaluate(
 
     check_definitions(&program)?;
     check_program(db, &program, params)?;
-    literals_as_ids(db, &mut program)?;
+    literals_as_ids(db, &mut program, params)?;
     let ctx = Context {
         params,
         deadline: program.timeout.map(|seconds| {
@@ -2511,7 +2583,7 @@ fn evaluate(
                             all_envs.push((rule, env));
                         }
                     }
-                    let new_rows = aggregate_rows(pred_rules[0], &all_envs)?;
+                    let new_rows = aggregate_rows(pred_rules[0], &all_envs, &ctx)?;
                     let target = relations.entry(pred.clone()).or_default();
                     for row in new_rows {
                         if target.insert(row) {
@@ -2596,6 +2668,17 @@ fn evaluate(
         rows.sort_unstable();
     }
 
+    if let Some(off) = program.offset {
+        if off >= rows.len() {
+            rows.clear();
+        } else {
+            rows.drain(..off);
+        }
+    }
+    if let Some(lim) = program.limit {
+        rows.truncate(lim);
+    }
+
     match program.assertion {
         Some(false) if !rows.is_empty() => {
             return Err(format!(
@@ -2610,17 +2693,6 @@ fn evaluate(
                 .into());
         }
         _ => {}
-    }
-
-    if let Some(off) = program.offset {
-        if off >= rows.len() {
-            rows.clear();
-        } else {
-            rows.drain(..off);
-        }
-    }
-    if let Some(lim) = program.limit {
-        rows.truncate(lim);
     }
 
     Ok(QueryResult {
@@ -2847,11 +2919,17 @@ fn eval_rule_body(
                     written_before.extend(atom_vars(args).map(String::as_str));
                 }
                 BodyItem::Bind { var, .. } => {
-                    written_before.insert(var.as_str());
+                    if var != "_" && needs.iter().all(|v| written_before.contains(v.as_str())) {
+                        written_before.insert(var.as_str());
+                    }
                 }
                 BodyItem::Each { var, .. } => {
-                    if !written_before.insert(var.as_str()) {
-                        needs.insert(var.clone());
+                    if var != "_" {
+                        if written_before.contains(var.as_str()) {
+                            needs.insert(var.clone());
+                        } else if needs.iter().all(|v| written_before.contains(v.as_str())) {
+                            written_before.insert(var.as_str());
+                        }
                     }
                 }
                 BodyItem::Atom { negated: true, .. } | BodyItem::Filter(_) => {}
@@ -2908,7 +2986,10 @@ fn eval_rule_body(
         match item {
             BodyItem::Filter(expr) => {
                 let mut next_envs = Vec::new();
-                for env in envs {
+                for (i, env) in envs.into_iter().enumerate() {
+                    if (i & 1023) == 0 {
+                        ctx.check_deadline()?;
+                    }
                     match eval_expr(expr, &env, ctx)? {
                         DValue::Bool(true) => next_envs.push(env),
                         DValue::Bool(false) => {}
@@ -2925,47 +3006,75 @@ fn eval_rule_body(
             }
             BodyItem::Bind { var, expr } => {
                 let mut next_envs = Vec::with_capacity(envs.len());
-                for mut env in envs {
+                for (i, mut env) in envs.into_iter().enumerate() {
+                    if (i & 1023) == 0 {
+                        ctx.check_deadline()?;
+                    }
                     let val = eval_expr(expr, &env, ctx)?;
-                    if let Some(existing) = env.get(var) {
-                        // A bound variable is compared, as `==` compares.
-                        if !values_equal(existing, &val) {
-                            continue;
+                    if var != "_" {
+                        if let Some(existing) = env.get(var) {
+                            // A bound variable is compared, as `==` compares.
+                            if !values_equal(existing, &val) {
+                                continue;
+                            }
+                        } else {
+                            env.insert(var.clone(), val);
                         }
-                    } else {
-                        env.insert(var.clone(), val);
                     }
                     next_envs.push(env);
                 }
-                bound_vars.insert(var.clone());
+                if var != "_" {
+                    bound_vars.insert(var.clone());
+                }
                 envs = next_envs;
             }
             BodyItem::Each { var, expr } => {
                 let mut next_envs = Vec::with_capacity(envs.len());
+                let mut steps = 0usize;
                 for env in envs {
+                    if (steps & 1023) == 0 {
+                        ctx.check_deadline()?;
+                    }
+                    steps += 1;
                     let DValue::List(items) = eval_expr(expr, &env, ctx)? else {
                         return Err(format!(
                             "Invalid spread unification: the right side of `{var} in ...` \
                              has to be a list"
                         ));
                     };
-                    match env.get(var) {
-                        Some(existing) => {
-                            if items.contains(existing) {
-                                next_envs.push(env);
+                    if var == "_" {
+                        for _ in items {
+                            if (steps & 1023) == 0 {
+                                ctx.check_deadline()?;
                             }
+                            steps += 1;
+                            next_envs.push(env.clone());
                         }
-                        // One row per element, repeats included: a bag.
-                        None => {
-                            for item in items {
-                                let mut bound = env.clone();
-                                bound.insert(var.clone(), item);
-                                next_envs.push(bound);
+                    } else {
+                        match env.get(var) {
+                            Some(existing) => {
+                                if items.contains(existing) {
+                                    next_envs.push(env);
+                                }
+                            }
+                            // One row per element, repeats included: a bag.
+                            None => {
+                                for item in items {
+                                    if (steps & 1023) == 0 {
+                                        ctx.check_deadline()?;
+                                    }
+                                    steps += 1;
+                                    let mut bound = env.clone();
+                                    bound.insert(var.clone(), item);
+                                    next_envs.push(bound);
+                                }
                             }
                         }
                     }
                 }
-                bound_vars.insert(var.clone());
+                if var != "_" {
+                    bound_vars.insert(var.clone());
+                }
                 envs = next_envs;
             }
             BodyItem::Atom {
@@ -2975,7 +3084,10 @@ fn eval_rule_body(
                 args,
             } => {
                 let mut next_envs = Vec::new();
-                for env in envs {
+                for (i, env) in envs.into_iter().enumerate() {
+                    if (i & 1023) == 0 {
+                        ctx.check_deadline()?;
+                    }
                     let matched = atom_matches_any(db, *stored, name, args, &env, relations, params)?;
                     if !matched {
                         next_envs.push(env);
@@ -2992,9 +3104,13 @@ fn eval_rule_body(
                 let mut next_envs = Vec::new();
                 if *stored {
                     let col_terms = resolve_stored_terms(db, name, args)?;
+                    let mut steps = 0usize;
                     for env in &envs {
+                        if (steps & 1023) == 0 {
+                            ctx.check_deadline()?;
+                        }
+                        steps += 1;
                         let mut filters: Vec<(usize, DValue)> = Vec::new();
-                        let mut consistent = true;
                         for (col_idx, term) in &col_terms {
                             match term {
                                 Term::Lit(v) => filters.push((*col_idx, v.clone())),
@@ -3013,13 +3129,14 @@ fn eval_rule_body(
                                 Term::Wildcard => {}
                             }
                         }
-                        if !consistent {
-                            continue;
-                        }
                         let rows = db.scan_relation(name, &filters)?;
                         for row in rows {
+                            if (steps & 1023) == 0 {
+                                ctx.check_deadline()?;
+                            }
+                            steps += 1;
                             let mut new_env = env.clone();
-                            consistent = true;
+                            let mut consistent = true;
                             for (col_idx, term) in &col_terms {
                                 let cell = &row[*col_idx];
                                 match term {
@@ -3075,6 +3192,7 @@ fn eval_rule_body(
                         })
                         .collect();
 
+                    let mut steps = 0usize;
                     if !join_cols.is_empty() && rows.len() > 16 {
                         let mut index: FxHashMap<Vec<DValue>, Vec<&Vec<DValue>>> = FxHashMap::default();
                         for row in rows {
@@ -3092,6 +3210,10 @@ fn eval_rule_body(
                                 continue;
                             };
                             for row in cands {
+                                if (steps & 1023) == 0 {
+                                    ctx.check_deadline()?;
+                                }
+                                steps += 1;
                                 if let Some(ne) = unify_positional(env, terms, row, params)? {
                                     next_envs.push(ne);
                                 }
@@ -3100,6 +3222,10 @@ fn eval_rule_body(
                     } else {
                         for env in &envs {
                             for row in rows {
+                                if (steps & 1023) == 0 {
+                                    ctx.check_deadline()?;
+                                }
+                                steps += 1;
                                 if row.len() != terms.len() {
                                     continue;
                                 }
@@ -3291,6 +3417,7 @@ fn atom_matches_any(
 fn aggregate_rows(
     template: &Rule,
     envs: &[(&Rule, FxHashMap<String, DValue>)],
+    ctx: &Context<'_>,
 ) -> Result<Vec<Vec<DValue>>, String> {
     let key_indices: Vec<usize> = template
         .head
@@ -3309,7 +3436,10 @@ fn aggregate_rows(
         .collect();
 
     let mut groups: BTreeMap<Vec<DValue>, Vec<Vec<DValue>>> = BTreeMap::new();
-    for (rule, env) in envs {
+    for (i, (rule, env)) in envs.iter().enumerate() {
+        if (i & 1023) == 0 {
+            ctx.check_deadline()?;
+        }
         let mut key = Vec::with_capacity(key_indices.len());
         for &ki in &key_indices {
             if let HeadCol::Var(ref v) = rule.head[ki] {
