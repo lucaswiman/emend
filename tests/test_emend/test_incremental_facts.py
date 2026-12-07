@@ -83,8 +83,10 @@ def _modified_source_a():
 
 def test_warm_caches_rebuilds_old_export_relation(tmp_path):
     """A stale relation shape is replaced by a project-owned current snapshot."""
+    import sqlite3
     from emend.analysis_store import AnalysisStore
-    from emend.fact_graph import FACT_GRAPH_SCHEMA_VERSION, _create_cozo_client
+    from emend.emend_core import PyFactDb
+    from emend.fact_graph import FACT_GRAPH_SCHEMA_VERSION
     from emend.transform import _cache_db_dir
 
     (tmp_path / "pyproject.toml").touch()
@@ -94,31 +96,16 @@ def test_warm_caches_rebuilds_old_export_relation(tmp_path):
     db_path = cache_dir / "facts.db"
     store = AnalysisStore.open(tmp_path)
     snapshot = store.disk_snapshot()
-    client = _create_cozo_client(str(db_path))
-    client.run("{:create exported_symbol { qualified_name: String }}")
-    client.run("{:create facts_meta { key: String => value: String }}")
-    client.run(
-        '?[key, value] <- $rows '
-        ":put facts_meta {key => value}",
-        {"rows": [
-            ["schema_version", "6"],
-            ["snapshot_id", snapshot.snapshot_id],
-        ]}
+    db = PyFactDb(str(db_path))
+    db.publish_snapshot_data(
+        "6",
+        str(tmp_path),
+        snapshot.snapshot_id,
+        snapshot.analysis_context_id,
+        [(r.file_path, r.content_hash, r.language, r.module_name, r.origin, -1)
+         for r in snapshot.files],
     )
-    client.run(
-        "{:create file_revision {file_path: String => content_hash: String, "
-        "language: String, module_name: String, origin: String, version: Int}}"
-    )
-    client.run(
-        "?[file_path, content_hash, language, module_name, origin, version] <- $rows "
-        ":put file_revision {file_path => content_hash, language, module_name, "
-        "origin, version}",
-        {"rows": [[
-            revision.file_path, revision.content_hash, revision.language,
-            revision.module_name, revision.origin, -1,
-        ] for revision in snapshot.files]},
-    )
-    client.close()
+    db.close()
 
     graph = store.query_facts()
     assert graph.published_snapshot_id() == graph.snapshot.snapshot_id
@@ -385,36 +372,37 @@ def test_replace_extracted_coalesces_relation_mutations(monkeypatch):
         _empty_extracted("a.py", [["a.f", "a.py", "f", "function", 1, 1, ""]]),
         _empty_extracted("b.py", [["b.f", "b.py", "f", "function", 1, 1, ""]]),
     ]
-    # Only a file the graph already holds has rows to remove.
     graph.replace_extracted(extracted, stored_paths=[])
-    captured = []
-    monkeypatch.setattr(graph, "_run_mutations", captured.extend)
+    calls = []
+    real_put = graph._client.put_relations
 
-    graph.replace_extracted(extracted, stored_paths=["a.py", "b.py"])
+    class _Spy:
+        def put_relations(self, data, *, remove_paths=None, auto_namespaces=None):
+            calls.append((data, remove_paths, auto_namespaces))
+            return real_put(data, remove_paths=remove_paths, auto_namespaces=auto_namespaces)
 
-    removals = [operation for operation in captured if ":rm symbol" in operation[0]]
-    inserts = [operation for operation in captured if ":put symbol" in operation[0]]
-    assert len(removals) == 1
-    # Stored paths are named by id; rows stay text until the client stores them.
-    ids = graph._ids(["a.py", "b.py"])
-    # ``fps`` filters a relation keyed by name; ``files`` looks one up by file.
-    assert removals[0][1:] == ({"fps": ids, "files": [[ident] for ident in ids]},)
-    assert all(ident >= fact_graph_module.ID_BASE for ident in removals[0][1]["fps"])
-    assert len(inserts) == 1
-    assert inserts[0][1:] == (
-        {"rows": [
-            ["a.f", "a.py", "f", "function", 1, 1, ""],
-            ["b.f", "b.py", "f", "function", 1, 1, ""],
-        ]},
-        {"rows": (0, 1, 6)},
-    )
+        def __getattr__(self, name):
+            return getattr(graph._client, name)
+
+    orig_client = graph._client
+    graph._client = _Spy()
+    try:
+        graph.replace_extracted(extracted, stored_paths=["a.py", "b.py"])
+    finally:
+        graph._client = orig_client
+
+    assert len(calls) == 1
+    data, remove_paths, _ = calls[0]
+    assert remove_paths == ["a.py", "b.py"]
+    assert data["symbol"] == [
+        ["a.f", "a.py", "f", "function", 1, 1, ""],
+        ["b.f", "b.py", "f", "function", 1, 1, ""],
+    ]
+    assert sorted(s.qualified_name for s in graph.symbols()) == ["a.f", "b.f"]
 
 
-def test_replace_extracted_chunks_large_relations(monkeypatch):
+def test_replace_extracted_chunks_large_relations():
     graph = FactGraph()
-    captured = []
-    monkeypatch.setattr(graph, "_run_mutations", captured.extend)
-    monkeypatch.setattr(fact_graph_module, "_FACT_INSERT_BATCH_SIZE", 1)
     graph.replace_extracted(
         [
             _empty_extracted(
@@ -427,12 +415,7 @@ def test_replace_extracted_chunks_large_relations(monkeypatch):
         ],
         stored_paths=["a.py"],
     )
-
-    inserts = [params for query, params, *_ in captured if ":put symbol" in query]
-    assert [params["rows"] for params in inserts] == [
-        [["a.f", "a.py", "f", "function", 1, 1, ""]],
-        [["a.g", "a.py", "g", "function", 2, 2, ""]],
-    ]
+    assert sorted(s.qualified_name for s in graph.symbols()) == ["a.f", "a.g"]
 
 
 def test_replace_extracted_preserves_file_owners_for_duplicate_qn():

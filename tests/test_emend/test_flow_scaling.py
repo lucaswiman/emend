@@ -2,8 +2,11 @@
 
 Whole-project traces hold millions of occurrence events.  A join that walks
 all of them for each resolved call (or each container mutation) is quadratic
-and never finishes on a real codebase, so these tests count full scans of the
-event table rather than timing anything.
+and never finishes on a real codebase, so these tests read the engine's work
+counters (``PyFlowEngine.stats``) rather than timing anything: how often the
+linking passes walked the whole event table and how many rows they read, how
+many functions a control-path walker covered, and how often "can this
+function return?" was asked.
 """
 
 from pathlib import Path
@@ -21,42 +24,18 @@ from emend.checks.flow import (
 CALL_SITES = 40
 
 
-class _CountingEvents(dict):
-    """An event table that records how often it is walked end to end."""
+def _engines(monkeypatch: pytest.MonkeyPatch) -> list:
+    """Collect the engines the evaluator builds, to read their counters."""
+    built: list = []
+    build = flow._build_rust_flow_engine
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.scans = 0
+    def capture(*args, **kwargs):
+        engine = build(*args, **kwargs)
+        built.append(engine)
+        return engine
 
-    def items(self):
-        self.scans += 1
-        return super().items()
-
-    def values(self):
-        self.scans += 1
-        return super().values()
-
-    def keys(self):
-        self.scans += 1
-        return super().keys()
-
-    def __iter__(self):
-        self.scans += 1
-        return super().__iter__()
-
-
-def _count_scans(monkeypatch: pytest.MonkeyPatch, name: str) -> list[_CountingEvents]:
-    """Hand *name* a counting event table and return the tables it received."""
-    original = getattr(flow, name)
-    seen: list[_CountingEvents] = []
-
-    def counted(events, *args, **kwargs):
-        table = _CountingEvents(events)
-        seen.append(table)
-        return original(table, *args, **kwargs)
-
-    monkeypatch.setattr(flow, name, counted)
-    return seen
+    monkeypatch.setattr(flow, "_build_rust_flow_engine", capture)
+    return built
 
 
 def _config() -> CompiledFlowConfig:
@@ -70,59 +49,87 @@ def _config() -> CompiledFlowConfig:
 def test_cross_file_call_linking_scans_events_a_constant_number_of_times(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    (tmp_path / "lib.py").write_text(
-        "def helper(value):\n"
-        "    sink(value)\n"
-    )
-    calls = "".join(f"    helper({index})\n" for index in range(CALL_SITES))
-    (tmp_path / "app.py").write_text(
-        "from lib import helper\n"
-        "def run():\n"
-        f"{calls}"
-        "    helper(source())\n"
-    )
-    tables = _count_scans(monkeypatch, "_add_cross_file_calls")
+    engines = _engines(monkeypatch)
+    stats = {}
+    for call_sites in (CALL_SITES, 4 * CALL_SITES):
+        root = tmp_path / f"sites_{call_sites}"
+        root.mkdir()
+        (root / "lib.py").write_text(
+            "def helper(value):\n"
+            "    sink(value)\n"
+        )
+        calls = "".join(f"    helper({index})\n" for index in range(call_sites))
+        (root / "app.py").write_text(
+            "from lib import helper\n"
+            "def run():\n"
+            f"{calls}"
+            "    helper(source())\n"
+        )
 
-    violations = evaluate_flow_config(
-        _config(),
-        [str(tmp_path / "app.py"), str(tmp_path / "lib.py")],
-        language="python",
-        project_path=str(tmp_path),
-    )
+        violations = evaluate_flow_config(
+            _config(),
+            [str(root / "app.py"), str(root / "lib.py")],
+            language="python",
+            project_path=str(root),
+        )
 
-    assert [(violation.file_path, violation.line) for violation in violations] == [
-        (str(tmp_path / "lib.py"), 2),
-    ]
-    assert len(tables) == 1
-    assert tables[0].scans <= 4, (
-        f"{tables[0].scans} full event scans for {CALL_SITES + 1} call sites"
+        assert [(violation.file_path, violation.line) for violation in violations] == [
+            (str(root / "lib.py"), 2),
+        ]
+        stats[call_sites] = engines[-1].stats()
+
+    few, many = stats[CALL_SITES], stats[4 * CALL_SITES]
+    assert few["link_event_scans"] <= 4, (
+        f"{few['link_event_scans']} full event scans for {CALL_SITES + 1} call sites"
+    )
+    assert many["link_event_scans"] == few["link_event_scans"], (
+        "full event scans grew with the number of call sites"
+    )
+    # Four times the call sites is about four times the rows: reading sixteen
+    # times as many means some step still looks at every row for each call.
+    assert many["events"] > 3 * few["events"]
+    assert many["link_event_reads"] <= 6 * few["link_event_reads"], (
+        f"{few['link_event_reads']} -> {many['link_event_reads']} event rows read "
+        f"for {few['events']} -> {many['events']} rows"
     )
 
 
 def test_container_mutation_linking_scans_events_a_constant_number_of_times(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    appends = "".join(f"    items.append({index})\n" for index in range(CALL_SITES))
-    (tmp_path / "app.py").write_text(
-        "def run():\n"
-        "    items = []\n"
-        f"{appends}"
-        "    items.append(source())\n"
-        "    sink(items)\n"
-    )
-    tables = _count_scans(monkeypatch, "_add_container_mutations")
+    """Each append reaches every later read of the list, so the rows *read*
+    are inherently quadratic in the appends to one list.  Walks of the whole
+    table are not: there is a fixed number however many mutations there are."""
+    engines = _engines(monkeypatch)
+    stats = {}
+    for mutations in (CALL_SITES, 4 * CALL_SITES):
+        root = tmp_path / f"mutations_{mutations}"
+        root.mkdir()
+        appends = "".join(f"    items.append({index})\n" for index in range(mutations))
+        (root / "app.py").write_text(
+            "def run():\n"
+            "    items = []\n"
+            f"{appends}"
+            "    items.append(source())\n"
+            "    sink(items)\n"
+        )
 
-    violations = evaluate_flow_config(
-        _config(),
-        [str(tmp_path / "app.py")],
-        language="python",
-        project_path=str(tmp_path),
-    )
+        violations = evaluate_flow_config(
+            _config(),
+            [str(root / "app.py")],
+            language="python",
+            project_path=str(root),
+        )
 
-    assert [violation.line for violation in violations] == [CALL_SITES + 4]
-    assert len(tables) == 1
-    assert tables[0].scans <= 4, (
-        f"{tables[0].scans} full event scans for {CALL_SITES + 1} mutations"
+        assert [violation.line for violation in violations] == [mutations + 4]
+        stats[mutations] = engines[-1].stats()
+
+    few, many = stats[CALL_SITES], stats[4 * CALL_SITES]
+    assert 1 <= few["container_event_scans"] <= 4, (
+        f"{few['container_event_scans']} full event scans for {CALL_SITES + 1} mutations"
+    )
+    assert many["container_event_scans"] == few["container_event_scans"], (
+        "full event scans grew with the number of mutations"
     )
 
 
@@ -146,14 +153,7 @@ def test_control_path_walk_covers_only_functions_the_value_reaches(tmp_path, mon
     path = tmp_path / "app.py"
     path.write_text(source)
 
-    walked: list[int] = []
-    build = flow._component_value_path_walker
-
-    def counting(sanitizers, scopes, returns, values, control, events, *rest):
-        walked.append(len({event.func_id for event in events.values()}))
-        return build(sanitizers, scopes, returns, values, control, events, *rest)
-
-    monkeypatch.setattr(flow, "_component_value_path_walker", counting)
+    engines = _engines(monkeypatch)
     config = CompiledFlowConfig(
         sources=[FlowSource("source()", "value")],
         sinks=[FlowSink("sink($X)", "value", "unsafe")],
@@ -166,7 +166,7 @@ def test_control_path_walk_covers_only_functions_the_value_reaches(tmp_path, mon
 
     assert [row.line for row in found] == [chain * 3 + 8]
     # The value never leaves ``handler``; the chain it calls is not walked.
-    assert walked == [1]
+    assert engines[-1].stats()["walker_function_counts"] == [1]
 
 
 def test_a_call_into_an_unwalked_function_that_never_returns_ends_the_path(tmp_path):
@@ -231,15 +231,7 @@ def test_returns_normally_memoizes_diamond_call_graphs(tmp_path, monkeypatch):
     path = tmp_path / "diamond.py"
     path.write_text("".join(lines))
 
-    calls = 0
-    orig = flow._CallComponents._returns_normally
-
-    def counting(self, function, control_adjacency, active):
-        nonlocal calls
-        calls += 1
-        return orig(self, function, control_adjacency, active)
-
-    monkeypatch.setattr(flow._CallComponents, "_returns_normally", counting)
+    engines = _engines(monkeypatch)
     config = CompiledFlowConfig(
         sources=[FlowSource("source()", "value")],
         sinks=[FlowSink("sink($X)", "value", "unsafe")],
@@ -249,4 +241,5 @@ def test_returns_normally_memoizes_diamond_call_graphs(tmp_path, monkeypatch):
         config, [str(path)], interprocedural=True, project_path=str(tmp_path))
     assert found == []
     # Without memoization on recursive calls, a depth-18 diamond visits 2^19 nodes.
-    assert calls < depth * 4
+    calls = engines[-1].stats()["returns_normally_calls"]
+    assert 0 < calls < depth * 4

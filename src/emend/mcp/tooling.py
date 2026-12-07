@@ -275,7 +275,7 @@ _SECTION_SUMMARIES: dict[str, str] = {
     "patterns": "metavariables, expressions, statements, replacements",
     "commands": "grep, replace, edit, add, rm, refs, rename, mv, cp, graph, deadcode, lint, batch",
     "recipes": "common refactoring patterns and examples",
-    "facts": "CozoDB stored relations and example Datalog queries",
+    "facts": "FactGraph stored relations and example Datalog queries",
 }
 
 

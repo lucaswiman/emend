@@ -600,16 +600,16 @@ def query_symbol_index(
     limit: int = 0,
     language: str = "python",
 ) -> list[dict] | None:
-    """Query the fact_symbol relation for fast symbol lookup.
+    """Query the search_symbol table for fast symbol lookup.
 
-    Uses CozoDB facts.db when available, with SQLite parse.db fallback.
+    Uses the native SQLite facts.db when available, with venv and modmap fallbacks.
     Returns a list of dicts with symbol info, or None if the index
     is not available or not fresh.
     """
     from .project_iter import _find_project_root
     project_root = _find_project_root(project_path)
 
-    results = _query_symbol_index_cozo(
+    results = _query_symbol_index_facts(
         project_root,
         name_pattern=name_pattern,
         kind=kind,
@@ -648,7 +648,7 @@ def query_symbol_index(
     return results
 
 
-def _query_symbol_index_cozo(
+def _query_symbol_index_facts(
     project_root: str,
     *,
     name_pattern: str | None = None,
@@ -657,71 +657,26 @@ def _query_symbol_index_cozo(
     qualified_name: str | None = None,
     limit: int = 0,
 ) -> list[dict] | None:
-    """Query owner-managed completion metadata via CozoDB Datalog."""
+    """Query owner-managed completion metadata via the native SQLite fact store."""
     from emend.analysis_store import AnalysisStore
     graph = AnalysisStore.open(project_root).query_facts()
-    fdb = graph.client
 
     try:
-        # ``fp``, ``mqn`` and ``parent`` hold ids; ``*interned`` binds the text
-        # that the ordering and the prefix match need.
-        clauses = [
-            "*search_symbol[fp, mqn, name, qn, kind, line, end_line, depth, "
-            "parent, sig, returns, decs]"
-        ]
-        texts = ["*interned[fp, path]"]
-        params: dict = {}
-
-        if name_pattern:
-            if "*" in name_pattern or "?" in name_pattern:
-                # CozoDB doesn't have GLOB; use starts_with/ends_with/contains
-                # Convert simple patterns; for complex globs fall back to SQLite.
-                if name_pattern.endswith("*") and "*" not in name_pattern[:-1]:
-                    clauses.append("starts_with(name, $name_prefix)")
-                    params["name_prefix"] = name_pattern[:-1]
-                elif name_pattern.startswith("*") and "*" not in name_pattern[1:]:
-                    clauses.append("ends_with(name, $name_suffix)")
-                    params["name_suffix"] = name_pattern[1:]
-                else:
-                    return None  # Complex glob — fall back to SQLite
-            else:
-                clauses.append("name == $name")
-                params["name"] = name_pattern
-
-        if kind:
-            clauses.append("kind == $kind")
-            params["kind"] = kind
-
+        rel_fp: str | None = None
         if file_path:
-            # facts.db stores relative paths; convert absolute to relative.
             resolved = str(Path(file_path).resolve())
             try:
                 rel_fp = str(Path(resolved).relative_to(Path(project_root).resolve()))
             except ValueError:
                 rel_fp = resolved
-            clauses.append("fp == $file_path")
-            params["file_path"] = graph._id(rel_fp)
 
-        if qualified_name:
-            # Match qn, mqn, or mqn prefix
-            texts.append("*interned[mqn, module_name]")
-            texts.append(
-                "(qn == $qname or mqn == $qname_id or "
-                "starts_with(module_name, $qname_prefix))"
-            )
-            params["qname"] = qualified_name
-            params["qname_id"] = graph._id(qualified_name)
-            params["qname_prefix"] = qualified_name + "."
-
-        query = (
-            "?[name, qn, kind, path, line, end_line, depth, parent, sig, returns, decs] := "
-            + ", ".join(clauses + texts)
-            + "\n:order name, path, line"
+        rows = graph.search_symbols(
+            name_pattern=name_pattern,
+            kind=kind,
+            file_path=rel_fp,
+            qualified_name=qualified_name,
+            limit=limit,
         )
-        if limit > 0:
-            query += f"\n:limit {limit}"
-
-        result = fdb.run(query, params)
         abs_root = str(Path(project_root).resolve())
         return [
             {
@@ -737,12 +692,12 @@ def _query_symbol_index_cozo(
                 "returns": r[9],
                 "decorators": r[10].split(",") if r[10] else [],
             }
-            for r in result["rows"]
+            for r in rows
         ]
     except BUG_EXCEPTIONS:
         raise
     except Exception:
-        logger.debug("CozoDB query_symbol_index failed", exc_info=True)
+        logger.debug("FactDb query_symbol_index failed", exc_info=True)
         return None
 
 
@@ -855,7 +810,7 @@ def query_reference_index(
     ref_kind: str | None = None,
     language: str = "python",
 ) -> list[dict] | None:
-    """Query references via CozoDB Datalog.
+    """Query references via the native SQLite fact store.
 
     Returns a list of dicts with reference info, or None if the index
     is not available or not fresh.
@@ -882,7 +837,7 @@ def query_reference_index(
     except BUG_EXCEPTIONS:
         raise
     except Exception:
-        logger.debug("CozoDB query_reference_index failed", exc_info=True)
+        logger.debug("FactDb query_reference_index failed", exc_info=True)
         return None
 
 
@@ -890,7 +845,7 @@ def query_import_graph(
     project_path: str,
     imported_module: str,
 ) -> list[str] | None:
-    """Query for files importing a module via CozoDB Datalog.
+    """Query for files importing a module via the native SQLite fact store.
 
     Returns file paths, or None if index not available.
     """
@@ -900,19 +855,16 @@ def query_import_graph(
     graph = AnalysisStore.open(project_root).query_facts()
 
     try:
-        result = graph.client.run(
-            "?[fp] := *import[fp, mod, _, _, _], mod == $mod",
-            {"mod": imported_module},
-        )
+        rows = graph.files_importing_module(imported_module)
         abs_root = str(Path(project_root).resolve())
         return [
-            str(Path(abs_root) / r[0]) if not Path(r[0]).is_absolute() else r[0]
-            for r in result["rows"]
+            str(Path(abs_root) / r) if not Path(r).is_absolute() else r
+            for r in rows
         ]
     except BUG_EXCEPTIONS:
         raise
     except Exception:
-        logger.debug("CozoDB query_import_graph failed", exc_info=True)
+        logger.debug("FactDb query_import_graph failed", exc_info=True)
         return None
 
 
@@ -1338,34 +1290,33 @@ def _compute_duplicate_payloads(
         conn.close()
         return
 
-    resolvers = {}
-    for file_path, content, _hash in source_files:
-        extension = Path(file_path).suffix.lstrip(".")
-        if extension not in resolvers:
-            resolvers[extension] = _rust.PyScopeResolver(str(Path(project_root).resolve()), extension)
-        resolvers[extension].index_file(file_path, content)
-
-    from emend.duplicate import _build_duplicate_payload_for_cache
-
     # Rows written under another payload format can never be read again.
     conn.execute("DELETE FROM dup_cache WHERE version != ?", (DUP_VERSION,))
-    for file_path, content, content_hash in source_files:
-        if content_hash in cached_hashes:
-            continue
-        try:
-            payload = _build_duplicate_payload_for_cache(
-                file_path, content, resolvers[Path(file_path).suffix.lstrip(".")]
-            )
-            data = cache_codec.encode(payload)
-            conn.execute(
-                "INSERT OR REPLACE INTO dup_cache (hash, version, data) VALUES (?, ?, ?)",
-                (content_hash, DUP_VERSION, data),
-            )
-        except BUG_EXCEPTIONS:
-            raise
-        except Exception:
-            logger.debug("duplicate payload computation failed for %s", file_path, exc_info=True)
-            continue
+    missing = [
+        (file_path, content, content_hash)
+        for file_path, content, content_hash in source_files
+        if content_hash not in cached_hashes
+    ]
+    if missing:
+        payloads = _rust.build_duplicate_payloads_batch(
+            [(fp, content) for fp, content, _ in missing],
+            mode="all",
+        )
+        for file_path, _content, content_hash in missing:
+            payload = payloads.get(file_path)
+            if payload is None:
+                continue
+            try:
+                data = cache_codec.encode(payload)
+                conn.execute(
+                    "INSERT OR REPLACE INTO dup_cache (hash, version, data) VALUES (?, ?, ?)",
+                    (content_hash, DUP_VERSION, data),
+                )
+            except BUG_EXCEPTIONS:
+                raise
+            except Exception:
+                logger.debug("duplicate payload caching failed for %s", file_path, exc_info=True)
+                continue
 
     conn.commit()
     conn.close()

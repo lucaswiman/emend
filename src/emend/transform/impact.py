@@ -221,19 +221,14 @@ def _find_impact_via_fact_graph(
             if fp is None:
                 continue
             try:
-                result = fdb.run(
-                    "?[mqn] := *search_symbol[fp, mqn, name, local_qn, "
-                    "_, _, _, _, _, _, _, _], fp == $fp, name == $name, "
-                    "local_qn == $qn",
-                    {"fp": graph._id(fp), "name": name, "qn": qn},
-                )
+                mqns = graph.lookup_search_symbol_mqn(fp, qn, name)
             except Exception:
                 logger.debug(
                     "symbol lookup failed for %s", fp, exc_info=True,
                 )
                 continue
-            if result["rows"]:
-                mqn = result["rows"][0][0]
+            if mqns:
+                mqn = mqns[0]
                 identity = (graph.namespace_for_file(fp), mqn)
                 changed_mqns.add(identity)
                 mqn_to_sel[identity] = sel_str
@@ -254,48 +249,8 @@ def _find_impact_via_fact_graph(
             edges=[],
         )
 
-    # Build a depth-bounded reverse closure over the canonical call relation.
-    rules = ["changed[ns, x] <- $changed\n"]
-
-    rules.append(
-        'call_edge[ns, caller_mqn, callee_mqn] := '
-        '*call[caller_mqn, callee_mqn, fp, _, _, _, _], *file_namespace[fp, ns]\n'
-    )
-
-    # Depth-bounded transitive reverse-caller closure
-    rules.append(
-        "layer_0[ns, caller] := call_edge[ns, caller, callee], changed[ns, callee]\n"
-    )
-    for i in range(1, max_depth):
-        rules.append(
-            f"layer_{i}[ns, caller] := call_edge[ns, caller, mid], layer_{i - 1}[ns, mid]\n"
-        )
-    for i in range(max_depth):
-        rules.append(f"impacted[ns, x] := layer_{i}[ns, x]\n")
-
-    # Edges: witness pairs
-    rules.append(
-        "edge[ns, caller, callee] := impacted[ns, caller], call_edge[ns, caller, callee], changed[ns, callee]\n"
-    )
-    if max_depth > 1:
-        for i in range(1, max_depth):
-            rules.append(
-                f"edge[ns, caller, mid] := layer_{i}[ns, caller], call_edge[ns, caller, mid], layer_{i - 1}[ns, mid]\n"
-            )
-
-    # Return impacted symbols with file paths for selector construction
-    rules.append(
-        "?[ns, caller_mqn, caller_fp, caller_name, callee_mqn] := "
-        "edge[ns, caller_mqn, callee_mqn], not changed[ns, caller_mqn], "
-        "*search_symbol[caller_fp, caller_mqn, _, caller_name, _, _, _, _, _, _, _, _], "
-        "*file_namespace[caller_fp, ns]"
-    )
-
     try:
-        # The call relation holds names as ids.
-        result = fdb.run("".join(rules), {"changed": [
-            [namespace, graph._id(mqn)] for namespace, mqn in sorted(changed_mqns)
-        ]})
+        rows = graph.impact_with_selectors(sorted(changed_mqns), max_depth)
     except Exception:
         logger.debug("facts.db impact query failed", exc_info=True)
         return None
@@ -308,9 +263,9 @@ def _find_impact_via_fact_graph(
     abs_root = str(Path(proj_root).resolve())
     # Complete the projection before rendering any edge: row ordering is not
     # graph traversal ordering, and both endpoints must use selector identities.
-    for ns, mqn, fp, local_name, _ in result["rows"]:
+    for ns, mqn, fp, local_name, _ in rows:
         mqn_to_sel.setdefault((ns, mqn), f"{Path(abs_root) / fp}::{local_name}")
-    for ns, caller_mqn, caller_fp, caller_name, callee_mqn in result["rows"]:
+    for ns, caller_mqn, caller_fp, caller_name, callee_mqn in rows:
         caller_sel = mqn_to_sel[ns, caller_mqn]
         callee_sel = mqn_to_sel.get((ns, callee_mqn), callee_mqn)
 

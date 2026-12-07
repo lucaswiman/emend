@@ -1,3 +1,21 @@
+// Reference grammar for extended selectors.
+//
+// This file documents the language accepted by the hand-written parser in
+// rust/src/syntax.rs (`parse_extended_selector`).  It is not loaded at
+// runtime, but it is valid Lark (LALR with the contextual lexer; load it with
+// `regex=True`, because TYPE_FILTER uses a recursive group) and must be kept
+// in step with that parser.
+//
+// Two rules apply before the grammar does:
+//
+//   * A selector that contains "::" is always an explicit_selector.
+//   * Without "::", `PATH:LINE` and `PATH:START-END` are line selectors.  LINE,
+//     START and END are ASCII digits, the file part is everything before the
+//     last ":", and one trailing newline is allowed.  Anything else without
+//     "::" is a dotted_selector.
+//
+// Line numbers and INT accessors must fit in a signed 64-bit integer.
+
 start: selector
 
 selector: explicit_selector | dotted_selector
@@ -9,18 +27,25 @@ file_path: PATH
 symbol_path: symbol_segment ("." symbol_segment)*
 symbol_segment: WILDCARD | IDENTIFIER
 type_filter: TYPE_FILTER
+// The bracket group directly after "[" COMPONENT_NAME "]" is always the
+// accessor, even when it spells a component name: `f[params][body]` is the
+// parameter named `body`.  A bracket group after the accessor (or after the
+// pseudo-class) starts the next component, so `f[params][body][0]` is an
+// error.  Only the first component of a selector is used.
 component: "[" COMPONENT_NAME "]" accessor? pseudo_class?
 accessor: "[" (IDENTIFIER | INT) "]"
 pseudo_class: PSEUDO_CLASS
 
 COMPONENT_NAME: "params" | "returns" | "decorators" | "bases" | "body" | "imports"
 DOUBLE_COLON: "::"
-PATH: /[^:\[\s]+/
+PATH: /[^:\[ \t\f\r\n]+/
 WILDCARD: "*" | /[a-zA-Z_*][a-zA-Z0-9_*]*/
 IDENTIFIER: /[a-zA-Z_][a-zA-Z0-9_]*/
-INT: /-?\d+/
+INT: /-?[0-9]+/
 PSEUDO_CLASS: /:KEYWORD_ONLY|:POSITIONAL_ONLY|:POSITIONAL_OR_KEYWORD/
-TYPE_FILTER: /:(?:returns|type)\[(?:[^\[\]]*(?:\[[^\[\]]*\])?)*\]/
+// `:returns[...]` or `:type[...]`.  Brackets inside nest to any depth and must
+// balance; `(?&type_args)` recurses into the group named `type_args`.
+TYPE_FILTER: /:(?:returns|type)(?P<type_args>\[(?:[^\[\]]|(?&type_args))*\])/
 
 %declare _LITERALS_ALLOWED_TO_COLLIDE
 

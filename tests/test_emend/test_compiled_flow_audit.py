@@ -269,18 +269,18 @@ def test_type_filtered_rules_remain_isolated(tmp_path, request):
 
 
 def test_repeated_rules_share_pattern_matches_within_one_query(tmp_path, monkeypatch):
-    import emend.checks.flow as flow
+    from emend import emend_core
 
     path = tmp_path / "app.py"
     path.write_text("def f():\n    x = source()\n    sink(x)\n")
-    calls = []
-    original = flow._pattern_spans
+    compiled_batches = []
+    original = emend_core.find_multi_pattern_spans_in_files
 
-    def counted(pattern, files, language):
-        calls.append(pattern)
-        return original(pattern, files, language)
+    def counted(file_contents, pattern_irs, extension="py"):
+        compiled_batches.append(len(pattern_irs))
+        return original(file_contents, pattern_irs, extension=extension)
 
-    monkeypatch.setattr(flow, "_pattern_spans", counted)
+    monkeypatch.setattr(emend_core, "find_multi_pattern_spans_in_files", counted)
     config = CompiledFlowConfig(
         sources=[FlowSource("source()", "value", rule_id=rule_id)
                  for rule_id in ("a", "b")],
@@ -288,7 +288,8 @@ def test_repeated_rules_share_pattern_matches_within_one_query(tmp_path, monkeyp
                for rule_id in ("a", "b")],
     )
     assert len(evaluate_flow_config(config, [str(path)], project_path=str(tmp_path))) == 2
-    assert calls == ["source()", "sink($X)"]
+    # Both rules share the two unique patterns in a single multi-pattern pass.
+    assert compiled_batches == [2]
 
 
 @pytest.mark.parametrize("extension", ["py", "ts"])

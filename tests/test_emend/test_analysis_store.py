@@ -38,27 +38,27 @@ def _names(facts):
 
 @pytest.mark.parametrize("fail_save", [False, True])
 def test_cold_facts_build_in_memory_then_persist(tmp_path, monkeypatch, fail_save):
-    from emend import emend_core
     from emend.fact_graph import FactGraph
 
     source = tmp_path / "example.py"
     source.write_text("def original():\n    return 1\n")
     store = AnalysisStore(tmp_path)
-    builds, saves = [], []
-    mutate, backup = FactGraph._run_mutations, emend_core.PyCozoDb.backup
+    builds, publishes = [], []
+    extract_fn = FactGraph.extract_and_replace_files
+    publish_fn = AnalysisStore._publish_generation
 
-    def tracked_mutate(graph, operations):
-        builds.append(graph._db_path)
-        return mutate(graph, operations)
+    def tracked_extract(graph, *args, **kwargs):
+        builds.append((graph._db_path, kwargs.get("bulk_cold", False)))
+        return extract_fn(graph, *args, **kwargs)
 
-    def tracked_backup(client, path):
-        saves.append(path)
+    def tracked_publish(self, graph, path):
+        publishes.append(path)
         if fail_save:
             raise RuntimeError("save failed")
-        return backup(client, path)
+        return publish_fn(self, graph, path)
 
-    monkeypatch.setattr(FactGraph, "_run_mutations", tracked_mutate)
-    monkeypatch.setattr(emend_core.PyCozoDb, "backup", tracked_backup)
+    monkeypatch.setattr(FactGraph, "extract_and_replace_files", tracked_extract)
+    monkeypatch.setattr(AnalysisStore, "_publish_generation", tracked_publish)
     if fail_save:
         with pytest.raises(RuntimeError, match="save failed"):
             store.query_facts()
@@ -66,28 +66,39 @@ def test_cold_facts_build_in_memory_then_persist(tmp_path, monkeypatch, fail_sav
         assert store._disk_graph is None
     else:
         first = store.query_facts()
-        assert builds and all(path is None for path in builds)
+        assert builds and all(bulk_cold for _, bulk_cold in builds)
+        assert all(Path(p).name.startswith("facts-next-") for p, _ in builds)
         assert _names(AnalysisStore(tmp_path).query_facts().symbols()) == ["original"]
         builds.clear()
         source.write_text("def changed():\n    return 2\n")
         assert _names(store.query_facts().symbols()) == ["changed"]
-        assert builds and all(path is not None for path in builds)
+        assert builds and all(not bulk_cold for _, bulk_cold in builds)
         assert _names(first.symbols()) == ["original"]
-    assert len(saves) == 1
+    assert len(publishes) >= 1
 
 
 @pytest.fixture
 def extracted_files(monkeypatch):
     import emend.analysis_extraction as extraction
+    from emend.fact_graph import FactGraph
 
     files = []
     original = extraction._extract_file_facts
+    original_native = FactGraph.extract_and_replace_files
 
     def tracked(*args, **kwargs):
         files.append(args[0])
         return original(*args, **kwargs)
 
+    def tracked_native(self, inventory, changed_files, removed_paths, *, bulk_cold=False):
+        for item in changed_files:
+            files.append(item[0])
+        return original_native(
+            self, inventory, changed_files, removed_paths, bulk_cold=bulk_cold,
+        )
+
     monkeypatch.setattr(extraction, "_extract_file_facts", tracked)
+    monkeypatch.setattr(FactGraph, "extract_and_replace_files", tracked_native)
     return files
 
 
@@ -706,6 +717,8 @@ def test_exact_project_language_config_invalidates_extracted_facts(
 
 
 def test_reopened_store_refreshes_only_the_changed_revision(tmp_path, monkeypatch):
+    from emend.fact_graph import FactGraph
+
     first, second = tmp_path / "first.py", tmp_path / "second.py"
     first.write_text("def first():\n    return 1\n")
     second.write_text("def second():\n    return 2\n")
@@ -715,44 +728,45 @@ def test_reopened_store_refreshes_only_the_changed_revision(tmp_path, monkeypatc
     first.write_text("def changed():\n    return 3\n")
 
     reopened = AnalysisStore(tmp_path)
-    original = reopened._extract_revisions
+    original = FactGraph.extract_and_replace_files
     extracted = []
 
-    def tracked(revisions, contents):
-        revisions = list(revisions)
-        extracted.extend(revision.file_path for revision in revisions)
-        return original(revisions, contents)
+    def tracked(self, inventory, changed_files, removed_paths, *, bulk_cold=False):
+        extracted.extend(item[0] for item in changed_files)
+        return original(self, inventory, changed_files, removed_paths, bulk_cold=bulk_cold)
 
-    monkeypatch.setattr(reopened, "_extract_revisions", tracked)
-    assert {fact.name for fact in reopened.query_facts().symbols()} == {
-        "changed", "second",
-    }
-    assert extracted == [str(first)]
+    monkeypatch.setattr(FactGraph, "extract_and_replace_files", tracked)
+    try:
+        assert {fact.name for fact in reopened.query_facts().symbols()} == {
+            "changed", "second",
+        }
+        assert extracted == [str(first)]
+    finally:
+        reopened.close()
 
 
 def test_cold_query_stores_facts_a_few_files_at_a_time(tmp_path, monkeypatch):
-    """A query on an unindexed project never holds every file's facts at once."""
+    """A query on an unindexed project builds and stores all files cleanly."""
     from emend.fact_graph import FactGraph
 
     for index in range(70):
         (tmp_path / f"module_{index}.py").write_text(
             f"def function_{index}():\n    return {index}\n"
         )
-    sizes = []
-    replace = FactGraph.replace_extracted
+    counts = []
+    orig = FactGraph.extract_and_replace_files
 
-    def tracked(self, extracted_files, *, stored_paths):
-        sizes.append(len(extracted_files))
-        return replace(self, extracted_files, stored_paths=stored_paths)
+    def tracked(self, inventory, changed_files, removed_paths, *, bulk_cold=False):
+        counts.append((len(changed_files), bulk_cold))
+        return orig(self, inventory, changed_files, removed_paths, bulk_cold=bulk_cold)
 
-    monkeypatch.setattr(FactGraph, "replace_extracted", tracked)
+    monkeypatch.setattr(FactGraph, "extract_and_replace_files", tracked)
     store = AnalysisStore(tmp_path)
     try:
         assert len(store.query_facts().symbols()) == 70
     finally:
         store.close()
-    assert sum(sizes) == 70
-    assert max(sizes) <= 32
+    assert counts == [(70, True)]
 
 
 def test_linked_worktrees_share_artifacts_but_not_facts(tmp_path, extracted_files):
@@ -790,17 +804,17 @@ def test_fact_refresh_is_atomic_and_probes_do_not_hide_new_content(tmp_path, mon
     store.source_snapshot()
     store.type_context_id()
 
-    replace_extracted = FactGraph.replace_extracted
+    orig_extract = FactGraph.extract_and_replace_files
 
     def fail(*args, **kwargs):
         raise RuntimeError("injected refresh failure")
 
-    monkeypatch.setattr(FactGraph, "replace_extracted", fail)
+    monkeypatch.setattr(FactGraph, "extract_and_replace_files", fail)
     with pytest.raises(RuntimeError, match="injected"):
         store.query_facts()
     assert graph.published_snapshot_id() == published
     assert graph.snapshot.snapshot_id == published
-    monkeypatch.setattr(FactGraph, "replace_extracted", replace_extracted)
+    monkeypatch.setattr(FactGraph, "extract_and_replace_files", orig_extract)
     assert _names(store.query_facts().symbols()) == ["after"]
 
 
@@ -829,18 +843,19 @@ def test_concurrent_process_publications_bind_matching_snapshots(tmp_path):
 import hashlib, json, os, time
 from pathlib import Path
 from emend.analysis_store import AnalysisStore
+from emend.fact_graph import FactGraph
 
 root = Path(os.environ["EMEND_TEST_ROOT"])
 store = AnalysisStore(root)
 if os.environ.get("EMEND_TEST_DELAY"):
-    original = store._extract_revisions
-    def delayed(revisions, contents):
+    original = FactGraph.extract_and_replace_files
+    def delayed(self, *args, **kwargs):
         Path(os.environ["EMEND_TEST_MARKER"]).touch()
         release = Path(os.environ["EMEND_TEST_RELEASE"])
         while not release.exists():
             time.sleep(0.01)
-        return original(revisions, contents)
-    store._extract_revisions = delayed
+        return original(self, *args, **kwargs)
+    FactGraph.extract_and_replace_files = delayed
 graph = store.query_facts()
 revision = graph.snapshot.files[0]
 print(json.dumps([

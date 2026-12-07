@@ -52,7 +52,8 @@ The Python layer provides the user-facing CLI and orchestrates complex
 refactoring workflows:
 
 - **CLI Entry Point** — command definitions and argument parsing using `Typer`.
-- **Query Parsing** — Lark grammars for the selector and pattern languages.
+- **Query Parsing** — thin wrappers over the Rust parsers for the selector and
+  pattern languages (``rust/src/syntax.rs``).
 - **Transform Orchestration** — higher-level refactoring logic (e.g., ``move``,
   ``copy-to``) that combines primitives like symbol extraction and byte-range
   edits.
@@ -234,7 +235,7 @@ fallback for incomplete patterns and the members it offers for dotted
 completion read the fact graph as last published (``AnalysisStore.published_facts()``),
 without scanning the project; a reindex brings the facts up to date.  Looking
 names up by fragment searches the fact graph's name dictionary in memory, in
-the Rust bridge (``PyCozoDb.texts_containing``).  The first such lookup on a
+the Rust bridge (``PyFactDb.referenced_names_containing``).  The first such lookup on a
 database reads the whole dictionary.
 
 How caches are populated
@@ -371,9 +372,11 @@ same worktree cache.
 Selector grammar
 ----------------
 
-Selectors are parsed by a `Lark <https://github.com/lark-parser/lark>`_ grammar
-(``grammars/selector.lark``) into ``ExtendedSelector`` dataclasses.  The grammar
-handles:
+Selectors are parsed by a hand-written recursive-descent parser in the Rust
+extension (``rust/src/syntax.rs``) into ``ExtendedSelector`` dataclasses.
+``grammars/selector.lark`` is the reference grammar for that parser, written in
+`Lark <https://github.com/lark-parser/lark>`_ notation; Lark itself is not a
+dependency.  The grammar handles:
 
 - dotted symbol paths with wildcard segments (``Class.*``, ``Test*``)
 - component accessors (``[params]``, ``[returns]``, ``[decorators]``, ``[bases]``,
@@ -386,8 +389,9 @@ handles:
 Pattern grammar
 ---------------
 
-Patterns are parsed by a second Lark grammar (``grammars/pattern.lark``) into
-``Pattern`` dataclasses containing ``MetaVar`` objects.
+Patterns are parsed by a second parser in ``rust/src/syntax.rs`` (reference
+grammar: ``grammars/pattern.lark``) into ``Pattern`` dataclasses containing
+``MetaVar`` objects.
 ``compile_pattern_to_rust_ir()`` translates a ``Pattern`` into a JSON IR
 consumed by the Rust structural matcher engine, which performs matching directly
 on the Tree-sitter AST.

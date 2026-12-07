@@ -3,9 +3,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
 
+#[cfg(feature = "python")]
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use crate::cfg::{self, FunctionCfg};
@@ -15,7 +19,7 @@ use crate::symbols::{self, RustSymbol};
 const MODULE_LEVEL_FUNC: &str = "<module>";
 const MODULE_LEVEL_BLOCK: i64 = 0;
 
-enum Cell {
+pub(crate) enum Cell {
     String(String),
     Int(i64),
     Bool(bool),
@@ -50,7 +54,9 @@ impl From<bool> for Cell {
     }
 }
 
+#[cfg(feature = "python")]
 impl Cell {
+    #[cfg(feature = "python")]
     fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(match self {
             Cell::String(value) => value.into_pyobject(py)?.into_any().unbind(),
@@ -61,7 +67,7 @@ impl Cell {
     }
 }
 
-type Relations = BTreeMap<&'static str, Vec<Vec<Cell>>>;
+pub(crate) type Relations = BTreeMap<&'static str, Vec<Vec<Cell>>>;
 
 macro_rules! row {
     ($($value:expr),* $(,)?) => {
@@ -69,14 +75,14 @@ macro_rules! row {
     };
 }
 
-struct FactBatch {
-    rows: Relations,
-    qnames: Vec<String>,
+pub(crate) struct FactBatch {
+    pub(crate) rows: Relations,
+    pub(crate) qnames: Vec<String>,
     /// The editor's symbol search rows for this file.  They are not a fact
     /// relation, but they come from the same parse and symbol tree.
-    search_symbols: Vec<Vec<Option<Cell>>>,
+    pub(crate) search_symbols: Vec<Vec<Option<Cell>>>,
     /// Every name the file mentions, for the rename pre-filter.
-    search_qnames: Vec<String>,
+    pub(crate) search_qnames: Vec<String>,
 }
 
 impl FactBatch {
@@ -119,6 +125,7 @@ impl FactBatch {
         self.rows.get_mut(name).expect("all relations initialized")
     }
 
+    #[cfg(feature = "python")]
     fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let result = PyDict::new(py);
         let rows = PyDict::new(py);
@@ -172,7 +179,7 @@ struct BlockRange {
     has_content: bool,
 }
 
-fn normalize_qn(qn: &str) -> String {
+pub(crate) fn normalize_qn(qn: &str) -> String {
     let mut normalized = qn
         .replace(['\'', '"'], "")
         .replace("::", ".")
@@ -509,22 +516,51 @@ fn resolve_cfg_func_qn(cfg: &FunctionCfg, symbols: &[SymbolRow], module_name: &s
         .unwrap_or_else(|| format!("{module_name}.{}", cfg.func_name))
 }
 
-fn containing_block(ranges: &[BlockRange], byte_offset: usize) -> (String, i64) {
-    let mut best: Option<&BlockRange> = None;
-    for range in ranges.iter().rev().filter(|range| range.has_content) {
-        if range.start_byte <= byte_offset && byte_offset < range.end_byte {
-            let span = range.end_byte.saturating_sub(range.start_byte);
-            if best.is_none_or(|current| {
-                span < current.end_byte.saturating_sub(current.start_byte)
-            }) {
-                best = Some(range);
+struct BlockByteIndex<'a> {
+    /// Content-bearing blocks sorted by `(start_byte, Reverse(end_byte))`.
+    entries: Vec<&'a BlockRange>,
+    /// Prefix maximum of `end_byte` so binary search + early exit is exact.
+    prefix_max_end: Vec<usize>,
+}
+
+impl<'a> BlockByteIndex<'a> {
+    fn new(ranges: &'a [BlockRange]) -> Self {
+        let mut entries: Vec<&'a BlockRange> = ranges.iter().filter(|r| r.has_content).collect();
+        entries.sort_by_key(|r| (r.start_byte, Reverse(r.end_byte)));
+        let mut prefix_max_end = Vec::with_capacity(entries.len());
+        let mut max_end = 0usize;
+        for r in &entries {
+            if r.end_byte > max_end {
+                max_end = r.end_byte;
+            }
+            prefix_max_end.push(max_end);
+        }
+        Self { entries, prefix_max_end }
+    }
+
+    fn containing_block(&self, byte_offset: usize) -> (String, i64) {
+        // First index with start_byte > byte_offset.
+        let upper = self.entries.partition_point(|r| r.start_byte <= byte_offset);
+        let mut best: Option<&BlockRange> = None;
+        let mut best_span = usize::MAX;
+        for idx in (0..upper).rev() {
+            if self.prefix_max_end[idx] <= byte_offset {
+                break;
+            }
+            let range = self.entries[idx];
+            if byte_offset < range.end_byte {
+                let span = range.end_byte.saturating_sub(range.start_byte);
+                if span < best_span {
+                    best = Some(range);
+                    best_span = span;
+                }
             }
         }
+        best.map_or_else(
+            || (String::new(), -1),
+            |range| (range.func_qn.clone(), range.block_id as i64),
+        )
     }
-    best.map_or_else(
-        || (String::new(), -1),
-        |range| (range.func_qn.clone(), range.block_id as i64),
-    )
 }
 
 fn add_cfg_rows(
@@ -656,13 +692,14 @@ fn add_local_reference_rows(
 ) {
     let mut module_defs: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     let mut module_uses: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let block_index = BlockByteIndex::new(block_ranges);
 
     for reference in references {
         let target = normalize_qn(&reference.qn.name);
         let line = reference.line;
         let col = reference.column;
         let kind = reference.kind.as_str();
-        let (func_qn, block_id) = containing_block(block_ranges, reference.byte_offset);
+        let (func_qn, block_id) = block_index.containing_block(reference.byte_offset);
         let target_kind = if reference.import_binding_id.is_some() {
             "import"
         } else if !reference.resolved {
@@ -728,8 +765,23 @@ fn add_local_reference_rows(
     }
 }
 
-fn load_config(ext: &str, language: &str, config_toml: &str) -> Result<LanguageConfig, String> {
-    let config = LanguageConfig::from_toml(config_toml)?;
+static CONFIG_CACHE: OnceLock<RwLock<HashMap<String, Arc<LanguageConfig>>>> = OnceLock::new();
+
+fn load_config(ext: &str, language: &str, config_toml: &str) -> Result<Arc<LanguageConfig>, String> {
+    let cache = CONFIG_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let cached = {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(config_toml).cloned()
+    };
+    let config = match cached {
+        Some(cfg) => cfg,
+        None => {
+            let parsed = Arc::new(LanguageConfig::from_toml(config_toml)?);
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(config_toml.to_owned(), Arc::clone(&parsed));
+            parsed
+        }
+    };
     if config.language.name != language
         && !(config.language.name == "typescript" && language == "javascript")
     {
@@ -750,7 +802,7 @@ fn load_config(ext: &str, language: &str, config_toml: &str) -> Result<LanguageC
 /// (`./helpers`) is named against.  Without them it would be named after the
 /// directories of this machine.
 #[allow(clippy::too_many_arguments)]
-fn extract_batch(
+pub(crate) fn extract_batch(
     source: &str,
     ext: &str,
     abs_path: &str,
@@ -765,7 +817,7 @@ fn extract_batch(
     let tree = crate::pattern::parse_for_config(source, ext, &config)?
         .ok_or_else(|| format!("failed to parse {abs_path}"))?;
     let resolver = ScopeResolver::new_with_module_root(
-        config.clone(),
+        (*config).clone(),
         PathBuf::from(project_root),
         PathBuf::from(module_root),
         None,
@@ -869,6 +921,7 @@ fn extract_batch(
 }
 
 /// Parse and extract one exact source revision into canonical relation rows.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, ext, abs_path, rel_path, module_name, language, config_toml, project_root, module_root))]
 #[allow(clippy::too_many_arguments)]
@@ -910,6 +963,7 @@ pub fn extract_file_fact_rows(
 
 /// Extract explicit module export names with the same parser and project
 /// configuration used by whole-file fact extraction.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, ext, language, config_toml))]
 pub fn extract_exported_names(

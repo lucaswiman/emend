@@ -187,6 +187,46 @@ def test_flow_blob_codec_round_trips_and_rejects_foreign_bytes():
             emend_core.decode_flow_edges(garbage)
 
 
+def test_flow_blob_declared_size_is_not_trusted():
+    """A stored row cannot make the decoder reserve memory it has no data for.
+
+    Cache databases are untrusted input.  LZ4 output is at most 255 times its
+    input, so a few bytes that declare gigabytes are refused before a buffer
+    of the declared size exists.
+    """
+    import subprocess
+    import sys
+
+    resource = pytest.importorskip("resource")
+    del resource
+    script = (
+        "import resource, sys\n"
+        "from emend import emend_core\n"
+        "blob = b'\\x02' + (2**32 - 1).to_bytes(4, 'little')\n"
+        "for decode in (emend_core.decode_flow_events, emend_core.decode_flow_edges):\n"
+        "    try:\n"
+        "        decode(blob)\n"
+        "    except ValueError:\n"
+        "        continue\n"
+        "    sys.exit('a blob that declares 4 GiB for no data was accepted')\n"
+        "peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+        "print(peak if sys.platform == 'darwin' else peak * 1024)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120,
+    )
+    assert done.returncode == 0, done.stderr or done.stdout
+    assert int(done.stdout) < 1 << 30, f"peak memory {int(done.stdout) >> 20} MiB"
+
+    # An honest blob at the highest ratio LZ4 reaches still decodes.
+    events = [
+        (index, "f@0", "f", 0, "use", "x", None, 0, 0, 1, 1, 0, 1, 1, 0, None, None, None, "x")
+        for index in range(50_000)
+    ]
+    payload = emend_core.encode_flow_facts(events, [])
+    assert len(emend_core.decode_flow_events(payload)) == len(events)
+
+
 def test_flow_blob_is_much_smaller_than_its_rows():
     source = "def run(items):\n" + "".join(
         f"    value_{index} = transform(items[{index}], scale={index})\n"
@@ -210,3 +250,17 @@ def test_flow_blob_is_much_smaller_than_its_rows():
     assert len(events) > 1000
     # One byte-oriented database row per event was over 300 bytes.
     assert len(payload) < 12 * (len(events) + len(edges))
+
+
+def test_corrupt_zlib_bomb_blob_is_rejected():
+    """A crafted zlib-format flow blob expanding beyond the cap raises ValueError."""
+    import zlib
+
+    # 300 MiB of zeros compresses to ~300 KiB of zlib data, exceeding the 256 MiB cap.
+    compressor = zlib.compressobj(level=9)
+    chunk = b"\x00" * (1024 * 1024)
+    parts = [compressor.compress(chunk) for _ in range(300)]
+    parts.append(compressor.flush())
+    bomb = b"\x01" + b"".join(parts)
+    with pytest.raises(ValueError, match="not readable"):
+        emend_core.decode_flow_events(bomb)

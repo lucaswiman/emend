@@ -261,54 +261,16 @@ def _string_literal_filter(
             or (exclude_test_references and _is_test_file(path))
         }
 
-    def _collect_string_literals(source: str, path: str) -> list[str]:
-        """Return the inner text of every string literal in *source*.
+    from emend import emend_core as _rust
 
-        Uses tree-sitter via ``emend_core.collect_string_literals``.  On any
-        failure (missing extension, unparseable file) returns an empty list
-        so that dead-code analysis never crashes on a bad file; such a file
-        simply contributes no string-literal references.
-        """
-        try:
-            from emend import emend_core as _rust  # type: ignore[attr-defined]
-            ext = Path(path).suffix.lstrip(".") or "py"
-            literals = _rust.collect_string_literals(source, ext)
-        except Exception:
-            logger.debug(
-                "string-literal collection failed for %s", path, exc_info=True,
-            )
-            return []
-        # Each tuple is
-        # (start_byte, end_byte, start_line, start_col, end_line, end_col, content)
-        return [lit[6] for lit in literals]
-
-    # Cache of resolved-path -> concatenated string-literal text. We only
-    # populate entries for files that contain at least one candidate name as
-    # a raw substring (cheap prefilter) and then extract the string literals.
-    file_str_cache: dict[str, str] = {}
-    for _fp in source_files:
-        _r = str(Path(_fp).resolve())
-        if _r in excluded_files:
-            continue
-        try:
-            _content = Path(_fp).read_text(errors="replace")
-        except OSError:
-            continue
-        # Cheap prefilter: skip files that don't mention any candidate name.
-        if not any(n in _content for n in str_names):
-            continue
-        literals = _collect_string_literals(_content, _fp)
-        if literals:
-            file_str_cache[_r] = "\n".join(literals)
-
-    # Concatenate all collected literal text into one project-wide blob and
-    # scan it once per unique candidate name. Joining on "\n" prevents a name
-    # from matching across a file boundary (identifiers contain no newline), so
-    # this preserves the per-file substring semantics exactly. A name counts as
-    # referenced if it appears inside a string literal in any scanned file
-    # (including its own — e.g. a registry dict key or its own docstring).
-    project_str_blob = "\n".join(file_str_cache.values())
-    referenced_names = {n for n in str_names if n in project_str_blob}
+    scan_files = [
+        str(_fp)
+        for _fp in source_files
+        if str(Path(_fp).resolve()) not in excluded_files
+    ]
+    referenced_names = set(
+        _rust.find_names_in_string_literals(scan_files, list(str_names))
+    )
 
     return [d for d in candidates if d.name not in referenced_names]
 
@@ -1197,7 +1159,7 @@ def find_dead_code(
     query_options = {}
     first_pass = {}
     raw_dead, raw_unreachable = [], []
-    for (namespace,) in graph.client.run("?[ns] := *file_namespace[_, ns]")["rows"]:
+    for namespace in graph.namespaces():
         query_options[namespace] = dict(
             **_project_entry_point_options(
                 graph, project_root_resolved, entry_point_decorators, entry_point_names,
@@ -1212,9 +1174,7 @@ def find_dead_code(
         first_pass[namespace] = dead
         raw_dead.extend(dead)
         raw_unreachable.extend(unreachable)
-    local_names = {(fp, qn): local for fp, qn, local in graph.client.run(
-        "?[fp, mqn, local_qn] := *search_symbol[fp, mqn, _, local_qn, _, _, _, _, _, _, _, _]"
-    )["rows"]}
+    local_names = {(fp, qn): local for fp, qn, local in graph.all_search_symbol_local_names()}
 
     # Build a language-plugin-backed cache for noqa checking.  This keeps
     # dead-code suppression aligned with lint and avoids treating arbitrary
@@ -1481,7 +1441,7 @@ def safe_delete(
     """Delete a symbol and optionally cascade to newly-dead dependents.
 
     Without ``--cascade``, removes the target symbol only.  With cascade,
-    uses CozoDB Datalog queries on the persisted ``facts.db`` to
+    uses native Rust graph queries on the persisted ``facts.db`` to
     iteratively identify symbols that become dead after the deletion
     (i.e. symbols whose *only* remaining callers are in the delete set)
     and includes them in the plan.
@@ -1528,7 +1488,7 @@ def safe_delete(
         "reason": "target of delete",
     })
     if cascade:
-        # Compute cascade via CozoDB queries on the persisted facts.db.
+        # Compute cascade via native graph queries on the persisted facts.db.
         # Iteratively finds callees of deleted symbols, then checks
         # whether each callee has references outside the delete set.
         store = AnalysisStore.open(scan_root)
@@ -1538,15 +1498,13 @@ def safe_delete(
         if fdb is not None:
             # Resolve the selected symbol through the graph's canonical projection;
             # leaf names are not identities (methods can shadow module functions).
-            rows = fdb.run(
-                "?[mqn] := *search_symbol[fp, mqn, _, local_qn, _, _, _, _, _, _, _, _], "
-                "fp == $fp, local_qn == $qn",
-                {"fp": graph._id(str(Path(file_path).relative_to(store.project_root))),
-                 "qn": ".".join(selector.symbol_path)},
-            )["rows"]
+            rows = graph.lookup_search_symbol_mqn(
+                str(Path(file_path).relative_to(store.project_root)),
+                ".".join(selector.symbol_path),
+            )
             if len(rows) != 1:
                 raise ValueError(f"Cannot resolve unique cascade identity for {selector_str}")
-            delete_qns.add(rows[0][0])
+            delete_qns.add(rows[0])
             graph.require_unambiguous_symbols(delete_qns, namespace=namespace)
             entry_points = graph.entry_point_qualified_names(
                 namespace=namespace,
@@ -1570,42 +1528,13 @@ def safe_delete(
             changed = True
             while changed:
                 changed = False
-                # Build inline relation for current delete set.  The graph
-                # stores names as ids; the empty string's id means no parent.
-                del_rows = ", ".join(f"[{qn}]" for qn in graph._known_ids(delete_qns))
                 try:
-                    # Find callees of deleted symbols that have no
-                    # external references (references not from deleted symbols).
-                    result = graph._run_namespaced(
-                        f'deleted[mqn] <- [{del_rows}]\n'
-                        # Find callees: symbols called by deleted functions
-                        'callee_of_deleted[callee_mqn] := '
-                        '  deleted[caller_mqn], '
-                        '  scope_call[caller_mqn, callee_mqn, _, _, _, _, _], '
-                        '  not deleted[callee_mqn]\n'
-                        # Has external ref: any reference from outside the
-                        # delete set, not just calls.  Attribute reads,
-                        # aliases, and module-level references all keep a
-                        # helper live just as a call does.
-                        'has_ext_ref[mqn] := '
-                        '  callee_of_deleted[mqn], '
-                        '  scope_reference[mqn, ref_fp, ref_line, _, ref_kind, ref_mqn, _], '
-                        '  ref_kind != "import", ref_kind != "definition", '
-                        '  scope_symbol[mqn, sym_fp, _, _, sym_line, _, _], '
-                        '  not (ref_fp == sym_fp, ref_line == sym_line), '
-                        '  not deleted[ref_mqn]\n'
-                        # Cascade candidates: callees with no external refs
-                        '?[mqn, name, kind, fp, line] := '
-                        '  callee_of_deleted[mqn], not has_ext_ref[mqn], '
-                        '  scope_symbol[mqn, fp, name, kind, line, _, parent], '
-                        f'  parent == {graph._id("")}\n',
-                        namespace=namespace,
-                    )
+                    step_rows = graph.cascade_step(sorted(delete_qns), namespace)
                 except Exception:
-                    logger.debug("CozoDB cascade query failed", exc_info=True)
+                    logger.debug("FactDb cascade query failed", exc_info=True)
                     break
-                graph.require_unambiguous_symbols({row[0] for row in result["rows"]}, namespace=namespace)
-                for row in result["rows"]:
+                graph.require_unambiguous_symbols({row[0] for row in step_rows}, namespace=namespace)
+                for row in step_rows:
                     mqn, name, sym_kind, fp, line = row
                     if mqn not in delete_qns and mqn not in entry_points:
                         # Convert relative path back to absolute.

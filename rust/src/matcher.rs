@@ -3,8 +3,11 @@
 //! Implements a pattern IR compiled from Python dict IR and matched against
 //! tree-sitter ASTs in parallel via rayon.
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyDict, PyList};
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 use tree_sitter::Node;
 use std::collections::HashMap;
@@ -313,6 +316,7 @@ pub struct ComprehensionGenerator {
 // Deserialization from Python dicts
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 fn deserialize_generator(obj: &Bound<'_, PyAny>) -> PyResult<ComprehensionGenerator> {
     let d = obj.cast::<PyDict>()?;
     let target_obj = d.get_item("target")?.ok_or_else(|| {
@@ -334,6 +338,7 @@ fn deserialize_generator(obj: &Bound<'_, PyAny>) -> PyResult<ComprehensionGenera
     Ok(ComprehensionGenerator { target, iter, ifs })
 }
 
+#[cfg(feature = "python")]
 fn deserialize_param_pattern(obj: &Bound<'_, PyAny>) -> PyResult<ParamPattern> {
     let item_d = obj.cast::<PyDict>()?;
     let param_type: String = item_d
@@ -385,6 +390,7 @@ fn deserialize_param_pattern(obj: &Bound<'_, PyAny>) -> PyResult<ParamPattern> {
     }
 }
 
+#[cfg(feature = "python")]
 fn deserialize_pattern(obj: &Bound<'_, PyAny>) -> PyResult<PatternNode> {
     let d = obj.cast::<PyDict>()?;
     let type_str: String = d
@@ -3370,6 +3376,7 @@ fn any_ancestor_matches(ancestors: &[Node], source: &[u8], pattern: &PatternNode
 // Per-file matching
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 fn find_pattern_in_tree(
     tree: &tree_sitter::Tree,
     source_bytes: &[u8],
@@ -3431,6 +3438,7 @@ fn find_pattern_in_tree(
     results
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 fn find_pattern_in_source(
     source: &str,
     file_path: &str,
@@ -3451,20 +3459,20 @@ fn find_pattern_in_source(
     find_pattern_in_tree(&tree, source.as_bytes(), file_path, pattern, inside, not_inside, config)
 }
 
-#[derive(Debug)]
-struct PatternSpanHit {
-    file: String,
-    line: usize,
-    column: usize,
-    end_line: usize,
-    end_column: usize,
-    start_byte: usize,
-    end_byte: usize,
-    text: String,
-    captures: HashMap<String, (String, Vec<(usize, usize, usize, usize, usize, usize)>)>,
+#[derive(Debug, Clone)]
+pub(crate) struct PatternSpanHit {
+    pub(crate) file: String,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+    pub(crate) end_line: usize,
+    pub(crate) end_column: usize,
+    pub(crate) start_byte: usize,
+    pub(crate) end_byte: usize,
+    pub(crate) text: String,
+    pub(crate) captures: HashMap<String, (String, Vec<(usize, usize, usize, usize, usize, usize)>)>,
 }
 
-fn find_pattern_spans_in_tree(
+pub(crate) fn find_pattern_spans_in_tree(
     tree: &tree_sitter::Tree,
     source: &[u8],
     file: &str,
@@ -3500,6 +3508,7 @@ fn find_pattern_spans_in_tree(
     results
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (file_contents, pattern_ir, inside_ir=None, not_inside_ir=None, extension=None))]
 pub fn find_pattern_in_files(
@@ -3551,33 +3560,8 @@ pub fn find_pattern_in_files(
     })
 }
 
-/// Range-rich companion to ``find_pattern_in_files``. The legacy tuple API is
-/// unchanged; this returns exact match byte ranges and capture range lists.
-#[pyfunction]
-#[pyo3(signature = (file_contents, pattern_ir, inside_ir=None, not_inside_ir=None, extension=None))]
-pub fn find_pattern_spans_in_files(
-    py: Python,
-    file_contents: Vec<(String, String)>,
-    pattern_ir: Bound<'_, PyAny>,
-    inside_ir: Option<Bound<'_, PyAny>>,
-    not_inside_ir: Option<Bound<'_, PyAny>>,
-    extension: Option<&str>,
-) -> PyResult<Py<PyAny>> {
-    let pattern = deserialize_pattern(&pattern_ir)?;
-    let inside = inside_ir.as_ref().map(|ir| deserialize_pattern(ir)).transpose()?;
-    let not_inside = not_inside_ir.as_ref().map(|ir| deserialize_pattern(ir)).transpose()?;
-    let config = extension.and_then(|ext| {
-        LanguageConfig::load_for_extension(ext, std::path::Path::new(".")).ok()
-    }).unwrap_or_else(LanguageConfig::python_default);
-    let hits: Vec<PatternSpanHit> = py.detach(|| {
-        file_contents.par_iter().flat_map(|(file, source)| {
-            let path = std::path::PathBuf::from(file);
-            let ext = extension.unwrap_or_else(|| path.extension().and_then(|e| e.to_str()).unwrap_or(""));
-            let Some(tree) = crate::pattern::parse_by_extension(source, ext) else { return Vec::new() };
-            find_pattern_spans_in_tree(&tree, source.as_bytes(), file, &pattern,
-                                       inside.as_ref(), not_inside.as_ref(), &config)
-        }).collect()
-    });
+#[cfg(feature = "python")]
+fn span_hits_to_py(py: Python<'_>, hits: Vec<PatternSpanHit>) -> PyResult<Py<PyAny>> {
     let output = PyList::empty(py);
     for hit in hits {
         let row = PyDict::new(py);
@@ -3613,6 +3597,90 @@ pub fn find_pattern_spans_in_files(
     Ok(output.into())
 }
 
+/// Range-rich companion to ``find_pattern_in_files``. The legacy tuple API is
+/// unchanged; this returns exact match byte ranges and capture range lists.
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (file_contents, pattern_ir, inside_ir=None, not_inside_ir=None, extension=None))]
+pub fn find_pattern_spans_in_files(
+    py: Python,
+    file_contents: Vec<(String, String)>,
+    pattern_ir: Bound<'_, PyAny>,
+    inside_ir: Option<Bound<'_, PyAny>>,
+    not_inside_ir: Option<Bound<'_, PyAny>>,
+    extension: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    let pattern = deserialize_pattern(&pattern_ir)?;
+    let inside = inside_ir.as_ref().map(|ir| deserialize_pattern(ir)).transpose()?;
+    let not_inside = not_inside_ir.as_ref().map(|ir| deserialize_pattern(ir)).transpose()?;
+    let config = extension.and_then(|ext| {
+        LanguageConfig::load_for_extension(ext, std::path::Path::new(".")).ok()
+    }).unwrap_or_else(LanguageConfig::python_default);
+    let hits: Vec<PatternSpanHit> = py.detach(|| {
+        file_contents.par_iter().flat_map(|(file, source)| {
+            let path = std::path::PathBuf::from(file);
+            let ext = extension.unwrap_or_else(|| path.extension().and_then(|e| e.to_str()).unwrap_or(""));
+            let Some(tree) = crate::pattern::parse_by_extension(source, ext) else { return Vec::new() };
+            find_pattern_spans_in_tree(&tree, source.as_bytes(), file, &pattern,
+                                       inside.as_ref(), not_inside.as_ref(), &config)
+        }).collect()
+    });
+    span_hits_to_py(py, hits)
+}
+
+/// Match multiple pattern IRs against each file in a single tree-sitter parse.
+///
+/// Returns a list of span lists, aligned with `pattern_irs`.
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (file_contents, pattern_irs, extension=None))]
+pub fn find_multi_pattern_spans_in_files(
+    py: Python,
+    file_contents: Vec<(String, String)>,
+    pattern_irs: Vec<Bound<'_, PyAny>>,
+    extension: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    let patterns: Vec<PatternNode> = pattern_irs
+        .iter()
+        .map(deserialize_pattern)
+        .collect::<PyResult<_>>()?;
+    let config = extension.and_then(|ext| {
+        LanguageConfig::load_for_extension(ext, std::path::Path::new(".")).ok()
+    }).unwrap_or_else(LanguageConfig::python_default);
+    let per_file: Vec<Vec<(usize, Vec<PatternSpanHit>)>> = py.detach(|| {
+        file_contents.par_iter().map(|(file, source)| {
+            let path = std::path::PathBuf::from(file);
+            let ext = extension.unwrap_or_else(|| path.extension().and_then(|e| e.to_str()).unwrap_or(""));
+            let Some(tree) = crate::pattern::parse_by_extension(source, ext) else {
+                return Vec::new();
+            };
+            let source_bytes = source.as_bytes();
+            let mut hits = Vec::new();
+            for (idx, pattern) in patterns.iter().enumerate() {
+                let matched = find_pattern_spans_in_tree(
+                    &tree, source_bytes, file, pattern, None, None, &config,
+                );
+                if !matched.is_empty() {
+                    hits.push((idx, matched));
+                }
+            }
+            hits
+        }).collect()
+    });
+    let mut grouped: Vec<Vec<PatternSpanHit>> = vec![Vec::new(); patterns.len()];
+    for file_hits in per_file {
+        for (idx, mut matched) in file_hits {
+            grouped[idx].append(&mut matched);
+        }
+    }
+    let output = PyList::empty(py);
+    for hits in grouped {
+        output.append(span_hits_to_py(py, hits)?)?;
+    }
+    Ok(output.into())
+}
+
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (file_contents, patterns, extension=None))]
 pub fn find_multi_patterns_in_files(
@@ -3694,6 +3762,7 @@ fn collect_params(params_node: Node) -> Vec<Node> {
 // Pattern compilation from tree-sitter
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, extension, project_root=None))]
 pub fn compile_pattern_treesitter(
@@ -3783,6 +3852,7 @@ pub fn compile_pattern_treesitter(
     Ok(node_to_ir(py, pattern_node, source.as_bytes(), &config).into())
 }
 
+#[cfg(feature = "python")]
 fn parameter_to_ir<'a>(
     py: Python<'a>,
     node: Node,
@@ -3820,6 +3890,7 @@ fn parameter_to_ir<'a>(
     dict
 }
 
+#[cfg(feature = "python")]
 fn string_content(py: Python, node: Node, source: &[u8], raw: bool) -> Option<String> {
     let mut value = String::new();
     let mut start = node.start_byte();
@@ -3893,6 +3964,7 @@ mod span_tests {
     }
 }
 
+#[cfg(feature = "python")]
 fn node_to_ir<'a>(
     py: Python<'a>,
     node: Node,

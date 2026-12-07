@@ -423,8 +423,10 @@ def run_lint(
             )
         except BUG_EXCEPTIONS:
             raise
-        except Exception:
-            logger.debug("Compiled flow evaluation failed", exc_info=True)
+        except Exception as error:
+            # No flow rule was evaluated: that is not the same as no
+            # violations, so say it where the caller will see it.
+            logger.warning("Flow rules were not evaluated: %s", error, exc_info=True)
             flow_results = []
 
         for result in flow_results:

@@ -198,11 +198,35 @@ def format_violations(
 
 @dataclass
 class FunctionSummary:
-    """Compatibility report shape; summaries are no longer an evaluator."""
+    """Compatibility report shape; summaries are no longer an evaluator.
+
+    ``param_to_return`` and ``param_to_sink`` of a summary made by
+    ``run_interprocedural_trace`` are worked out the first time either is
+    read.  They take a walk of the value graph from every parameter in the
+    project, which can dwarf the trace itself, and most callers only count
+    the summaries.
+    """
     qualified_name: str
     file_path: str
     param_to_return: dict[str, set[str]] = field(default_factory=dict)
     param_to_sink: dict[str, list[tuple[str, str, int]]] = field(default_factory=dict)
+
+    def __getattr__(self, name: str) -> Any:
+        # Ordinary lookup found nothing.  Only a summary whose parameter
+        # facts are still pending lacks these two attributes.
+        pending = self.__dict__.get("_pending") if name in _PARAMETER_FACTS else None
+        if pending is None:
+            raise AttributeError(name)
+        returns, sinks = pending().get(self.qualified_name, ({}, {}))
+        self.__dict__.setdefault(
+            "param_to_return", {var: set(labels) for var, labels in returns.items()})
+        self.__dict__.setdefault(
+            "param_to_sink", {var: list(rows) for var, rows in sinks.items()})
+        self.__dict__.pop("_pending", None)
+        return self.__dict__[name]
+
+
+_PARAMETER_FACTS = frozenset({"param_to_return", "param_to_sink"})
 
 
 @dataclass
@@ -216,7 +240,7 @@ def run_interprocedural_trace(
     paths: list[str],
     config: TraceConfig,
     label_filter: str | None = None,
-    language: str = "python",
+    language: str | None = "python",
     max_chain_depth: int | None = None,
     project_path: str | None = None,
 ) -> InterproceduralResult:
@@ -227,23 +251,27 @@ def run_interprocedural_trace(
         label_filter=label_filter, language=language, project_path=project_path,
         max_call_depth=max_chain_depth,
     )
-    summaries = _project_summaries(paths, rules, language, project_path)
+    summaries = _project_summaries(paths, rules, language, project_path, label_filter=label_filter)
     return InterproceduralResult(violations, summaries, 1 if summaries else 0)
 
 
 def _project_summaries(
     paths: list[str], rules: tuple[CompiledFlowRule, ...],
-    language: str, project_path: str | None,
+    language: str | None, project_path: str | None,
+    *, label_filter: str | None = None,
 ) -> dict[str, FunctionSummary]:
-    """Project parameter behavior from the evaluator's occurrence graph."""
+    """Project parameter behavior from the native Rust occurrence graph.
+
+    The summaries are named here; what each parameter reaches is walked when
+    a summary's ``param_to_return`` or ``param_to_sink`` is first read.
+    """
     if not paths or not rules:
         return {}
+    import threading
     from collections import defaultdict
     from emend.analysis_store import AnalysisStore
-    from emend.checks.flow import (
-        _CALL_EDGES, _INTRA_VALUE_EDGES, _OPAQUE_CALL_EDGE, _add_cross_file_calls,
-        _resolve_endpoints, _walk,
-    )
+    from emend.checks.flow import _build_rust_flow_engine, _multi_pattern_spans, _rule_applies
+    from emend.language_registry import detect_language
 
     actual_paths = [str(Path(path).resolve()) for path in paths if Path(path).is_file()]
     if not actual_paths:
@@ -252,86 +280,142 @@ def _project_summaries(
     graph = AnalysisStore.open(root).query_facts()
     actual_to_stored = {path: graph.stored_path(path) for path in actual_paths}
     stored_to_actual = {stored: path for path, stored in actual_to_stored.items()}
-    contents = {path: graph.source_text(path) for path in actual_paths}
-    events = {(event.file_path, event.event_id): event for event in graph.flow_events()}
-    by_actual: dict[str, list[Any]] = defaultdict(list)
-    for event in events.values():
-        actual = stored_to_actual.get(
-            event.file_path, str((Path(root) / event.file_path).resolve()),
-        )
-        stored_to_actual[event.file_path] = actual
-        if actual in actual_to_stored:
-            by_actual[actual].append(event)
-    adjacency: dict[Any, list[Any]] = defaultdict(list)
-    control: dict[Any, list[Any]] = defaultdict(list)
-    for edge in graph.flow_edges():
-        source, target = ((edge.file_path, edge.from_event),
-                          (edge.file_path, edge.to_event))
-        if source not in events or target not in events:
-            continue
-        (control if edge.edge_kind == "control" or edge.edge_kind.startswith("control;") else adjacency)[source].append(
-            (target, edge.edge_kind)
-        )
-    resolved_calls = _add_cross_file_calls(events, adjacency, control, graph)
-    for source_node, outgoing in adjacency.items():
-        source_event = events[source_node]
-        if (source_event.file_path, source_event.call_id) in resolved_calls:
-            outgoing[:] = [edge for edge in outgoing if edge[1] != _OPAQUE_CALL_EDGE]
+    file_languages = {path: language or detect_language(path) or "python" for path in actual_paths}
 
-    sink_rows: list[tuple[CompiledFlowRule, Any, Any]] = []
-    pairs = list(contents.items())
-    from emend.checks.flow import _EventIndex
-    event_indices = {path: _EventIndex.build(rows) for path, rows in by_actual.items()}
-    match_cache: dict[tuple[Any, ...], list[Any]] = {}
+    active_rules: list[tuple[CompiledFlowRule, set[str]]] = []
     for rule in rules:
-        for endpoint in rule.sinks:
-            if endpoint.pattern:
-                sink_rows.extend(
-                    (rule, endpoint, match)
-                    for match in _resolve_endpoints(
-                        endpoint, "sink", pairs, event_indices, actual_to_stored, language,
-                        match_cache,
-                    )
-                )
-    allowed = _INTRA_VALUE_EDGES | _CALL_EDGES | frozenset({_OPAQUE_CALL_EDGE})
-    summaries: dict[str, FunctionSummary] = {}
+        if label_filter and label_filter not in {rule.label, rule.rule_id}:
+            continue
+        rule_paths = {
+            path for path in actual_paths
+            if _rule_applies(rule, path, file_languages[path], root)
+        }
+        if rule_paths:
+            active_rules.append((rule, rule_paths))
+    if not active_rules:
+        return {}
+
+    engine = _build_rust_flow_engine(
+        graph, interprocedural=True, language=language,
+        allowed_stored_paths=set(actual_to_stored.values()),
+    )
+    if engine is None or engine.is_empty():
+        return {}
+
     symbols = graph.symbols()
     symbols_by_qn = {(symbol.file_path, symbol.qualified_name): symbol for symbol in symbols}
+    symbols_by_file_name: dict[tuple[str, str], list[Any]] = defaultdict(list)
+    for symbol in symbols:
+        symbols_by_file_name[(symbol.file_path, symbol.name)].append(symbol)
 
-    def summary_name(event: Any, actual: str) -> str:
+    def summary_name(stored_fp: str, func_id: str, func_name: str, start_line: int) -> str:
         candidates = [
-            symbol for symbol in symbols
-            if symbol.file_path == event.file_path and symbol.name == event.func_name
-            and symbol.line <= event.start_line + 1 <= symbol.end_line
+            symbol for symbol in symbols_by_file_name.get((stored_fp, func_name), ())
+            if symbol.line <= start_line + 1 <= symbol.end_line
         ]
         if not candidates:
-            return event.func_id.rsplit("@", 1)[0]
+            return func_id.rsplit("@", 1)[0]
         symbol = min(candidates, key=lambda item: item.end_line - item.line)
         names = [symbol.name]
         parent = symbol.parent
-        while (event.file_path, parent) in symbols_by_qn:
-            owner = symbols_by_qn[event.file_path, parent]
+        while (stored_fp, parent) in symbols_by_qn:
+            owner = symbols_by_qn[stored_fp, parent]
             names.append(owner.name)
             parent = owner.parent
         return "::".join(reversed(names))
 
-    for node, event in events.items():
-        if event.role != "param_in":
-            continue
-        actual = stored_to_actual.get(event.file_path, event.file_path)
-        qn = f"{actual}::{summary_name(event, actual)}"
-        summary = summaries.setdefault(qn, FunctionSummary(qn, actual))
-        reached, _predecessor = _walk(node, adjacency, events, allowed)
-        reached_nodes = {state[0] for state in reached}
-        labels = {rule.label for rule in rules}
-        if any(events[target].role == "function_exit" for target in reached_nodes):
-            summary.param_to_return.setdefault(event.var, set()).update(labels)
-        for rule, endpoint, match in sink_rows:
-            if match.node in reached_nodes:
-                summary.param_to_sink.setdefault(event.var, []).append((
-                    rule.label, endpoint.pattern or endpoint.effect,
-                    match.span.start_line + 1,
-                ))
+    summaries: dict[str, FunctionSummary] = {}
+    # One entry per parameter, in the order the engine reports on them.
+    parameters: list[tuple[str, str | None]] = []
+    for stored_fp, func_id, func_name, start_line, var_name in engine.summary_parameters():
+        actual = stored_to_actual.get(stored_fp)
+        if actual is None:
+            actual = stored_to_actual[stored_fp] = str((Path(root) / stored_fp).resolve())
+        qn = f"{actual}::{summary_name(stored_fp, func_id, func_name, start_line)}"
+        summaries.setdefault(qn, FunctionSummary(qn, actual))
+        parameters.append((qn, var_name))
+
+    def sinks(eng: Any, gr: Any) -> tuple[list[int], list[tuple[str, str, int]]]:
+        pattern_files: dict[str, set[str]] = {}
+        needed_paths: set[str] = set()
+        for rule, rule_paths in active_rules:
+            for endpoint in rule.sinks:
+                if endpoint.pattern:
+                    pattern_files.setdefault(endpoint.pattern, set()).update(rule_paths)
+                    needed_paths.update(rule_paths)
+        file_pairs = [(path, gr.source_text(path)) for path in actual_paths if path in needed_paths]
+        all_pattern_spans = (
+            _multi_pattern_spans(list(pattern_files), file_pairs, language, pattern_files)
+            if pattern_files else {}
+        )
+        sink_nodes: list[int] = []
+        sink_meta: list[tuple[str, str, int]] = []
+        for rule, rule_paths in active_rules:
+            for endpoint in rule.sinks:
+                if not endpoint.pattern:
+                    continue
+                spans = [
+                    s for s in all_pattern_spans.get(endpoint.pattern, ())
+                    if s.file_path in rule_paths
+                ]
+                if not spans:
+                    continue
+                rust_spans = [
+                    (
+                        actual_to_stored.get(s.file_path, s.file_path),
+                        s.start_byte, s.end_byte, s.text,
+                        [(c[0], c[1], c[2], c[7]) for c in s.captures],
+                    )
+                    for s in spans
+                ]
+                for span_idx, node_id, _var, _comp in eng.resolve_endpoints("sink", rust_spans):
+                    sink_nodes.append(node_id)
+                    sink_meta.append((
+                        rule.label,
+                        endpoint.pattern or endpoint.effect,
+                        spans[span_idx].start_line + 1,
+                    ))
+        return sink_nodes, sink_meta
+
+    labels = {rule.label for rule, _ in active_rules}
+    facts: dict[str, tuple[dict[Any, set[str]], dict[Any, list[tuple[str, str, int]]]]] = {}
+    walked = False
+    lock = threading.Lock()
+    state: dict[str, Any] = {"engine": engine, "graph": graph, "parameters": parameters}
+    del engine, graph, parameters
+
+    def parameter_facts() -> dict[str, tuple[dict[Any, set[str]], dict[Any, list[tuple[str, str, int]]]]]:
+        """What every parameter reaches, by summary; walked once."""
+        nonlocal walked
+        with lock:
+            if not walked:
+                eng = state["engine"]
+                gr = state["graph"]
+                params = state["parameters"]
+                sink_nodes, sink_meta = sinks(eng, gr)
+                reached = eng.project_summaries(sink_nodes)
+                for (qn, var_name), (reaches_exit, hit_sinks) in zip(params, reached):
+                    returns, to_sinks = facts.setdefault(qn, ({}, {}))
+                    if reaches_exit:
+                        returns.setdefault(var_name, set()).update(labels)
+                    for index in hit_sinks:
+                        to_sinks.setdefault(var_name, []).append(sink_meta[index])
+                # Populate every summary eagerly (before dropping _pending) and
+                # release the Rust engine / fact graph references immediately.
+                for qn, summary in summaries.items():
+                    ret, to_s = facts.get(qn, ({}, {}))
+                    summary.__dict__.setdefault(
+                        "param_to_return", {var: set(ls) for var, ls in ret.items()})
+                    summary.__dict__.setdefault(
+                        "param_to_sink", {var: list(rows) for var, rows in to_s.items()})
+                    summary.__dict__.pop("_pending", None)
+                state.clear()
+                walked = True
+        return facts
+
+    for summary in summaries.values():
+        del summary.param_to_return, summary.param_to_sink
+        summary.__dict__["_pending"] = parameter_facts
     return summaries
 
 
