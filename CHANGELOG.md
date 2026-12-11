@@ -2,11 +2,33 @@
 
 ## Unreleased
 
-- The fact database is plain SQLite read and written by emend's Rust
-  extension; CozoDB is no longer linked in, and `lark` is no longer a
-  dependency (selectors and patterns are parsed in Rust; the `.lark` files
-  remain as reference grammars). The fact database is rebuilt once after
-  upgrading.
+## 0.6.0
+
+### Upgrade notes
+
+- The fact database is now plain SQLite read and written by emend's Rust
+  extension (CozoDB is no longer linked in), `lark` is no longer a dependency,
+  and cache serialization uses `msgspec` instead of `pickle`. The fact database
+  is rebuilt once automatically after upgrading, and an existing `parse.db` is
+  converted in place and shrinks on the next `emend tool index`.
+- **Custom CozoScript** (policy `datalog` checks) now sees integer ids in the
+  path and qualified-name columns (`intern` and `interned` relations). A string
+  literal written in such a column, as in `*call[caller, "os.system", ...]`,
+  still works: it stands for its id. A comparison (`callee == "os.system"`),
+  a string function, or `:order` on such a column sees the id, so bind the text
+  first with `*interned[id, text]`, or the id with `*intern["pkg.mod.func", id]`.
+  See "Interned paths and qualified names" in the technical details.
+- **Flow findings change in both directions** due to method-receiver tracking
+  and attribute-level taint propagation (see "Flow analysis" below).
+- For JavaScript and TypeScript, editor reference search now finds references
+  under the fact graph's dotted name (`util.run`) where the search index
+  previously used the slash-separated module path (`util/run`).
+
+### Native SQLite, Datalog, and Rust engine
+
+- Replaced CozoDB with plain SQLite read and written directly by emend's Rust
+  extension, and replaced `lark` with native Rust parsers for selectors and
+  patterns (the `.lark` files remain as reference grammars).
 - Policy `datalog` checks run on emend's own evaluator of the CozoScript 0.7.6
   subset emend uses (stored and inline relations, rules, recursion, stratified
   negation, `or`, aggregates, the common functions, `:order`, `:limit`,
@@ -20,78 +42,14 @@
 - Cache rows are no longer unpickled. `.emend/cache` lives inside the analysed
   checkout, so a repository could ship a cache that ran code when read; every
   serialized row is now compressed JSON (via the new `msgspec` dependency).
-- Commands that read facts no longer copy `facts.db` or leave a private copy
-  behind. The published database is opened through a hard link (copied on
-  Windows), private generations are removed at exit, and copies abandoned by
-  earlier versions or killed processes are swept automatically.
-- Much smaller and faster indexes. Flow occurrences are stored as one compact
-  value per file instead of a row each, database keys are stored once instead
-  of twice, facts are written with a bulk import, and the redundant per-file
-  fact cache is gone. The fact database is rebuilt once after upgrading.
-- The fact database stores each file path and qualified name once and refers to
-  it by an integer id (new `intern` and `interned` relations). For Django,
-  `facts.db` shrinks from 755 MB to 407 MB; a cold index, dead-code analysis
-  and the update after an edit are faster. Commands, the Python API and query
-  results still take and return text. **Custom CozoScript** (policy `datalog`
-  checks) now sees ids in the path and qualified-name columns. A string
-  literal written in such a column, as in `*call[caller, "os.system", ...]`,
-  still works: it stands for its id. A comparison (`callee == "os.system"`),
-  a string function or `:order` on such a column sees the id, so bind the text
-  first with `*interned[id, text]`, or the id with `*intern["pkg.mod.func", id]`.
-  See "Interned paths and qualified names" in the technical details. The fact
-  database is rebuilt once after upgrading.
-- Whole-project `analyze trace` and flow rules now finish on large projects:
-  call and container linking no longer rescan every occurrence per call site.
-- Faster pattern linting and warm queries: language lookup no longer rescans
-  installed plugins per file, and reading up-to-date facts scans the project
-  once without waiting on the publication lock.
-- Adding or removing a module, and reverting a file's content, now re-parse the
-  affected files instead of loading cached per-file facts. A changed set of
-  modules builds a new fact generation rather than rewriting every row of the
-  old one, so the first query afterwards costs about as much as a cold index
-  (Django: 23 s, where rewriting took 90 s).
-- A query on a project with no index stores facts a few files at a time
-  instead of holding the whole project's facts in memory first.
-- A much smaller search index. `parse.db` no longer keeps its own copy of
-  every reference (the fact graph has them), stores each file path once, and
-  its full-text index holds neither a copy of the text nor trigram positions.
-  For Django it shrinks from 411 MB plus a 32 MB write-ahead log to 32 MB.
-  An existing index is converted in place and shrinks on the next
-  `emend tool index`.
-- Write-ahead logs are emptied when indexing finishes; they were left at their
-  largest size.
-- A cold index parses each file once. Fact extraction now returns the symbol
-  rows and name set that the search index used to derive with a second parse
-  (Django: 25 s to 19 s).
-- Editor reference search (`references`, the fallback for incomplete patterns,
-  members offered after a dot) reads the fact graph as of the last index.
-  Results are the same for Python. For JavaScript and TypeScript, a reference
-  is now found under the fact graph's dotted name (`util.run`), where the
-  search index had the slash-separated module path (`util/run`). The first
-  such lookup after an index reads the name dictionary into memory.
-- The incomplete-pattern fallback now reports when its results were truncated.
-- JavaScript and TypeScript re-exports (`export * from './x'`,
-  `export { a } from './x'`) are stored under the module's name. They were
-  stored under a name built from the absolute path of the checkout, so a
-  barrel file was missing from the references of what it re-exports. The fact
-  database is rebuilt once after upgrading.
-- `analyze deadcode` is about three times faster on a large project (Django:
-  104 s to 35 s). It made a database query per file and per symbol, and ran
-  its analysis for languages with no symbols.
-- Faster repeated queries. Embedded SQL, Jinja and GraphQL detection parses
-  each file once instead of seven times, the project scan asks the file system
-  about each directory once, and updating facts after an edit copies the
-  database as a file and removes the edited file's rows by file (Django: a
-  warm `analyze refs` 2.7 s to 1.4 s; the first query after an edit 4.3 s to
-  1.6 s).
-- A freshly built `facts.db` is compacted before it is published (Django:
-  407 MB to 367 MB).
+
+### Flow analysis
+
 - Flow rules and `analyze trace` follow a value through a method called on it.
   `eval(data.strip())` and `clean = data.strip(); eval(clean)` were not
   reported for a tainted `data`: only arguments counted as inputs of a call,
   so any method call laundered the value. **Expect new findings** where taint
-  reaches a sink through a method call. The fact database is rebuilt once
-  after upgrading.
+  reaches a sink through a method call.
 - A sink or sanitizer may capture the value a method is called on.
   `flows-to: "$QUERY.execute()"` never fired, and `not-through:
   "$TEXT.escaped()"` never sanitized.
@@ -116,13 +74,67 @@
   in the same file, and `super().method()` to the base class's method. Two
   classes that each define `get` or `__init__` used to leave every such call
   unresolved.
-- Flow rules checked along control paths (a rule whose sanitizer is called
-  somewhere, or a source in code connected to a `finally`) finish on a large
-  project. The check covered every function call-connected to the source,
-  which is most of a project, and kept a liveness set per occurrence: one
-  narrow rule over Django did not finish in seven minutes, and a run of six
-  rules passed 11 GB of memory. It now covers the functions the value reaches
-  (four whole-project flow rules over Django: 30 s, 3.3 GB).
+- Whole-project `analyze trace` and flow rules now finish on large projects:
+  call and container linking no longer rescan every occurrence per call site,
+  and control-path flow rules (a rule whose sanitizer is called somewhere, or a
+  source in code connected to a `finally`) now cover only the functions the
+  value reaches instead of every call-connected function (four whole-project
+  flow rules over Django: 30 s, 3.3 GB).
+
+### Indexing, storage, and performance
+
+- Commands that read facts no longer copy `facts.db` or leave a private copy
+  behind. The published database is opened through a hard link (copied on
+  Windows), private generations are removed at exit, and copies abandoned by
+  earlier versions or killed processes are swept automatically.
+- Much smaller and faster fact indexes: flow occurrences are stored as one
+  compact value per file instead of a row each, database keys are stored once
+  instead of twice, facts are written with a bulk import, the redundant
+  per-file fact cache is gone, each file path and qualified name is interned
+  once as an integer id (`intern` and `interned` relations), and freshly built
+  `facts.db` files are compacted before publication (for Django, `facts.db`
+  shrank from 755 MB to 367 MB).
+- A much smaller search index. `parse.db` no longer keeps its own copy of
+  every reference (the fact graph has them), stores each file path once, and
+  its full-text index holds neither a copy of the text nor trigram positions.
+  For Django it shrinks from 411 MB plus a 32 MB write-ahead log to 32 MB.
+- Write-ahead logs are emptied when indexing finishes; they were left at their
+  largest size.
+- A cold index parses each file once. Fact extraction now returns the symbol
+  rows and name set that the search index used to derive with a second parse
+  (Django: 25 s to 19 s).
+- A query on a project with no index stores facts a few files at a time
+  instead of holding the whole project's facts in memory first.
+- Adding or removing a module, and reverting a file's content, now re-parse the
+  affected files instead of loading cached per-file facts. A changed set of
+  modules builds a new fact generation rather than rewriting every row of the
+  old one, so the first query afterwards costs about as much as a cold index
+  (Django: 23 s, where rewriting took 90 s).
+- `analyze deadcode` is about three times faster on a large project (Django:
+  104 s to 35 s). It made a database query per file and per symbol, and ran
+  its analysis for languages with no symbols.
+- Faster pattern linting and repeated queries: language lookup no longer
+  rescans installed plugins per file, reading up-to-date facts scans the
+  project once without waiting on the publication lock, embedded SQL, Jinja,
+  and GraphQL detection parses each file once instead of seven times, the
+  project scan asks the file system about each directory once, and updating
+  facts after an edit copies the database as a file and removes the edited
+  file's rows by file (Django: warm `analyze refs` 2.7 s to 1.4 s; first query
+  after an edit 4.3 s to 1.6 s).
+
+### Editor search and fixes
+
+- Editor reference search (`references`, the fallback for incomplete patterns,
+  members offered after a dot) reads the fact graph as of the last index and
+  accepts the name a symbol has within its file (`Widget.render`, as the picker
+  shows it) as well as its full qualified name; the former previously found
+  nothing. The first such lookup after an index reads the name dictionary into
+  memory.
+- The incomplete-pattern fallback now reports when its results were truncated.
+- JavaScript and TypeScript re-exports (`export * from './x'`,
+  `export { a } from './x'`) are stored under the module's name. They were
+  stored under a name built from the absolute path of the checkout, so a
+  barrel file was missing from the references of what it re-exports.
 - `analyze facts --transitive` no longer crashes with a `TypeError`, and its
   depth bound counts the shortest call chain.
 - A rules file whose `rules` is a list, or whose rule is not a mapping, is an
@@ -130,9 +142,6 @@
 - `emend tool index` builds the search index for every language in the
   project. It indexed Python only unless `--language` was given, and handed a
   type engine files of languages it does not check.
-- Editor reference search accepts the name a symbol has within its file
-  (`Widget.render`, as the picker shows it) as well as its full qualified
-  name; the former found nothing.
 
 ## 0.5.6
 

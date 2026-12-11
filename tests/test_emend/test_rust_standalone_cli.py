@@ -190,9 +190,11 @@ def main():
 
 
 def test_version_and_help(sample_project: Path) -> None:
+    import emend
+
     res = _run(["--version"], sample_project)
     assert res.returncode == 0
-    assert "emend 0.5.6" in res.stdout
+    assert f"emend {emend.__version__}" in res.stdout
 
 
 def test_find_pattern_selector_and_summary(sample_project: Path) -> None:
