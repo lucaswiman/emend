@@ -1727,10 +1727,12 @@ def test_lean_recovery_preserves_later_proof(tmp_path):
     root = _project(tmp_path / "project", {"Demo.lean": source})
     proof = "Demo.lean::Ω.later[proof]"
     args = ["find", proof]
-    assert _run(args, root).stdout.strip() == _py(args, root).stdout.strip() == "by rfl"
+    rust, py = _run(args, root), _py(args, root)
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    assert rust.stdout.strip() == py.stdout.strip() == "by rfl"
     args = ["edit", "set", proof, "(", "--apply"]
     assert _run(args, root).returncode == 2
-    assert _py(args, root).returncode != 0
+    assert _py(args, root).returncode == 2
     assert (root / "Demo.lean").read_text() == source
 
 
@@ -1755,11 +1757,25 @@ def test_lean_literal_and_partial_tactic_replacement(tmp_path):
     files = {"Demo.lean": source}
     root = _project(tmp_path / "project", files)
     args = ["find", 'def $N := "abc"', "Demo.lean", "--output=count"]
-    assert _run(args, root).stdout.strip() == _py(args, root).stdout.strip() == "1"
+    rust, py = _run(args, root), _py(args, root)
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    assert rust.stdout.strip() == py.stdout.strip() == "1"
     rust_root, py_root, rust, py = _apply_both(tmp_path, files, [
         "edit", "replace", "theorem t $...ARGS : $T := $P",
         "theorem t $...ARGS : $T := by sorry", "Demo.lean", "--apply",
     ])
-    assert rust.returncode == 2 and py.returncode != 0
+    assert rust.returncode == 2 and py.returncode == 2
     for root in (rust_root, py_root):
         assert (root / "Demo.lean").read_text() == source
+
+
+def test_lean_standalone_cli_contract_edge_cases(tmp_path):
+    files = {"Demo.lean": "namespace N\ntheorem t : True := by rfl\nend N\n"}
+    root = _project(tmp_path / "project", files)
+    assert _run(["find", "Demo.lean::N.t[proof]", "--output=location"], root).returncode == 2
+    assert _run(["find", "Demo.lean::N.t", "--output=location"], root).returncode == 2
+    depth_zero = _run(["find", "Demo.lean", "--depth", "0", "--output=json"], root)
+    assert depth_zero.returncode == 0 and json.loads(depth_zero.stdout) == []
+    index_res = _run(["tool", "index", "."], root)
+    assert index_res.returncode == 2 and "unsupported" in index_res.stderr
+    assert not (root / ".emend" / "cache" / "parse.db").exists()

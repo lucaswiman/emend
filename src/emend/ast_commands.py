@@ -243,7 +243,9 @@ def symbol_summaries(
     if load_config(language).get("symbols", {}).get("namespaces"):
         # Sibling declarations have full paths but no enclosing namespace symbol.
         for file, source in _readable_sources(files):
-            records = emend_core.collect_symbols_from_str(source, selector=selector, ext=ext)
+            records = emend_core.collect_symbols_from_str(
+                source, selector=selector, ext=grammar_extension(file, language),
+            )
             symbols = [
                 TreeSymbol(separator.join(s["path"]), s["kind"], s["signature"], s["returns"],
                            [], 0, s["line"], s["end_line"], s["path"])
@@ -252,7 +254,7 @@ def symbol_summaries(
             yield file, symbols, separator
         return
 
-    root = find_source_root(commonpath([f.parent for f in files]), language)
+    root = find_source_root(commonpath([f.resolve().parent for f in files]), language)
     resolver = emend_core.PyScopeResolver(str(root), extension=ext)
     for file, source in _readable_sources(files):
         resolver.index_file(str(file), source, extension=grammar_extension(file, language))

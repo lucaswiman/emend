@@ -3351,13 +3351,16 @@ fn match_import_alias<'a>(
 
 fn walk_with_ancestors<'a, F>(
     node: Node<'a>,
+    source: &[u8],
     config: &LanguageConfig,
     ancestors: &mut Vec<Node<'a>>,
     callback: &mut F,
 ) where
     F: FnMut(Node, &[Node]),
 {
-    if config.symbols.namespaces.is_some() && crate::namespaces::crosses_boundary(node, config) {
+    if config.symbols.namespaces.is_some()
+        && crate::namespaces::crosses_boundary(node, source, config)
+    {
         return;
     }
     callback(node, ancestors);
@@ -3365,7 +3368,7 @@ fn walk_with_ancestors<'a, F>(
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
-            walk_with_ancestors(cursor.node(), config, ancestors, callback);
+            walk_with_ancestors(cursor.node(), source, config, ancestors, callback);
             if !cursor.goto_next_sibling() {
                 break;
             }
@@ -3400,6 +3403,7 @@ fn find_pattern_in_tree(
 
     walk_with_ancestors(
         tree.root_node(),
+        source_bytes,
         config,
         &mut ancestors,
         &mut |node, ancs| {
@@ -3492,7 +3496,7 @@ pub(crate) fn find_pattern_spans_in_tree(
 ) -> Vec<PatternSpanHit> {
     let mut results = Vec::new();
     let mut ancestors = Vec::new();
-    walk_with_ancestors(tree.root_node(), config, &mut ancestors, &mut |node, ancs| {
+    walk_with_ancestors(tree.root_node(), source, config, &mut ancestors, &mut |node, ancs| {
         let mut captures = Captures { ranges: Some(HashMap::new()), ..Captures::default() };
         let Some(matched) = matches_node(node, source, pattern, &mut captures, config) else { return };
         if inside.is_some_and(|p| !any_ancestor_matches(ancs, source, p, config)) { return; }

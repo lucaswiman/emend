@@ -279,6 +279,7 @@ DROP INDEX IF EXISTS idx_search_symbol_mqn;
 DROP INDEX IF EXISTS idx_call_callee;
 DROP INDEX IF EXISTS idx_call_file;
 DROP INDEX IF EXISTS idx_reference_file;
+DROP INDEX IF EXISTS idx_dependency;
 DROP INDEX IF EXISTS idx_import_mod;
 DROP INDEX IF EXISTS idx_decorator_file;
 DROP INDEX IF EXISTS idx_source_loc_id;

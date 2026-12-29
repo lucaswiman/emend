@@ -108,7 +108,10 @@ class TestBatchJSON:
             ]
         }))
 
-        result = runner.invoke(app, ["batch", str(ops_file), "--apply"])
+        args = ["batch", str(ops_file), "--apply"]
+        if suffix != "py":
+            args = ["-L", "python", *args]
+        result = runner.invoke(app, args)
 
         assert result.exit_code == 0
         content = test_file.read_text()

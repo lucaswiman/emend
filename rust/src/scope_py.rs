@@ -72,6 +72,7 @@ impl PyScopeResolver {
     fn index_file(&mut self, path: &str, source: &str, extension: Option<&str>) -> PyResult<()> {
         let path_buf = PathBuf::from(path);
         let ext = extension
+            .map(|e| e.trim_start_matches('.'))
             .or_else(|| path_buf.extension().and_then(|e| e.to_str()))
             .unwrap_or("");
         let tree = crate::pattern::parse_by_extension(source, ext).ok_or_else(|| {

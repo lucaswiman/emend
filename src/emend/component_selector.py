@@ -1,7 +1,6 @@
 """Extended selector parsing with component access."""
 import glob as glob_mod
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 
 from emend import emend_core
 

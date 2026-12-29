@@ -55,7 +55,7 @@ def cli_error_handler():
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         raise typer.Exit(3)
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         raise typer.Exit(2)
     except Exception as e:
@@ -217,8 +217,8 @@ _state: dict[str, str | None] = {"language": None}
 
 
 def target_language(*targets: str) -> str:
-    """Honor -L and preserve the Python default unless a grammar opts in."""
-    from emend.language_registry import detect_language, load_config
+    """Honor -L, infer an unambiguous target language, or default to python."""
+    from emend.language_registry import detect_language
 
     if override := _state["language"]:
         return override
@@ -226,7 +226,7 @@ def target_language(*targets: str) -> str:
         languages = {detect_language(path.partition("::")[0]) for path in targets}
         if len(languages) == 1:
             language = languages.pop()
-            if language and load_config(language).get("language", {}).get("infer_cli_language"):
+            if language:
                 return language
     return "python"
 
@@ -244,11 +244,11 @@ class QueryShape:
 
 def detect_query_shape(query: str, path: str | None = None) -> QueryShape:
     """Detect whether a search query is a pattern, selector, or line selector."""
-    if path:
+    if path or _state["language"]:
         import emend.emend_core as core
         from emend.language_registry import get_extensions
 
-        extensions = get_extensions(target_language(path))
+        extensions = get_extensions(target_language(path) if path else target_language())
         if extensions and core.is_scoped_expression(query, extensions[0]):
             return QueryShape(query, path, True, False, False)
 

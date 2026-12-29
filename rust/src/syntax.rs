@@ -19,10 +19,15 @@ pub fn is_scoped_expression(query: &str, ext: &str) -> bool {
         return false;
     }
     if let Some((left, _)) = query.split_once("::") {
+        if left.is_empty() || left.contains('*') {
+            return false;
+        }
+        if left.chars().any(char::is_whitespace) {
+            return true;
+        }
         let path = std::path::Path::new(left);
-        return !left.is_empty() && !left.contains('*')
-            && !path.extension().is_some_and(|e| cfg.language.file_extensions.iter().any(|s| e == s.as_str()))
-            && !path.is_dir();
+        return !path.extension().is_some_and(|e| cfg.language.file_extensions.iter().any(|s| e == s.as_str()))
+            && !path.exists();
     }
     query.contains('$') || query.contains(char::is_whitespace)
         || pm.literal_patterns.iter().any(|p| p == query)

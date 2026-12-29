@@ -40,9 +40,10 @@ def _cmd_lookup_single_selector(  # noqa: C901
             if symbol is None:
                 raise ValueError(f"No symbol found at line {selector.line_start}")
 
+        span = symbol.byte_range(selector.file_path)
         if matching:
             contains = _body_filter(matching, selector.file_path, source, selector.language)
-            if not contains(symbol.byte_range(selector.file_path)):
+            if not contains(span):
                 return ""
         selector_path = f"{selector.file_path}::{'.'.join(symbol.path)}"
         total_lines = symbol.line_end - symbol.line_start + 1
@@ -71,6 +72,13 @@ def _cmd_lookup_single_selector(  # noqa: C901
         return "\n".join(output) + "\n"
 
     if not selector.has_wildcards():
+        if matching and selector.component and selector.symbol_path:
+            source = read_source(selector.file_path)
+            symbol = _named_symbol(source, selector)
+            contains = _body_filter(matching, selector.file_path, source, selector.language)
+            if not contains(symbol.byte_range(selector.file_path)):
+                return ""
+            return get_component(selector)
         value = get_component(selector) if selector.component else get_symbol_source(selector, dedent=dedent)
         if matching and not find_pattern(matching, selector.file_path, source_override=value, language=selector.language):
             return ""
@@ -95,7 +103,7 @@ def _cmd_lookup_single_selector(  # noqa: C901
         except ValueError:
             continue  # A wildcard can select symbols without this component.
         results.append({"symbol": '.'.join(sym.path), "value": value} if json_output else value)
-    return json.dumps(results, indent=2) if json_output else '\n'.join(results)
+    return json.dumps(results, indent=2, ensure_ascii=False) if json_output else '\n'.join(results)
 
 
 def cmd_lookup(
@@ -136,8 +144,10 @@ def cmd_lookup(
     ).get("namespaces")
     target = parse_extended_selector(selector_str).with_language(language) if selector_str else None
     has_filters = any([kind, name, has_decorator, returns, in_class, depth, has_param])
-    if target and target.component:
+    if target and target.component and target.symbol_path:
         query_declarations = bool(namespaced)
+    elif target and target.component:
+        query_declarations = False
     else:
         query_declarations = (json_output or count or paths_only) and bool(
             namespaced or matching or (target and target.has_wildcards())
@@ -160,7 +170,7 @@ def cmd_lookup(
             depths=depth or [], params=has_param or [],
             case_insensitive=case_insensitive, smart_case=smart_case,
         )
-        if namespaced and target and target.component:
+        if namespaced and target and target.component and target.symbol_path:
             from .components import declaration_components
 
             include_file = paths_only or target.has_file_glob() or Path(file_or_pattern).is_dir()
@@ -183,7 +193,7 @@ def cmd_lookup(
             if paths_only:
                 return "".join(f"{r['file']}::{r['symbol']}[{target.component}]\n" for r in rows)
             if json_output:
-                return json.dumps(rows, indent=2)
+                return json.dumps(rows, indent=2, ensure_ascii=False)
             return "\n".join(row["value"] for row in rows)
 
         all_output = []

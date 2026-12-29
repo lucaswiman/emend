@@ -20,8 +20,9 @@ logger = logging.getLogger(__name__)
 
 def _index(root: Path, source: Path, modified: int) -> tuple[Path, int] | None:
     """Use a fresh Lake artifact or the output of lean -i next to the source."""
+    root = root.resolve()
     try:
-        relative = source.relative_to(root)
+        relative = source.resolve().relative_to(root)
     except ValueError:
         return None
     for candidate in (root / ".lake/build/lib/lean" / relative, source):
@@ -142,7 +143,9 @@ class LeanReferences:
         try:
             data = msgspec.json.decode(index[0].read_bytes(), type=_Index)
             refs = list(_references(data, revision.module_name, stored_path, source))
-        except (ValueError, KeyError, RecursionError) as error:
+        except (OSError, ValueError, KeyError, RecursionError) as error:
+            if _index(root, path, modified) != index:
+                raise RuntimeError(f"compiler index changed during analysis of {path}") from error
             logger.warning("Ignoring invalid compiler index %s (%s)", index[0], error)
             refs = None
         if _index(root, path, modified) != index:

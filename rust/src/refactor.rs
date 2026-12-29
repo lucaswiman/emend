@@ -826,11 +826,17 @@ pub fn compile_constraint_rs(constraint: &str, ext: &str) -> Result<PatternNode,
     let trimmed = constraint.trim();
     let contexts = &config_for_ext(ext).pattern_matching.context_nodes;
     if !contexts.is_empty() {
-        return if contexts.iter().any(|kind| kind == trimmed) {
-            Ok(PatternNode::NodeKindMatch(vec![trimmed.to_owned()]))
-        } else {
-            compile_pattern_rs(trimmed, ext)
-        };
+        if contexts.iter().any(|kind| kind == trimmed) {
+            return Ok(PatternNode::NodeKindMatch(vec![trimmed.to_owned()]));
+        }
+        if !trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_')
+        {
+            return Err(format!("Unknown inside/not_inside constraint: {constraint:?}"));
+        }
+        return compile_pattern_rs(trimmed, ext);
     }
     match trimmed {
         "def" => {
@@ -1025,7 +1031,16 @@ pub(crate) fn find_pattern_matches(
                             start_byte: s.start_byte,
                             end_byte: s.end_byte,
                             matched_text: match &lines {
-                                Some(lines) => lines[s.line - 1..s.end_line.min(lines.len())].join("\n"),
+                                Some(lines) => {
+                                    let start = s.line.saturating_sub(1).min(lines.len());
+                                    let end_line = if s.end_column == 0 && s.end_line > s.line {
+                                        s.end_line - 1
+                                    } else {
+                                        s.end_line
+                                    };
+                                    let end = end_line.min(lines.len()).max(start);
+                                    lines[start..end].join("\n")
+                                }
                                 None => s.text,
                             },
                             captures,
@@ -1429,6 +1444,21 @@ pub fn require_symbol_rs(
     ext: &str,
     file_path: &str,
 ) -> Result<RustSymbol, String> {
+    if config_for_ext(ext).symbols.namespaces.is_some() {
+        let mut matches = collect_symbols_from_source(source, usize::MAX, &None, ext)
+            .into_iter()
+            .filter(|sym| sym.path == symbol_path);
+        let first = matches
+            .next()
+            .ok_or_else(|| symbol_not_found(symbol_path, file_path))?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "Ambiguous declaration {} in {file_path}",
+                symbol_path.join(".")
+            ));
+        }
+        return Ok(first);
+    }
     resolve_symbol_rs(source, symbol_path, ext)
         .ok_or_else(|| symbol_not_found(symbol_path, file_path))
 }

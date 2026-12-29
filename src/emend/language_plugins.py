@@ -855,10 +855,13 @@ def load_plugin(language: str) -> "LanguagePlugin":
     # Import packaged plugins by name so relative imports and runtime
     # annotation resolution work, and Python can reuse the module.
     lang_dir = _find_languages_dir()
-    if lang_dir and (lang_dir / language / "plugin.py").is_file():
+    if lang_dir and language.isidentifier() and (lang_dir / language / "plugin.py").is_file():
         from importlib import import_module
 
-        return import_module(f"emend.languages.{language}.plugin").create_plugin()
+        mod = import_module(f"emend.languages.{language}.plugin")
+        factory = getattr(mod, "create_plugin", None)
+        if callable(factory):
+            return factory()
 
     # Third-party entry points provide a directory, not a module name.
     ep_langs = _discover_entry_point_languages()

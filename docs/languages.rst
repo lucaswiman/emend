@@ -73,7 +73,7 @@ Inspect a declaration or match a term with a metavariable.
 For scripts, a declaration query with ``--output json`` returns a list
 with a reusable ``path``, the declaration kind and its line range. A
 component query returns a list of ``symbol`` and ``value`` pairs, even
-for a single proof. Directory and file glob queries also include the
+for a single proof. Directory and file glob component queries also include
 ``file`` on each row.
 Pattern queries return ``count`` and ``matches``.
 
@@ -318,8 +318,8 @@ Create ``src/emend/languages/<lang>/`` with three files:
 Without a ``plugin.py``, ``load_plugin()`` falls back to a generic plugin: a
 no-op import handler, a line-comment ``noqa`` handler using the configured
 comment prefix, and the tree-sitter pattern compiler.  Of the built-in
-languages only ``rust`` and ``typescript`` ship a ``plugin.py``; Python's
-plugin lives in ``src/emend/python_plugin.py``.
+languages ``lean``, ``rust``, and ``typescript`` ship a ``plugin.py``;
+Python's plugin lives in ``src/emend/python_plugin.py``.
 
 Step 2: Write ``config.toml``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -721,7 +721,8 @@ emend discovers languages in this order:
 Language Plugin API
 -------------------
 
-Each language plugin composes three handler objects:
+Each language plugin composes three handler objects, plus optional
+``compiler_references`` and ``edit_verifier`` hooks:
 
 ``ImportHandler``
 ~~~~~~~~~~~~~~~~~

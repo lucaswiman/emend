@@ -61,7 +61,7 @@ class EditSession:
         changed = {path: (source, ext) for path, (source, ext) in self.staged.items()
                    if source != self.original[path]}
         for path, (source, ext) in changed.items():
-            if not emend_core.validate_syntax(source, ext, fragment=False):
+            if emend_core.edit_breaks_syntax(self.original[path], source, ext):
                 raise ValueError(f"Planned edit would produce invalid syntax: {path}")
         for path, original in self.original.items():
             if path.read_text() != original:
@@ -80,6 +80,7 @@ def publish_verified_source(path: Path, original: bytes, candidate: bytes) -> No
     import os
     import stat
     import tempfile
+    from emend.language_plugins import VerificationError
 
     temporary = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".emend-", delete=False)
     try:
@@ -95,12 +96,12 @@ def publish_verified_source(path: Path, original: bytes, candidate: bytes) -> No
                 try:
                     fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as error:
-                    raise ValueError(f"Source is locked by another writer: {path}") from error
+                    raise VerificationError(f"Source is locked by another writer: {path}") from error
             current = path.lstat()
             if (not stat.S_ISREG(current.st_mode)
                     or (guard is not None and not os.path.samestat(os.fstat(guard.fileno()), current))
-                    or path.read_bytes() != original):
-                raise ValueError(f"Source changed during verification: {path}")
+                    or (guard.read() if guard is not None else path.read_bytes()) != original):
+                raise VerificationError(f"Source changed during verification: {path}")
             os.chmod(temporary.name, stat.S_IMODE(current.st_mode))
             os.replace(temporary.name, path)
     finally:

@@ -519,7 +519,7 @@ def search(
 
         use_paths_only = (effective_output == "selector") and not json_output and not count_output
         use_metadata = (effective_output == "metadata")
-        _lang = _state["language"] if Path(file_or_pattern).is_file() else target_language(file_or_pattern)
+        _lang = target_language(file_or_pattern)
 
         result = cmd_lookup(
             file_or_pattern=file_or_pattern,

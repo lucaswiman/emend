@@ -371,6 +371,13 @@ fn validate_syntax(code: &str, ext: &str, fragment: bool) -> PyResult<bool> {
     Ok(validate_syntax_rs(code, ext, fragment))
 }
 
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (before, after, ext="py"))]
+fn edit_breaks_syntax(before: &str, after: &str, ext: &str) -> PyResult<bool> {
+    Ok(refactor::edit_breaks_syntax_rs(before, after, ext))
+}
+
 fn parses_clean(code: &str, ext: &str) -> bool {
     match pattern::parse_raw(code, ext) {
         Some(tree) => {
@@ -493,6 +500,7 @@ fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(collect_comments, m)?)?;
     m.add_function(wrap_pyfunction!(parse_string_literal, m)?)?;
     m.add_function(wrap_pyfunction!(validate_syntax, m)?)?;
+    m.add_function(wrap_pyfunction!(edit_breaks_syntax, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_spans_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_multi_pattern_spans_in_files, m)?)?;

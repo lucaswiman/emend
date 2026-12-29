@@ -1428,7 +1428,10 @@ class AnalysisStore:
                     revisions, base_snapshot_id=graph.snapshot.base_snapshot_id
                 )
                 detached.clear_snapshot_marker()
-                detached.publish_snapshot(snapshot)
+                detached.publish_snapshot(
+                    snapshot,
+                    invalid_indexes=graph.invalid_compiler_indexes() & {r.file_path for r in revisions},
+                )
                 detached.bind_snapshot(
                     snapshot,
                     source_overrides=getattr(graph, "_source_overrides", None),

@@ -34,34 +34,53 @@ for mode in ("exact", "sequence"):
 '''
 
 
+def _check_wheel(wheel_path, extract_dir, project_dir):
+    with zipfile.ZipFile(wheel_path) as archive:
+        expected = {f"emend/languages/{lang}/config.toml" for lang in LANGUAGES}
+        expected.update({
+            "emend/languages/lean/Verify.lean",
+            "emend/languages/lean/plugin.py",
+            "emend/languages/lean/verification.py",
+        })
+        assert expected <= set(archive.namelist()), "wheel missing language resources"
+        archive.extractall(extract_dir)
+    subprocess.run(
+        [sys.executable, "-c", SMOKE, str(extract_dir), *sorted(LANGUAGES)],
+        cwd=project_dir, env={**os.environ, "PYTHONPATH": str(extract_dir)}, check=True,
+    )
+
+
 def main(wheel, sdist):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        package, project = root / "wheel", root / "project"
+        project = root / "project"
         project.mkdir()
-        with zipfile.ZipFile(wheel) as archive:
-            expected = {f"emend/languages/{lang}/config.toml" for lang in LANGUAGES}
-            assert expected <= set(archive.namelist()), "wheel missing language configs"
-            archive.extractall(package)
-        subprocess.run(
-            [sys.executable, "-c", SMOKE, str(package), *sorted(LANGUAGES)],
-            cwd=project, env={**os.environ, "PYTHONPATH": str(package)}, check=True,
-        )
+        _check_wheel(wheel, root / "wheel", project)
         with tarfile.open(sdist) as archive:
             names = archive.getnames()
             prefix = names[0].split("/")[0]
             expected = {f"{prefix}/src/emend/languages/{lang}/config.toml" for lang in LANGUAGES}
-            expected.add(f"{prefix}/src/emend/languages/lean/Verify.lean")
+            expected.update({
+                f"{prefix}/src/emend/languages/lean/Verify.lean",
+                f"{prefix}/src/emend/languages/lean/plugin.py",
+                f"{prefix}/src/emend/languages/lean/verification.py",
+            })
             assert expected <= set(names), "sdist missing language resources"
             archive.extractall(root / "sdist", filter="data")
         source = root / "sdist" / prefix
         # Reused Cargo targets can hide missing include_str! inputs when tarball
         # timestamps are older than existing build artifacts.
         (source / "rust/src/scope.rs").touch()
+        rebuilt_dir = root / "rebuilt"
         subprocess.run(
             [sys.executable, "-m", "maturin", "build", "--interpreter", sys.executable,
-             "--out", str(root / "rebuilt")], cwd=source, check=True,
+             "--out", str(rebuilt_dir)], cwd=source, check=True,
         )
+        rebuilt_wheels = list(rebuilt_dir.glob("*.whl"))
+        assert len(rebuilt_wheels) == 1, f"expected one rebuilt wheel, found {rebuilt_wheels}"
+        rebuilt_project = root / "rebuilt-project"
+        rebuilt_project.mkdir()
+        _check_wheel(rebuilt_wheels[0], root / "rebuilt-wheel", rebuilt_project)
 
 
 if __name__ == "__main__":

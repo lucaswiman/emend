@@ -4,9 +4,9 @@ A Python refactoring CLI built on [tree-sitter](https://tree-sitter.github.io/tr
 
 Two complementary systems: **structured edits** use selectors like `file.py::func[params][0]` for precise changes to symbol metadata, and **pattern transforms** use capture variables like `print($X)` → `logger.info($X)` for code-pattern search and replace.
 
-[Experimental Lean 4 support](docs/languages.rst#lean-4) includes theorem and proof selectors, structural search, lint fixes, and reference and impact analysis using Lean’s compiler indexes. Try `emend -L lean find sorry .` or `emend find 'Demo.lean::Demo.twice_zero[proof]'`.
+[Experimental Lean 4 support](https://lucaswiman.github.io/emend/languages.html#lean-4) includes theorem and proof selectors, structural search, lint fixes, and reference and impact analysis using Lean’s compiler indexes. Try `emend -L lean find sorry .` or `emend find 'Demo.lean::Demo.twice_zero[proof]'`.
 
-In a trusted Lean project, [inspect the initial goal](docs/languages.rst#lean-proof-states) with `emend analyze goals 'Demo.lean::Demo.twice_zero' --json`. [Verified proof edits](docs/languages.rst#compiler-verified-proof-edits) can also return goals and hypotheses when a tactic fails.
+In a trusted Lean project, [inspect the initial goal](https://lucaswiman.github.io/emend/languages.html#lean-proof-states) with `emend analyze goals 'Demo.lean::Demo.twice_zero' --json`. [Verified proof edits](https://lucaswiman.github.io/emend/languages.html#compiler-verified-proof-edits) can also return goals and hypotheses when a tactic fails.
 
 ## Installation
 

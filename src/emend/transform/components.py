@@ -368,5 +368,4 @@ def _extract_string_content_from_text(text: str, ext: str = "py") -> str | None:
     Returns None for non-string text or complex strings that cannot be
     trivially unwrapped (f-strings, concatenated strings).
     """
-    import emend.emend_core as _rust
     return _rust.parse_string_literal(text, ext)

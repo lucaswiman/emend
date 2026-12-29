@@ -21,9 +21,12 @@ def lean(tmp_path_factory):
     if not executable:
         pytest.skip("Lean not installed")
     tmp_path = tmp_path_factory.mktemp("lean-version")
-    version = subprocess.run([executable, "--version"], cwd=tmp_path, capture_output=True, timeout=15)
-    if version.returncode:
-        pytest.skip("No default Lean toolchain")
+    try:
+        version = subprocess.run([executable, "--version"], cwd=tmp_path, capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pytest.skip("No working default Lean toolchain")
+    if version.returncode or b"version 4." not in version.stdout:
+        pytest.skip("No default Lean 4 toolchain")
     return executable
 
 

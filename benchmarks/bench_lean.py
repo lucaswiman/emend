@@ -8,7 +8,8 @@ Only run with trusted projects and candidate code. Lean elaboration can run IO.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -65,7 +66,8 @@ def problems(root: Path, count: int) -> list[Problem]:
             continue
         raw = (root / path).read_bytes()
         ranges = _rust.declaration_ranges(raw.decode(), "proof", "lean")
-        items = [r for r in ranges if r["kind"] == "theorem"]
+        counts = Counter(tuple(r["path"]) for r in ranges)
+        items = [r for r in ranges if r["kind"] == "theorem" and counts[tuple(r["path"])] == 1]
         items.sort(key=lambda r: sha256(".".join(r["path"]).encode()).digest())
         groups.append((path, raw, items))
     selected = []
@@ -123,6 +125,9 @@ def masked_target(task: Problem, toolchain: str):
         root = Path(folder)
         if toolchain:
             (root / "lean-toolchain").write_text(toolchain)
+        else:
+            # Keep find_project_root inside the temporary module root even without a toolchain file.
+            (root / ".git").touch()
         selector = parse_extended_selector(task.id)
         path = root / selector.file_path
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,7 +166,9 @@ def configure_lean(root: Path) -> str:
     package_dir = root.parent if root.parent.name == "packages" else root / ".lake/packages"
     libs.extend(sorted(package_dir.glob("*/.lake/build/lib/lean")))
     libs.extend(Path(p).resolve() for p in os.environ.get("LEAN_PATH", "").split(os.pathsep) if p)
-    os.environ["LEAN_PATH"] = os.pathsep.join(dict.fromkeys(str(p) for p in libs if p.is_dir()))
+    lean_path = os.pathsep.join(dict.fromkeys(str(p) for p in libs if p.is_dir()))
+    if lean_path:
+        os.environ["LEAN_PATH"] = lean_path
     toolchain_file = root / "lean-toolchain"
     return toolchain_file.read_text().strip() if toolchain_file.is_file() else ""
 
@@ -181,8 +188,19 @@ def export_prompts(tasks: list[Problem], args: argparse.Namespace, toolchain: st
     # silently change the paired sample or leave a truncated prompts file.
     if args.export.exists():
         raise ValueError(f"Output already exists: {args.export}")
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        lines = list(pool.map(prompt, tasks))
+    if not args.export.parent.is_dir():
+        raise ValueError(f"Output directory does not exist: {args.export.parent}")
+    pool = ThreadPoolExecutor(max_workers=args.jobs)
+    try:
+        futures = {pool.submit(prompt, task): i for i, task in enumerate(tasks)}
+        lines = [""] * len(tasks)
+        for future in as_completed(futures):
+            lines[futures[future]] = future.result()
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
     with args.export.open("x", encoding="utf-8") as out:
         for line in lines:
             print(line, file=out)
@@ -199,7 +217,9 @@ def metrics(groups: list[list[dict]], *, controls: bool = False) -> dict:
         summary["restored"] = sum(group[0]["verified"] for group in groups)
         summary["false_accepts"] = sum(group[1]["verified"] for group in groups)
         summary["missed_sorry"] = sum(
-            "sorryAx" not in a.get("errors", ()) for a in attempts if a["control"] == "sorry"
+            "sorryAx" not in a.get("errors", ())
+            for a in attempts
+            if a["control"] == "sorry" and "failure" not in a
         )
     else:
         attempted = [group for group in groups if group]
@@ -243,6 +263,8 @@ def main() -> int:
         parser.error("Expected positive --limit, --jobs and --timeout")
     if args.with_goals and not args.export:
         parser.error("--with-goals requires --export")
+    if args.proof is not None and not args.proof.strip():
+        parser.error("Expected non-empty --proof")
     root = args.mathlib.resolve()
     try:
         tasks = problems(root, args.limit)
@@ -262,11 +284,16 @@ def main() -> int:
     except (ValueError, OSError) as error:
         parser.error(str(error))
 
-    try:
-        rev = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], text=True, capture_output=True)
-        revision = rev.stdout.strip() if rev.returncode == 0 else None
-    except FileNotFoundError:
-        revision = None  # Scoring an unpacked checkout does not require Git.
+    revision = None
+    if (root / ".git").exists():
+        try:
+            rev = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"],
+                text=True, capture_output=True, timeout=10,
+            )
+            revision = rev.stdout.strip() if rev.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired):
+            revision = None  # Scoring an unpacked checkout does not require Git.
     controls = supplied is None and args.proof is None and not paired
 
     def run(pair):

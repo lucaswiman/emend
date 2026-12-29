@@ -131,7 +131,14 @@ def edit_set_cmd(
                 remove=rm, has_filters=bool(type_engine or returns),
             )
         if verify_timeout is not None:
-            raise ValueError("--verify-timeout requires --verify")
+            error = ValueError("--verify-timeout requires --verify")
+            if json_output:
+                emit_json({
+                    "selector": selector, "verified": False, "applied": False, "diff": "", "details": {},
+                    "diagnostics": [{"severity": "error", "kind": "ValueError", "message": str(error)}],
+                }, ensure_ascii=False)
+                raise typer.Exit(2)
+            raise error
         # Create TypeOracle when --type-engine or --returns is specified
         oracle = None
         if type_engine is not None or returns:
@@ -147,7 +154,7 @@ def edit_set_cmd(
             language=target_language(selector),
         )
         if json_output:
-            emit_json({"selector": selector, "applied": bool(apply and result), "diff": result})
+            emit_json({"selector": selector, "applied": bool(apply and result), "diff": result}, ensure_ascii=False)
         else:
             print(result, end='')
 
@@ -592,7 +599,9 @@ def batch_cmd(
                         "expected a mapping of settings (e.g. 'selector', 'value')"
                     )
 
-                if op_args.keys() & {"verify", "verify_timeout", "verify-timeout"}:
+                if (op_args.get("verify")
+                        or op_args.get("verify_timeout") is not None
+                        or op_args.get("verify-timeout") is not None):
                     raise ValueError(
                         f"Operation #{i+1}: batch does not support verification. "
                         "Use 'edit set --verify' for a single proof."

@@ -109,6 +109,8 @@ def compile_constraint_to_rust_ir(
         trimmed = constraint.strip()
         if trimmed in contexts:
             return {"type": "node_kind_match", "kinds": [trimmed]}
+        if trimmed and all(c.isalnum() or c == "_" for c in trimmed):
+            raise ValueError(f"Unknown inside/not_inside constraint: {constraint!r}")
         return compile_pattern_to_rust_ir(trimmed, language=language, extension=extension)
 
     if constraint == "def":

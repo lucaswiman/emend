@@ -35,7 +35,7 @@ fn language_from_ext(ext: &str) -> Option<&'static str> {
         "py" | "pyi" => "python",
         "ts" => "typescript",
         "tsx" | "jsx" => "tsx",
-        "js" => "typescript",
+        "js" | "mjs" | "cjs" => "typescript",
         "rs" => "rust",
         "lean" => "lean",
         "html" | "htm" => "html",
@@ -255,9 +255,7 @@ impl PyNode {
 
 /// Parse `source` according to file extension `ext` and return a `PyTree`.
 ///
-/// Returns `None` if the parser fails (tree-sitter virtually never returns
-/// `None`, but the option keeps the API honest). Unknown extensions fall
-/// back to the Python grammar, matching `parse_raw`.
+/// Returns `None` if `ext` is unknown or the parser fails.
 #[pyfunction]
 pub fn parse_source(source: &str, ext: &str) -> Option<PyTree> {
     let lang = language_from_ext(ext)?;

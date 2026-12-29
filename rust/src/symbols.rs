@@ -1123,6 +1123,9 @@ pub(crate) fn collect_symbols_from_tree(
     let source_bytes = source.as_bytes();
     let root = tree.root_node();
     if let Some(ns) = &cfg.symbols.namespaces {
+        if max_depth == 0 {
+            return Vec::new();
+        }
         return crate::namespaces::collect(root, source_bytes, cfg, ns, selector);
     }
     let mut defined_names_stack: Vec<std::collections::HashSet<String>> =

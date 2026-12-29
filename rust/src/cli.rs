@@ -606,6 +606,14 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
         [file] if has_namespaces(file) && !expression && !q.contains("::") => {
             Some(format!("{file}::{q}"))
         }
+        files if files.len() > 1
+            && !expression
+            && !q.contains("::")
+            && !q.contains('$')
+            && files.iter().all(|f| has_namespaces(f)) =>
+        {
+            return Err("Multiple file scopes are only supported for pattern searches.".into());
+        }
         _ => None,
     };
     let q = scoped.as_deref().unwrap_or(q);
@@ -613,9 +621,9 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
         pattern_only("selector")?;
         let sel = parse_extended_selector_rs(q)?;
         if sel.component.is_some() {
-            output_in("component", &["location", "code", "json"])?;
+            output_in("component", &["code", "json"])?;
         } else {
-            output_in("symbol", &["location", "summary", "code", "json"])?;
+            output_in("symbol", &["summary", "code", "json"])?;
         }
         let content = std::fs::read_to_string(&sel.file_path)
             .map_err(|e| format!("failed to read {}: {e}", sel.file_path))?;
@@ -1842,8 +1850,16 @@ fn run_tool(sub: ToolSub) -> Result<i32, String> {
     match sub {
         ToolSub::Index { path, json: as_json } => {
             let root = project_root_from(path.as_deref());
-            let stats = index_symbols_to_parse_db(&root, &[])?;
             let files = collect_source_files_rs(&root);
+            for file in &files {
+                let ext = file_extension(file).to_lowercase();
+                if crate::scope::config_for_ext(&ext).language.compiler_references {
+                    return Err(format!(
+                        "compiler-backed .{ext} project analysis is unsupported by the native binary"
+                    ));
+                }
+            }
+            let stats = index_symbols_to_parse_db(&root, &[])?;
             let facts_path = cache_dir_for(&root).join("facts.db");
             let (_db, fact_files) =
                 NativeFactDb::build_from_project(facts_path.to_str(), &root, &files)?;

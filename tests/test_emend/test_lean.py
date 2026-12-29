@@ -115,8 +115,10 @@ def test_cli_search(source):
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["matches"][0]["captures"] == {"X": "0"}
     result = runner.invoke(app, ["find", f"{source}::A.B.*[proof]", "--output=json"])
+    assert result.exit_code == 0, result.output
     assert [m["symbol"] for m in json.loads(result.stdout)] == ["A.B.eq₁", "A.B.zero'"]
     result = runner.invoke(app, ["-L", "lean", "find", "twice $X", str(source.parent), "--output=count"])
+    assert result.exit_code == 0, result.output
     assert result.stdout.strip() == "1"
 
 
@@ -162,6 +164,7 @@ def f := oldAPI 42
     other = tmp_path / "Demo.py"
     other.write_text("sorry\n")
     result = CliRunner().invoke(app, ["find", "sorry", str(source), "--output=count"])
+    assert result.exit_code == 0, result.output
     assert result.stdout.strip() == "2"
     rule = LintRule(name="no-sorry", language="lean", find="sorry", message="Complete proof")
     assert [v.line for v in run_lint([rule], [str(source), str(other)])] == [3]
@@ -174,7 +177,8 @@ def f := oldAPI 42
     message: Use newAPI
 """)
     result = CliRunner().invoke(app, ["check", str(source), "--config", str(config), "--fix", "--json"])
-    assert result.exit_code in (0, 1), result.output
+    assert result.exit_code == 1, result.output
+    assert [v["rule"] for v in json.loads(result.stdout)] == ["migrate"]
     assert "newAPI 42" in source.read_text()
 
 
@@ -269,6 +273,8 @@ def test_compiler_index_invalidation_and_overlays(tmp_path, caplog):
     assert reads() == [(2, 9)]
     assert "lake build" not in caplog.text
     path.write_text("def f := 0\ndef g := 2\n")
+    newer = max(path.stat().st_mtime_ns, index.stat().st_mtime_ns + 1_000_000)
+    os.utime(path, ns=(newer, newer))
     assert not reads()
 
 
@@ -284,6 +290,9 @@ def test_explicit_index_includes_compiler_references(tmp_path, monkeypatch):
     ])
     result = CliRunner().invoke(app, ["tool", "index", ".", "--type-engine=none"])
     assert result.exit_code == 0, result.output
+    published = AnalysisStore.open(tmp_path).published_facts()
+    assert published is not None
+    assert published.impact_closure({"src.Main.f"})["impacted"] == {"src.Main.g"}
     target = selector(f"{path}::f")
     assert [r.line for r in find_references(target, reads_only=True)] == [2]
     assert find_impact([target]).impacted_symbols == [f"{path}::g"]
@@ -384,9 +393,11 @@ def test_structured_declaration_queries(source):
     assert lookup(f"{source}::C.eq₁") == [rows[2]]
     assert lookup(f"{source}::C.eq₁[proof]") == [{"symbol": "C.eq₁", "value": "by trivial"}]
     result = runner.invoke(app, ["find", f"{source}::A.B.eq*", "--output=count"])
+    assert result.exit_code == 0, result.output
     assert result.stdout.strip() == "1"
     (source.parent / "Other.lean").write_text("theorem other : True := by trivial\n")
     result = runner.invoke(app, ["-L", "lean", "find", str(source.parent), "--kind=theorem", "-o", "json"])
+    assert result.exit_code == 0, result.output
     assert len(json.loads(result.stdout)) == 4
     glob = f"{source.parent}/*.lean::*[proof]"
     rows = lookup(glob)
@@ -395,8 +406,10 @@ def test_structured_declaration_queries(source):
     directory = runner.invoke(app, [
         "-L", "lean", "find", f"{source.parent}::*[proof]", "-o", "json",
     ])
+    assert directory.exit_code == 0, directory.output
     assert json.loads(directory.stdout) == rows
     result = runner.invoke(app, ["find", glob, "-o", "count"])
+    assert result.exit_code == 0, result.output
     assert result.stdout.strip() == str(len(rows))
 
 
@@ -669,3 +682,122 @@ def test_filtered_edits_do_not_publish_a_partial_migration(tmp_path):
     ])
     assert result.exit_code == 2
     assert path.read_text() == before
+
+
+def test_multiline_delimiters_and_literals_at_column_zero_remain_searchable_and_editable(tmp_path):
+    path = tmp_path / "Multiline.lean"
+    before = (
+        "theorem t : True := by\n  exact (\n    trivial\n)\n"
+        "def f : Nat :=\n1 +\n2\n"
+    )
+    path.write_text(before)
+    assert [m.line for m in find_pattern("trivial", str(path))] == [3]
+    assert get_component(selector(f"{path}::t[proof]")).endswith(")")
+    assert get_component(selector(f"{path}::f[body]")) == "1 +\n2"
+    set_component(selector(f"{path}::f[body]"), "3", apply=True)
+    assert "def f : Nat :=\n3\n" in path.read_text()
+
+
+def test_recovery_handles_bare_by_plus_broken_and_modifier_led_declarations(tmp_path):
+    path = tmp_path / "RecoverAll.lean"
+    before = (
+        "namespace Ω\n"
+        "theorem todo : True := by\n"
+        "private theorem broken : True := by\n  " + "(" * 32 + "\n"
+        "end Ω\n"
+        "theorem later : True := by rfl\n"
+    )
+    path.write_text(before)
+    syms = emend_core.collect_symbols_from_str(before, ext="lean")
+    assert [s["path"] for s in syms] == [["Ω", "todo"], ["later"]]
+    assert get_component(selector(f"{path}::later[proof]")) == "by rfl"
+    # Filtered edits through EditSession also succeed on recovered files.
+    result = CliRunner().invoke(app, [
+        "edit", "set", f"{path}::later[proof]", "by trivial", "--returns=True", "--apply",
+    ])
+    assert result.exit_code == 0, result.output
+    assert "theorem later : True := by trivial" in path.read_text()
+
+
+def test_set_simpa_using_succeeds_and_bare_by_at_eof_is_rejected(tmp_path):
+    path = tmp_path / "Simpa.lean"
+    before = "theorem t (p : Prop) (h : p) : p := by exact h\n"
+    path.write_text(before)
+    set_component(selector(f"{path}::t[proof]"), "by simpa [id] using h", apply=True)
+    assert path.read_text() == "theorem t (p : Prop) (h : p) : p := by simpa [id] using h\n"
+    with pytest.raises(ValueError, match="complete declaration component"):
+        set_component(selector(f"{path}::t[proof]"), "by", apply=True)
+    assert path.read_text() == "theorem t (p : Prop) (h : p) : p := by simpa [id] using h\n"
+
+
+def test_module_imports_component_and_scoped_find_without_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "Imports.lean"
+    path.write_text("import Foo.Basic\ntheorem t : True := by sorry\n")
+    res_imp = CliRunner().invoke(app, ["find", f"{path}::[imports]"])
+    assert res_imp.exit_code == 0, res_imp.output
+    assert "import Foo.Basic" in res_imp.stdout
+    res_sorry = CliRunner().invoke(app, ["-L", "lean", "find", "sorry", "--output=count"])
+    assert res_sorry.exit_code == 0, res_sorry.output
+    assert res_sorry.stdout.strip() == "1"
+
+
+def test_unknown_within_constraint_is_rejected_for_lean(tmp_path):
+    path = tmp_path / "Demo.lean"
+    path.write_text("theorem t : True := by sorry\n")
+    with pytest.raises(ValueError, match="Unknown inside/not_inside constraint"):
+        find_pattern("sorry", str(path), inside="theorm")
+
+
+def test_lean_unsupported_operations_and_deadcode_skip(tmp_path):
+    from emend.transform import find_dead_code, move_symbol, safe_delete
+
+    path = tmp_path / "Demo.lean"
+    path.write_text("def unused := 1\n")
+    assert list(find_dead_code(str(tmp_path))) == []
+    with pytest.raises(ValueError, match="unsupported"):
+        move_symbol(selector(f"{path}::unused"), str(tmp_path / "Other.lean"))
+    with pytest.raises(ValueError, match="unsupported"):
+        safe_delete(selector(f"{path}::unused"), cascade=True)
+
+
+def test_cli_edit_infers_non_lean_languages_without_dash_l(tmp_path):
+    ts = tmp_path / "app.ts"
+    ts.write_text("function greet(name: string): string {\n  console.log(name);\n  return name;\n}\n")
+    found = CliRunner().invoke(app, ["find", "console.log($X)", str(ts), "--output=json"])
+    assert found.exit_code == 0, found.output
+    assert json.loads(found.stdout)["matches"][0]["captures"] == {"X": "name"}
+    glob_res = CliRunner().invoke(app, ["find", f"{tmp_path}/*.ts::greet"])
+    assert glob_res.exit_code == 0 and "function greet" in glob_res.stdout
+    removed = CliRunner().invoke(app, ["edit", "rm", f"{ts}::greet", "--apply"])
+    assert removed.exit_code == 0, removed.output
+    assert "greet" not in ts.read_text()
+
+
+def test_python_wildcard_json_and_single_component_matching(tmp_path):
+    py = tmp_path / "mod.py"
+    py.write_text(
+        "def foo_one() -> int:\n    print(1)\n    return 1\n"
+        "def bar_two() -> int:\n    return 2\n"
+    )
+    res = CliRunner().invoke(app, ["find", f"{py}::foo_*", "--output=json"])
+    assert res.exit_code == 0, res.output
+    assert [r["name"] for r in json.loads(res.stdout)] == ["foo_one"]
+    res_match = CliRunner().invoke(app, ["find", f"{py}::foo_one[returns]", "--matching", "print($X)"])
+    assert res_match.exit_code == 0, res_match.output
+    assert res_match.stdout.strip() == "int"
+    res_nomatch = CliRunner().invoke(app, ["find", f"{py}::bar_two[returns]", "--matching", "print($X)"])
+    assert res_nomatch.exit_code == 0, res_nomatch.output
+    assert res_nomatch.stdout.strip() == ""
+
+
+def test_detached_facts_preserves_invalid_compiler_indexes(tmp_path):
+    path = tmp_path / "Main.lean"
+    path.write_text("def f := 0\n")
+    path.with_suffix(".ilean").write_text("{")
+    store = AnalysisStore.open(tmp_path)
+    detached = store.detached_facts()
+    try:
+        assert str(path.resolve()) in detached.invalid_compiler_indexes()
+    finally:
+        detached.close()

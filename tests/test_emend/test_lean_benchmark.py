@@ -17,8 +17,8 @@ def sample(tmp_path):
     return module
 
 
-def invoke(root, *args):
-    return subprocess.run([sys.executable, str(SCRIPT), str(root), "--limit", "1", *args],
+def invoke(root, *args, limit=1):
+    return subprocess.run([sys.executable, str(SCRIPT), str(root), "--limit", str(limit), *args],
                           cwd=root, capture_output=True, text=True, timeout=90)
 
 
@@ -49,7 +49,7 @@ def test_score_ordered_proof_attempts(sample, tmp_path, lean):
 def test_controls_check_an_invalid_term_and_sorry(sample, tmp_path, lean):
     source = sample.read_text() + "theorem second : True := trivial\n"
     sample.write_text(source)
-    result = invoke(tmp_path, "--limit", "2", "--jobs", "2")
+    result = invoke(tmp_path, "--jobs", "2", limit=2)
     assert result.returncode == 0, result.stderr
     summary = json.loads(result.stdout)["summary"]
     assert (summary["restored"], summary["false_accepts"]) == (2, 0)
@@ -109,7 +109,7 @@ def test_compare_scores_on_the_same_tasks(sample, tmp_path, lean):
 
     without.write_text(line("Demo.same", "by sorry") + line("other", "trivial"))
     with_goals.write_text(line("other", "by sorry") + line("Demo.same", "by rfl") + line("other", "trivial"))
-    result = invoke(tmp_path, "--limit", "2", "--compare", str(without), str(with_goals), "--jobs", "2")
+    result = invoke(tmp_path, "--compare", str(without), str(with_goals), "--jobs", "2", limit=2)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     summary = report["summary"]
@@ -156,3 +156,17 @@ def test_export_excludes_proofs_whose_helper_would_leak(sample, tmp_path):
     result = invoke(tmp_path, "--export", str(out))
     assert result.returncode == 2 and "0 selectable" in result.stderr
     assert not out.exists()
+
+
+def test_empty_proof_baseline_is_rejected_and_duplicate_theorems_skipped(sample, tmp_path):
+    result = invoke(tmp_path, "--proof", "   ")
+    assert result.returncode == 2 and "non-empty --proof" in result.stderr
+    sample.write_text(
+        "theorem dup : True := by trivial\n"
+        "theorem dup : True := by exact True.intro\n"
+        "theorem unique : True := by trivial\n"
+    )
+    out = tmp_path / "problems.jsonl"
+    exported = invoke(tmp_path, "--export", str(out))
+    assert exported.returncode == 0, exported.stderr
+    assert json.loads(out.read_text())["id"] == "Mathlib/Data/Nat/Basic.lean::unique[proof]"
