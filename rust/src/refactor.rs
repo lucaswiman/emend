@@ -1690,7 +1690,7 @@ fn set_component_edit(
     let cfg = &config_for_ext(ext).symbols;
     let replacement = match component {
         "returns" if stripped.is_empty() => String::new(),
-        "returns" if cfg.untyped_extensions.iter().any(|e| e == ext) => {
+        "returns" if cfg.untyped_extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) => {
             return Err(format!("Return type annotations are unsupported in .{ext} files"));
         }
         "returns" if !stripped.starts_with(cfg.return_type_prefix().trim()) => {

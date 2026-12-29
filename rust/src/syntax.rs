@@ -23,10 +23,8 @@ pub fn is_scoped_expression(query: &str, ext: &str) -> bool {
             return false;
         }
         let path = std::path::Path::new(left);
-        return !path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-            let ext = ext.to_ascii_lowercase();
-            crate::scope::config_for_ext(&ext).language.file_extensions.contains(&ext)
-        }) && !path.exists();
+        return path.extension().and_then(|e| e.to_str())
+            .and_then(crate::scope::known_config_for_ext).is_none() && !path.exists();
     }
     query.contains('$') || query.contains(char::is_whitespace)
         || pm.literal_patterns.iter().any(|p| p == query)

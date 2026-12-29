@@ -1,92 +1,68 @@
-//! Tree-sitter-based pattern matching for Python code.
+//! Tree-sitter-based pattern matching.
 
+use crate::scope::{config_for_ext, LanguageConfig};
 use crate::Match;
 use tree_sitter::{Node, Parser, Tree};
 
-/// Get a thread-local parser for a specific language.
-fn get_parser(lang_name: &str) -> Parser {
-    let mut parser = Parser::new();
-    let language = match lang_name {
-        "python" => tree_sitter_python::LANGUAGE,
-        "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-        "tsx" => tree_sitter_typescript::LANGUAGE_TSX,
-        "rust" => tree_sitter_rust::LANGUAGE,
-        "html" => tree_sitter_html::LANGUAGE,
-        "css" => tree_sitter_css::LANGUAGE,
-        "sql" => tree_sitter_sequel::LANGUAGE,
-        "jinja2" => tree_sitter_jinja2::LANGUAGE,
-        "lean" => tree_sitter_lean::LANGUAGE,
-        "datalog" => tree_sitter_souffle::LANGUAGE,
-        _ => tree_sitter_python::LANGUAGE,
+/// JSX-bearing files use the TSX grammar within the TypeScript config.
+pub(crate) fn uses_tsx_grammar(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx")
+}
+
+fn parser_for_config(ext: &str, config: &LanguageConfig) -> Result<Parser, String> {
+    let language = match config.language.tree_sitter_grammar.as_str() {
+        "tree-sitter-python" | "python" => tree_sitter_python::LANGUAGE,
+        "tree-sitter-typescript" | "typescript" => {
+            if uses_tsx_grammar(ext) {
+                tree_sitter_typescript::LANGUAGE_TSX
+            } else {
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT
+            }
+        }
+        "tree-sitter-rust" | "rust" => tree_sitter_rust::LANGUAGE,
+        "tree-sitter-html" | "html" => tree_sitter_html::LANGUAGE,
+        "tree-sitter-css" | "css" => tree_sitter_css::LANGUAGE,
+        "tree-sitter-sequel" | "tree-sitter-sql" | "sql" => tree_sitter_sequel::LANGUAGE,
+        "tree-sitter-jinja2" | "jinja2" => tree_sitter_jinja2::LANGUAGE,
+        "tree-sitter-lean" | "lean" => tree_sitter_lean::LANGUAGE,
+        "tree-sitter-souffle" | "datalog" => tree_sitter_souffle::LANGUAGE,
+        other => return Err(format!("tree-sitter grammar {other:?} is not compiled in")),
     };
-    parser
-        .set_language(&language.into())
-        .expect("Failed to set language");
-    parser
+    let mut parser = Parser::new();
+    parser.set_language(&language.into()).map_err(|e| e.to_string())?;
+    Ok(parser)
 }
 
-/// Parse source into a tree-sitter Tree using the named language grammar.
-fn parse(source: &str, lang_name: &str, config: &crate::scope::LanguageConfig) -> Option<Tree> {
-    let mut parser = get_parser(lang_name);
-    let bytes = source.as_bytes();
-    let tree = parser.parse(bytes, None)?;
-    if let Some(ns) = &config.symbols.namespaces {
-        return Some(crate::namespaces::recover(&mut parser, &tree, bytes, config, ns)
-            .unwrap_or(tree));
-    }
-    Some(tree)
-}
-
-/// Parse with the compiled grammar selected by an immutable language config.
-/// The actual extension chooses TSX for JSX-bearing TypeScript/JavaScript.
 pub(crate) fn parse_for_config(
     source: &str,
     ext: &str,
-    config: &crate::scope::LanguageConfig,
+    config: &LanguageConfig,
 ) -> Result<Option<Tree>, String> {
-    let configured = config.language.tree_sitter_grammar.as_str();
-    let grammar = match configured {
-        "tree-sitter-python" | "python" => "python",
-        "tree-sitter-typescript" | "typescript" if matches!(ext, "tsx" | "jsx") => "tsx",
-        "tree-sitter-typescript" | "typescript" => "typescript",
-        "tree-sitter-rust" | "rust" => "rust",
-        "tree-sitter-html" | "html" => "html",
-        "tree-sitter-css" | "css" => "css",
-        "tree-sitter-sequel" | "tree-sitter-sql" | "sql" => "sql",
-        "tree-sitter-jinja2" | "jinja2" => "jinja2",
-        "tree-sitter-lean" | "lean" => "lean",
-        "tree-sitter-souffle" | "datalog" => "datalog",
-        other => return Err(format!("tree-sitter grammar {other:?} is not compiled in")),
+    let mut parser = parser_for_config(ext, config)?;
+    let bytes = source.as_bytes();
+    let Some(tree) = parser.parse(bytes, None) else {
+        return Ok(None);
     };
-    Ok(parse(source, grammar, config))
+    if let Some(ns) = &config.symbols.namespaces {
+        return Ok(Some(crate::namespaces::recover(&mut parser, &tree, bytes, config, ns)
+            .unwrap_or(tree)));
+    }
+    Ok(Some(tree))
 }
 
 pub(crate) fn parse_python(source: &str) -> Option<Tree> {
     parse_raw(source, "py")
 }
 
-fn grammar_for_extension(ext: &str) -> &'static str {
-    match ext {
-        "ts" | "js" | "mjs" | "cjs" => "typescript", // JS uses TS grammar
-        "tsx" | "jsx" => "tsx",
-        "rs" => "rust",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "sql" => "sql",
-        "jinja" | "jinja2" | "j2" => "jinja2",
-        "lean" => "lean",
-        "dl" | "datalog" => "datalog",
-        _ => "python",
-    }
-}
-
 /// Validation and pattern compilation must see the unabridged syntax tree.
 pub(crate) fn parse_raw(source: &str, ext: &str) -> Option<Tree> {
-    get_parser(grammar_for_extension(ext)).parse(source.as_bytes(), None)
+    parser_for_config(ext, config_for_ext(ext))
+        .expect("bundled grammar must be compiled in")
+        .parse(source.as_bytes(), None)
 }
 
 pub(crate) fn parse_by_extension(source: &str, ext: &str) -> Option<Tree> {
-    parse(source, grammar_for_extension(ext), crate::scope::config_for_ext(ext))
+    parse_for_config(source, ext, config_for_ext(ext)).expect("bundled grammar must be compiled in")
 }
 
 /// Compile a single command or a term in a grammar-provided command context.
@@ -94,7 +70,7 @@ pub(crate) fn parse_by_extension(source: &str, ext: &str) -> Option<Tree> {
 pub(crate) fn contextual_pattern<T>(
     source: &str,
     ext: &str,
-    config: &crate::scope::LanguageConfig,
+    config: &LanguageConfig,
     compile: impl Fn(Node, &[u8]) -> T,
 ) -> Option<T> {
     let pm = &config.pattern_matching;
@@ -243,7 +219,7 @@ where
 /// Returns a list of (name, line, start_col, end_col) tuples, all 0-indexed
 /// (tree-sitter native rows and byte columns).  Used by type_oracle to collect
 /// symbol positions from the parse tree.
-pub fn collect_identifier_positions(source: &str, ext: &str, config: &crate::scope::LanguageConfig) -> Result<Vec<(String, usize, usize, usize)>, String> {
+pub fn collect_identifier_positions(source: &str, ext: &str, config: &LanguageConfig) -> Result<Vec<(String, usize, usize, usize)>, String> {
     let tree = match parse_for_config(source, ext, config)? {
         Some(t) => t,
         None => return Ok(vec![]),

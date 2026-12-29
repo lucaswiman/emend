@@ -794,11 +794,7 @@ fn run_selector_edit(
     let sel = parse_extended_selector_rs(selector)?;
     let content = std::fs::read_to_string(&sel.file_path)
         .map_err(|e| format!("failed to read {}: {e}", sel.file_path))?;
-    let ext = Path::new(&sel.file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("py");
-
+    let ext = file_extension(&sel.file_path);
     let updated = edit_selector_rs(&content, &sel, ext, edit)?;
     let diff = unified_diff_rs(&sel.file_path, &content, &updated);
     if apply && updated != content {

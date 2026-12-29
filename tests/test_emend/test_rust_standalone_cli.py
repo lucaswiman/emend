@@ -1720,7 +1720,7 @@ def test_lean_patterns_and_proof_edit(tmp_path):
     assert unsupported.returncode == 2 and "unsupported" in unsupported.stderr
 
 
-@pytest.mark.parametrize("name", ["app.js", "app.mjs", "app.cjs"])
+@pytest.mark.parametrize("name", ["app.js", "app.mjs", "app.cjs", "app.MjS"])
 def test_javascript_module_extensions_use_the_typescript_grammar(tmp_path, name):
     root = _project(tmp_path / "proj", {name: "const x = 1;\nfunction f(a) { return g(a); }\n"})
     args = ["find", f"{name}::f", "-o", "code"]
@@ -1758,6 +1758,7 @@ def test_cross_extension_module_rename(tmp_path):
     ("a.ts", "function f() { return 1; }", "returns", "number",
      "function f(): number { return 1; }"),
     ("a.rs", "fn f() -> u8 { 1 }", "returns", "u32", "fn f() -> u32 { 1 }"),
+    ("Demo.LEAN", "def f : Nat := 1", "body", "2", "def f : Nat := 2"),
 ])
 def test_inferred_language_component_edits(tmp_path, name, original, component, replacement, expected):
     args = ["edit", "set", f"{name}::f[{component}]", replacement, "--apply"]
@@ -1767,14 +1768,17 @@ def test_inferred_language_component_edits(tmp_path, name, original, component, 
         assert (root / name).read_text() == expected + "\n"
 
 
-@pytest.mark.parametrize("operation", ["add", "set"])
-def test_unsupported_component_syntax_never_written(tmp_path, operation):
-    source = "fn f() {}\n"
-    args = ["edit", operation, "a.rs::f[decorators]", "unsafe", "--apply"]
-    rust_root, py_root, rust, py = _apply_both(tmp_path, {"a.rs": source}, args)
+@pytest.mark.parametrize(("operation", "file", "source", "component", "value"), [
+    ("add", "a.rs", "fn f() {}\n", "decorators", "unsafe"),
+    ("set", "a.rs", "fn f() {}\n", "decorators", "unsafe"),
+    ("set", "a.MJS", "function f() { return 1; }\n", "returns", "number"),
+])
+def test_unsupported_component_syntax_never_written(tmp_path, operation, file, source, component, value):
+    args = ["edit", operation, f"{file}::f[{component}]", value, "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {file: source}, args)
     assert rust.returncode == py.returncode == 2
     for root in (rust_root, py_root):
-        assert (root / "a.rs").read_text() == source
+        assert (root / file).read_text() == source
 
 
 def test_mixed_file_arguments_are_rejected_before_writing(tmp_path):

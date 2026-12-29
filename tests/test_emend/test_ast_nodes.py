@@ -137,6 +137,19 @@ def test_parse_typescript_and_rust():
     assert rust_tree.root.kind == "source_file"
 
 
+@pytest.mark.parametrize(("ext", "source", "grammar", "node_kind"), [
+    ("LeAn", "def f : Nat := 1\n", "lean", "declaration"),
+    ("JsX", "const el = <span>value</span>;", "tsx", "jsx_element"),
+])
+def test_mixed_case_extension_selects_the_same_grammar_on_disk(tmp_path, ext, source, grammar, node_kind):
+    path = tmp_path / f"Demo.{ext}"
+    path.write_text(source)
+    for tree in (emend_core.parse_source(source, ext), emend_core.parse_file(str(path))):
+        assert tree is not None
+        assert tree.language == grammar
+        assert node_kind in {node.kind for node in _walk(tree.root)}
+
+
 def test_parse_source_unsupported_ext_returns_none():
     assert emend_core.parse_source("anything", "xyz-unknown") is None
 

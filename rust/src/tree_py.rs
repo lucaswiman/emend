@@ -27,23 +27,12 @@ use tree_sitter::{Node, Tree};
 
 use crate::pattern::parse_raw;
 
-/// Detect the tree-sitter language name from a file extension. Returns
-/// `None` for unknown extensions rather than silently falling back to
-/// Python, so that `parse_source` returns `None` for an unknown extension.
 fn language_from_ext(ext: &str) -> Option<&'static str> {
-    Some(match ext {
-        "py" | "pyi" => "python",
-        "ts" => "typescript",
-        "tsx" | "jsx" => "tsx",
-        "js" | "mjs" | "cjs" => "typescript",
-        "rs" => "rust",
-        "lean" => "lean",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "sql" => "sql",
-        "jinja" | "jinja2" | "j2" => "jinja2",
-        "dl" | "datalog" => "datalog",
-        _ => return None,
+    let config = crate::scope::known_config_for_ext(ext)?;
+    Some(if crate::pattern::uses_tsx_grammar(ext) {
+        "tsx"
+    } else {
+        config.language.name.as_str()
     })
 }
 
