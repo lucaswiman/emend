@@ -2,7 +2,9 @@
 
 import json
 import pytest
+from typer.testing import CliRunner
 from pathlib import Path
+from emend.cli import app
 from emend.component_selector import parse_extended_selector, ExtendedSelector
 from emend.transform import cmd_lookup, cmd_edit, cmd_add
 
@@ -174,6 +176,25 @@ class TestLookupFileGlob:
         )
         assert result.strip() == "2"
 
+    @pytest.mark.parametrize("filters", [{}, {"kind": ["method"]}])
+    def test_wildcard_query_only_reports_selected_symbols(self, tmp_path, filters):
+        path = tmp_path / "a.py"
+        path.write_text(
+            "class A:\n    def f(self): pass\n\nclass B:\n    def g(self): pass\n"
+        )
+        result = cmd_lookup(str(path), f"{path}::A.*", paths_only=True, **filters)
+        assert result.splitlines() == [f"{path}::A.f"]
+
+    def test_directory_summary_skips_undecodable_files(self, tmp_path):
+        (tmp_path / "a.py").write_text("def first(): pass\n")
+        (tmp_path / "b.py").write_bytes(b'x = "\xe9"\n')
+        (tmp_path / "c.py").write_text("def last(): pass\n")
+        result = CliRunner().invoke(app, ["find", str(tmp_path), "--output=summary"])
+        assert result.exit_code == 0, result.output
+        assert "first" in result.stdout and "last" in result.stdout
+        single = CliRunner().invoke(app, ["find", str(tmp_path / "b.py"), "--output=summary"])
+        assert single.exit_code == 2
+
 
 # ============================================================================
 # cmd_edit with file globs
@@ -197,6 +218,21 @@ class TestEditFileGlob:
             assert (tmp_path / name).read_text() == f"def hello() -> int:\n    return '{greeting}'\n"
         assert result.count("+def hello() -> int:") == 2
         assert (tmp_path / "c.py").read_text() == "def other() -> str:\n    pass\n"
+
+    def test_returns_filter_edits_a_repeated_path_once(self, tmp_path):
+        """Overloads share a path, which selects the first definition."""
+        path = tmp_path / "a.py"
+        path.write_text(
+            "@overload\ndef f(x: int) -> str: ...\n"
+            "@overload\ndef f(x: bytes) -> str: ...\n"
+            "def g() -> str: ...\n"
+        )
+        cmd_edit(f"{path}::*[returns]", "int", apply=True, returns_filter=["str"])
+        assert path.read_text() == (
+            "@overload\ndef f(x: int) -> int: ...\n"
+            "@overload\ndef f(x: bytes) -> str: ...\n"
+            "def g() -> int: ...\n"
+        )
 
     @pytest.mark.parametrize("returns_filter", [None, ["str"]])
     def test_edit_glob_no_match(self, tmp_path, returns_filter):

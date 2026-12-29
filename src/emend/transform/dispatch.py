@@ -192,7 +192,9 @@ def cmd_lookup(
         for fpath in files_to_query:
             source = read_source(fpath)
             symbols = query_symbols(Path(fpath), filters, type_oracle, source=source, language=language)
-            if target and target.symbol_path and (namespaced or matching):
+            # A bare "file::*" query lists nested symbols too.
+            if target and target.symbol_path and (
+                    namespaced or matching or target.symbol_path != ["*"]):
                 symbols = [s for s in symbols if matches_symbol_path(s.path_parts, target.symbol_path, depth=s.depth)]
             if matching:
                 contains = _body_filter(matching, fpath, source, language)
@@ -299,16 +301,17 @@ def _edit_targets(
                 yield [concrete]
             continue
         file_types = type_oracle.infer_file(path) if type_oracle is not None else None
-        targets = [
-            replace(concrete, symbol_path=list(symbol.path_parts))
-            for symbol in symbols
+        # Overloads and property accessors repeat a path, and a selector always
+        # resolves to the first of them. Edit that definition once.
+        paths = dict.fromkeys(
+            symbol.path_parts for symbol in symbols
             if matches_symbol_path(symbol.path_parts, selector.symbol_path, depth=symbol.depth)
             and _filter_by_returns_with_oracle(
                 symbol, returns_filter, case_insensitive=False, file_types=file_types,
             )
-        ]
-        if targets:
-            yield targets
+        )
+        if paths:
+            yield [replace(concrete, symbol_path=list(p)) for p in paths]
 
 
 def _dispatch_with_returns_filter(

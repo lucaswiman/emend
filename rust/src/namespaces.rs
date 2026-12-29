@@ -76,11 +76,15 @@ impl Scopes {
                     self.path.push(part.to_owned());
                 }
             }
-        } else if ns.unqualified_scopes.iter().any(|n| n == kind) {
-            self.depths.push(self.path.len());
+            return;
+        }
+        // Like namespaces, "section A.B" opens one scope per segment.
+        let count = || name.map_or(1, |n| segments(node_text(n, source)).count());
+        if ns.unqualified_scopes.iter().any(|n| n == kind) {
+            self.depths
+                .extend(std::iter::repeat_n(self.path.len(), count()));
         } else if kind == ns.close {
-            let count = name.map_or(1, |n| segments(node_text(n, source)).count());
-            for _ in 0..count {
+            for _ in 0..count() {
                 if let Some(depth) = self.depths.pop() {
                     self.path.truncate(depth);
                 }

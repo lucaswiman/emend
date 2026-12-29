@@ -22,7 +22,7 @@
 
 | File | Purpose |
 |------|---------|
-| `transform/` | Core engine package (was `transform.py`). Re-exports, from its 11 submodules, the names callers import as `from emend.transform import X`; everything else is imported from the defining submodule. Submodules: `__init__.py` (re-export facade), `cache.py` (SQLite `parse.db` and `facts.db` management), `components.py` (component access, modification, and diff generation), `deadcode.py` (dead code detection: symbols, blocks, modules, safe deletion), `dispatch.py` (unified command dispatch: lookup, edit, add), `impact.py` (impact analysis: reverse-caller BFS closure, diff-to-selector mapping), `index.py` (symbol index, QN cache, and venv index management), `patterns.py` (pattern matching, find, replace, copy, and symbol source utilities), `project_iter.py` (project file iteration, pattern search, and module utilities), `refs.py` (reference finding, callers, callees, and call graph generation), `rename_move.py` (symbol and module rename/move operations), `venv_index.py` (separate venv symbol cache backed by `parse_venv.db`). |
+| `transform/` | Core engine package (was `transform.py`). Re-exports, from its 12 submodules, the names callers import as `from emend.transform import X`; everything else is imported from the defining submodule. Submodules: `__init__.py` (re-export facade), `cache.py` (SQLite `parse.db` and `facts.db` management), `components.py` (component access, modification, and diff generation), `deadcode.py` (dead code detection: symbols, blocks, modules, safe deletion), `dispatch.py` (unified command dispatch: lookup, edit, add), `impact.py` (impact analysis: reverse-caller BFS closure, diff-to-selector mapping), `index.py` (symbol index, QN cache, and venv index management), `patterns.py` (pattern matching, find, replace, copy, and symbol source utilities), `project_iter.py` (project file iteration, pattern search, and module utilities), `refs.py` (reference finding, callers, callees, and call graph generation), `rename_move.py` (symbol and module rename/move operations), `venv_index.py` (separate venv symbol cache backed by `parse_venv.db`), `verification.py` (compiler-checked component edits and initial proof states, through the plugin's `edit_verifier`). |
 | `pattern.py` | Pattern parsing (backed by native Rust recursive-descent parser in `rust/src/syntax.rs`) and Rust IR compilation with `$METAVAR` support. |
 | `component_selector.py` | Extended selector parser (`file.py::Sym[component][accessor]`), backed by native Rust parser in `rust/src/syntax.rs`. |
 | `ast_commands.py` | List-symbols and copy-to commands (uses Rust `emend_core` for symbol collection). |
@@ -56,6 +56,7 @@
 | `language_registry.py` | Single source of truth for `language ↔ extensions` mapping, populated from `languages/*/config.toml`. `detect_language(path)`, `get_extensions(lang)`, `is_source_file(path)`. |
 | `language_plugins.py` | Multi-language plugin protocol: `LanguagePlugin`, `ImportHandler`, `CommentHandler`, `PatternCompiler`. Tree-sitter-backed default implementations consumed by Rust/TypeScript/Python plugins. |
 | `python_plugin.py` | Concrete Python `LanguagePlugin` (import handling, noqa parsing, pattern compilation). |
+| `languages/lean/` | Lean 4 plugin: `plugin.py` (`.ilean` compiler references), `verification.py` + `Verify.lean` (runs the project's own Lean toolchain for `edit set --verify` and `analyze goals`). Declaration scoping is in `rust/src/namespaces.rs`. |
 | `presets/` | Framework rule presets as YAML data files (Flask, Django, SQLAlchemy, FastAPI, Express, Axum, Diesel, Next.js, React, sqlx, node-sql, actix-web). Loaded by `trace_presets.get_preset()`. |
 | `project_config.py` | Project-level config: `EnvironmentLookupConfig`, loader for `.emend/config.toml` / `pyproject.toml [tool.emend]` / language defaults. |
 | `file_collection.py` | Cached project file discovery: `collect_source_files_scandir()`, `detect_project_languages()`. Single code path shared by CLI, lint, duplicates, and MCP. |
@@ -139,7 +140,7 @@ Hidden top-level aliases exist for most of these.
 
 | Command | Description |
 |---|---|
-| `set` | Replace a symbol component (e.g. body, decorators, parameters). |
+| `set` | Replace a symbol component (e.g. body, decorators, parameters). `--verify` checks a Lean `[proof]` with the project compiler first. |
 | `rm` (alias `remove`, `delete`) | Remove a symbol or component. |
 | `delete` | Safe delete with optional `--cascade` for transitive dead-code removal. Without `--cascade`, equivalent to `rm`. |
 | `add` (alias `insert`) | Insert into list components (parameters, decorators, bases, body). |
@@ -157,6 +158,7 @@ Read-only analysis.
 | Command | Description |
 |---|---|
 | `refs` (alias `references`) | Find references. Flags: `--writes-only`, `--reads-only`, `--calls-only`. |
+| `goals` | Initial Lean proof goals for a theorem, with its proof masked. |
 | `graph` | Call graph in plain / JSON / DOT format. |
 | `deadcode` (alias `dead-code`) | Find unreferenced code. Flags: `--kind`, `--include-private`, `--exclude-references-from`, `--no-strings`, `--no-last-reference`, `--all-files`, `--entry-point-decorator`, `--entry-point-name`, `--exclude-path`. |
 | `impact` | Reverse-caller closure for a diff or symbol set. Flags: `--diff`, `--output={symbols|tests|graph}`, `--max-depth`. |
@@ -223,7 +225,7 @@ If the Rust extension lacks a needed capability, extend it rather than working a
 The Python package (`src/emend/`) is the product: its CLI, MCP server and editor server are what users install, and it calls the Rust `emend_core` crate (`rust/src/`) for parsing, matching, facts, Datalog and flow evaluation:
 - **Syntax & matching**: `syntax.rs` (native pattern & selector parsers), `pattern.rs`, `matcher.rs`, `refactor.rs` (pattern compiler, parallel find/replace, unified diff, scope-aware rename).
 - **Analysis engines**: `scope.rs`, `symbols.rs`, `cfg.rs`, `fact_db.rs` (`PyFactDb` + pure-Rust `NativeFactDb`), `fact_rows.rs`, `fact_linker.rs`, `datalog.rs` (the CozoScript subset emend's queries and `datalog` policies use), `flow_blob.rs`, `flow_engine.rs` (`PyFlowEngine` + pure-Rust `NativeFlowEngine`), `duplicate.rs`, `dsl.rs`, `type_oracle.rs`, `rules_config.rs` (glob matcher + YAML rules/mappings loader).
-- Supported languages: Python, TypeScript/TSX/JS/JSX, Rust, HTML, CSS, SQL, Jinja2 (configs in `languages/<lang>/config.toml`).
+- Supported languages: Python, TypeScript/TSX/JS/JSX, Rust, HTML, CSS, SQL, Jinja2, Lean 4 (configs in `languages/<lang>/config.toml`).
 
 PyO3 bindings are gated behind the default `python` feature so the crate builds in two modes:
 - **Python extension (`maturin develop --release`, `make venv`)**: exports `emend_core` to Python.

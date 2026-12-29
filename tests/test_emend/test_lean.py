@@ -38,6 +38,23 @@ end A.B
     return path
 
 
+def test_dotted_section_opens_one_scope_per_segment():
+    code = """namespace Out
+section A.B
+theorem a : True := trivial
+end A.B
+section C.D
+end D
+theorem b : True := trivial
+end C
+theorem c : True := trivial
+end Out
+theorem d : True := trivial
+"""
+    syms = emend_core.collect_symbols_from_str(code, ext="lean")
+    assert [".".join(s["path"]) for s in syms] == ["Out.a", "Out.b", "Out.c", "d"]
+
+
 def test_grammar_and_namespace_paths(source):
     assert detect_language(source) == "lean"
     assert get_extensions("lean") == ["lean"]

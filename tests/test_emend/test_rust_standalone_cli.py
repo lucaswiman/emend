@@ -1698,6 +1698,14 @@ def test_lean_patterns_and_proof_edit(tmp_path):
     assert unsupported.returncode == 2 and "unsupported" in unsupported.stderr
 
 
+@pytest.mark.parametrize("name", ["app.js", "app.mjs", "app.cjs"])
+def test_javascript_module_extensions_use_the_typescript_grammar(tmp_path, name):
+    root = _project(tmp_path / "proj", {name: "const x = 1;\nfunction f(a) { return g(a); }\n"})
+    result = _run(["find", f"{name}::f", "-o", "code"], root)
+    assert result.returncode == 0, result.stderr
+    assert "return g(a)" in result.stdout
+
+
 def test_directory_defaults_do_not_rewrite_other_languages(tmp_path):
     files = {"demo.py": "x = 42\n", "Demo.lean": "def x := 42\n"}
     rust_root, py_root, rust, py = _apply_both(

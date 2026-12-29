@@ -87,6 +87,15 @@ private def proofEnd? (tree : InfoTree) (start : String.Pos.Raw) : Option Nat :=
       guard (r.start == start)
       return r.stop.byteIdx
 
+-- A replacement may end in comments, which are not part of the term. Each
+-- must close within the replacement, or it would hide the source after it.
+private def isTrivia (input : String) (start stop : String.Pos.Raw) (env : Environment) : Bool :=
+  let newline := if stop.atEnd input || String.Pos.Raw.get input stop == '\n' then "\n" else ""
+  let text := String.Pos.Raw.extract input start stop ++ newline
+  let ctx := Parser.mkInputContext (text ++ "x") "<proof>"
+  let state := Parser.whitespace.run ctx { env, options := {} } {} (Parser.mkParserState ctx.inputString)
+  !state.hasError && state.pos == text.rawEndPos
+
 private def proofState? (cmd : SelectedCommand) (fm : FileMap)
     (start stop : String.Pos.Raw) (dependsOnSorry : Bool) : IO (Option Json) := do
   let (parsed, tree) := cmd
@@ -172,10 +181,12 @@ unsafe def main (args : List String) : IO UInt32 := do
   let ((some ranges, axioms), _) ← query.toIO {fileName := filename, fileMap} {env}
     | report "noRange"
       return 1
+  let declEnd := min termEnd (fileMap.ofPosition ranges.range.endPos).byteIdx
+  let proofEnd := if declEnd < stop && isTrivia input ⟨declEnd⟩ ⟨stop⟩ env then stop else declEnd
   let fields ← if axioms.contains `sorryAx then stateFields true else pure []
   report "checked" <| fields ++ [
     ("theorem", toJson name.toString),
     ("nameEnd", toJson (fileMap.ofPosition ranges.selectionRange.endPos).byteIdx),
-    ("end", toJson (min termEnd (fileMap.ofPosition ranges.range.endPos).byteIdx)),
+    ("end", toJson proofEnd),
     ("axioms", toJson ((axioms.qsort Name.lt).map Name.toString))]
   return 0

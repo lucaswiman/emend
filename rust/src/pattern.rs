@@ -67,7 +67,7 @@ pub(crate) fn parse_python(source: &str) -> Option<Tree> {
 
 fn grammar_for_extension(ext: &str) -> &'static str {
     match ext {
-        "ts" | "js" => "typescript", // JS uses TS grammar
+        "ts" | "js" | "mjs" | "cjs" => "typescript", // JS uses TS grammar
         "tsx" | "jsx" => "tsx",
         "rs" => "rust",
         "html" | "htm" => "html",

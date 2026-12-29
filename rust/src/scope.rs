@@ -4300,7 +4300,7 @@ impl LanguageConfig {
         let lang_dir = project_root.join("languages");
         let lang_name = match ext {
             "py" | "pyi" => "python",
-            "ts" | "tsx" | "js" | "jsx" => "typescript",
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => "typescript",
             "rs" => "rust",
             "html" | "htm" => "html",
             "css" => "css",

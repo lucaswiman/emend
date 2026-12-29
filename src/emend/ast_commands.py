@@ -1,5 +1,6 @@
 """AST-based refactoring commands reimplemented using transform primitives."""
 
+import logging
 import sys
 from collections.abc import Iterator
 from os.path import commonpath
@@ -10,6 +11,8 @@ from typing import Optional
 import emend.emend_core as emend_core
 from emend.component_selector import parse_extended_selector, ExtendedSelector
 from emend.transform import copy_symbol
+
+logger = logging.getLogger("emend.cli")
 
 
 def cmd_copy_to(
@@ -212,6 +215,19 @@ def _select_symbols(symbols: list[TreeSymbol], parts: list[str]) -> list[TreeSym
     return result
 
 
+def _readable_sources(files: list[Path]) -> Iterator[tuple[Path, str]]:
+    """Skip an unreadable file in a batch, but report it when it is the only one."""
+    for file in files:
+        try:
+            source = file.read_text()
+        except (OSError, UnicodeDecodeError) as error:
+            if len(files) == 1:
+                raise
+            logger.warning("Failed to read %s: %s", file, error)
+            continue
+        yield file, source
+
+
 def symbol_summaries(
     files: list[Path], selector: str | None, language: str | None = None,
 ) -> Iterator[tuple[Path, list[TreeSymbol], str]]:
@@ -226,8 +242,8 @@ def symbol_summaries(
     ext = grammar_extension(files[0], language)
     if load_config(language).get("symbols", {}).get("namespaces"):
         # Sibling declarations have full paths but no enclosing namespace symbol.
-        for file in files:
-            records = emend_core.collect_symbols_from_str(file.read_text(), selector=selector, ext=ext)
+        for file, source in _readable_sources(files):
+            records = emend_core.collect_symbols_from_str(source, selector=selector, ext=ext)
             symbols = [
                 TreeSymbol(separator.join(s["path"]), s["kind"], s["signature"], s["returns"],
                            [], 0, s["line"], s["end_line"], s["path"])
@@ -238,8 +254,8 @@ def symbol_summaries(
 
     root = find_source_root(commonpath([f.parent for f in files]), language)
     resolver = emend_core.PyScopeResolver(str(root), extension=ext)
-    for file in files:
-        resolver.index_file(str(file), file.read_text(), extension=grammar_extension(file, language))
+    for file, source in _readable_sources(files):
+        resolver.index_file(str(file), source, extension=grammar_extension(file, language))
         symbols = dicts_to_tree_symbols(
             resolver.get_symbols(str(file)), derive_module_path(file, root, language), separator,
         )

@@ -84,6 +84,24 @@ def test_verification_is_confined_to_the_proof_term(demo, lean, extra):
     assert demo.read_bytes() == before
 
 
+@pytest.mark.parametrize("proof", ["by rfl -- done", "by\n  rfl\n  -- done", "by rfl /- a /- b -/ -/"])
+def test_proof_may_end_in_a_comment(demo, lean, proof):
+    before = demo.read_text()
+    result = run_set(demo, proof, "--apply")
+    assert result.exit_code == 0, result.output
+    assert demo.read_text() == before.replace("x = x := by sorry", f"x = x := {proof}")
+
+
+def test_trailing_comment_cannot_hide_the_next_declaration(demo, lean):
+    demo.write_text("theorem a : True := by sorry theorem b : True := trivial\n")
+    before = demo.read_bytes()
+    result = run_set(demo, "by trivial -- done", "--apply", symbol="a[proof]")
+    assert result.exit_code == 1, result.output
+    assert demo.read_bytes() == before
+    result = run_set(demo, "by trivial /- done -/", "--apply", symbol="a[proof]")
+    assert result.exit_code == 0, result.output
+
+
 def test_missing_toolchain_allows_only_syntax_operations(demo, monkeypatch):
     monkeypatch.setenv("PATH", "")
     before = demo.read_bytes()
