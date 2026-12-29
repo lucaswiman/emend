@@ -68,9 +68,12 @@ impl PyScopeResolver {
     }
 
     /// Index a single file.  Re-indexes only if content hash changed.
-    fn index_file(&mut self, path: &str, source: &str) -> PyResult<()> {
+    #[pyo3(signature = (path, source, extension=None))]
+    fn index_file(&mut self, path: &str, source: &str, extension: Option<&str>) -> PyResult<()> {
         let path_buf = PathBuf::from(path);
-        let ext = path_buf.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let ext = extension
+            .or_else(|| path_buf.extension().and_then(|e| e.to_str()))
+            .unwrap_or("");
         let tree = crate::pattern::parse_by_extension(source, ext).ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Failed to parse file")
         })?;

@@ -1,6 +1,7 @@
 """Shared test fixtures and utilities for emend tests."""
 
 import ast
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -11,6 +12,19 @@ import pytest
 
 # Use emend from the venv
 EMEND = str(Path(sys.executable).parent / "emend")
+
+
+@pytest.fixture(scope="session")
+def lean(tmp_path_factory):
+    """Only compiler tests require a working default Lean toolchain."""
+    executable = shutil.which("lean")
+    if not executable:
+        pytest.skip("Lean not installed")
+    tmp_path = tmp_path_factory.mktemp("lean-version")
+    version = subprocess.run([executable, "--version"], cwd=tmp_path, capture_output=True, timeout=15)
+    if version.returncode:
+        pytest.skip("No default Lean toolchain")
+    return executable
 
 
 @pytest.fixture

@@ -15,6 +15,7 @@ fn get_parser(lang_name: &str) -> Parser {
         "css" => tree_sitter_css::LANGUAGE,
         "sql" => tree_sitter_sequel::LANGUAGE,
         "jinja2" => tree_sitter_jinja2::LANGUAGE,
+        "lean" => tree_sitter_lean::LANGUAGE,
         "datalog" => tree_sitter_souffle::LANGUAGE,
         _ => tree_sitter_python::LANGUAGE,
     };
@@ -25,8 +26,15 @@ fn get_parser(lang_name: &str) -> Parser {
 }
 
 /// Parse source into a tree-sitter Tree using the named language grammar.
-fn parse(source: &str, lang_name: &str) -> Option<Tree> {
-    get_parser(lang_name).parse(source.as_bytes(), None)
+fn parse(source: &str, lang_name: &str, config: &crate::scope::LanguageConfig) -> Option<Tree> {
+    let mut parser = get_parser(lang_name);
+    let bytes = source.as_bytes();
+    let tree = parser.parse(bytes, None)?;
+    if let Some(ns) = &config.symbols.namespaces {
+        return Some(crate::namespaces::recover(&mut parser, &tree, bytes, config, ns)
+            .unwrap_or(tree));
+    }
+    Some(tree)
 }
 
 /// Parse with the compiled grammar selected by an immutable language config.
@@ -46,19 +54,19 @@ pub(crate) fn parse_for_config(
         "tree-sitter-css" | "css" => "css",
         "tree-sitter-sequel" | "tree-sitter-sql" | "sql" => "sql",
         "tree-sitter-jinja2" | "jinja2" => "jinja2",
+        "tree-sitter-lean" | "lean" => "lean",
         "tree-sitter-souffle" | "datalog" => "datalog",
         other => return Err(format!("tree-sitter grammar {other:?} is not compiled in")),
     };
-    Ok(parse(source, grammar))
+    Ok(parse(source, grammar, config))
 }
 
 pub(crate) fn parse_python(source: &str) -> Option<Tree> {
-    parse(source, "python")
+    parse_raw(source, "py")
 }
 
-/// Parse source based on file extension.
-pub(crate) fn parse_by_extension(source: &str, ext: &str) -> Option<Tree> {
-    let language = match ext {
+fn grammar_for_extension(ext: &str) -> &'static str {
+    match ext {
         "ts" | "js" => "typescript", // JS uses TS grammar
         "tsx" | "jsx" => "tsx",
         "rs" => "rust",
@@ -66,10 +74,56 @@ pub(crate) fn parse_by_extension(source: &str, ext: &str) -> Option<Tree> {
         "css" => "css",
         "sql" => "sql",
         "jinja" | "jinja2" | "j2" => "jinja2",
+        "lean" => "lean",
         "dl" | "datalog" => "datalog",
         _ => "python",
-    };
-    parse(source, language)
+    }
+}
+
+/// Validation and pattern compilation must see the unabridged syntax tree.
+pub(crate) fn parse_raw(source: &str, ext: &str) -> Option<Tree> {
+    get_parser(grammar_for_extension(ext)).parse(source.as_bytes(), None)
+}
+
+pub(crate) fn parse_by_extension(source: &str, ext: &str) -> Option<Tree> {
+    parse(source, grammar_for_extension(ext), crate::scope::config_for_ext(ext))
+}
+
+/// Compile a single command or a term in a grammar-provided command context.
+/// Reject partial parses, especially a valid first command followed by junk.
+pub(crate) fn contextual_pattern<T>(
+    source: &str,
+    ext: &str,
+    config: &crate::scope::LanguageConfig,
+    compile: impl Fn(Node, &[u8]) -> T,
+) -> Option<T> {
+    let pm = &config.pattern_matching;
+    let wrapped = format!("{}{source}", pm.expression_prefix);
+    for (text, context) in [(source, false), (wrapped.as_str(), true)] {
+        let tree = parse_raw(text, ext)?;
+        let root = tree.root_node();
+        if root.has_error() || root.named_child_count() != 1 {
+            continue;
+        }
+        let command = root.named_child(0)?;
+        if context {
+            let term = command.child_by_field_name(&pm.expression_field)?;
+            return Some(compile(term, text.as_bytes()));
+        }
+        if pm.statement_nodes.iter().any(|kind| kind == command.kind()) {
+            // A bare declaration pattern can match under modifiers without
+            // consuming them when rewriting. Explicit modifiers stay structural.
+            let node = if command.named_child_count() == 1
+                && config.symbols.definition_wrappers.iter().any(|k| k == command.kind())
+            {
+                command.named_child(0)?
+            } else {
+                command
+            };
+            return Some(compile(node, text.as_bytes()));
+        }
+    }
+    None
 }
 
 /// Find all `identifier` nodes in the tree that match `target_name`.

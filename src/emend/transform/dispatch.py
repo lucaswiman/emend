@@ -1,68 +1,54 @@
 """Unified command dispatch: lookup, edit, add."""
 from __future__ import annotations
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 import json
-import logging
 
-from ..component_selector import ExtendedSelector, parse_extended_selector
+from ..component_selector import ExtendedSelector, SymbolNotFoundError, parse_extended_selector
+from ..edit_session import read_source
 from ..query import QueryFilter, format_query_results, query_symbols
+from .patterns import _body_filter
 
 if TYPE_CHECKING:
     from typing import IO
 
     from ..type_oracle import TypeOracle
 
-logger = logging.getLogger(__name__)
 
 def _cmd_lookup_single_selector(  # noqa: C901
     selector: ExtendedSelector,
-    file_or_pattern: str,
-    case_insensitive: bool = False,
-    smart_case: bool = False,
     json_output: bool = False,
     metadata: bool = False,
-    paths_only: bool = False,
-    count: bool = False,
     dedent: bool = False,
+    matching: str | None = None,
 ) -> str:
     """Lookup logic for a single (non-glob) selector."""
+    from emend.ast_utils import expand_wildcard_path, find_nested_definitions, find_symbol_by_line
     from .components import get_component
-    from .patterns import get_symbol_source
-    # Handle line-based selectors with metadata - find containing symbol
-    if selector.line_start is not None and metadata:
-        from emend.ast_utils import find_nested_definitions, find_symbol_by_line
-        file_path = Path(selector.file_path)
-        symbols = find_nested_definitions(str(file_path), ext=selector.extension)
-        symbol = find_symbol_by_line(symbols, selector.line_start, selector.line_end)
+    from .patterns import _named_symbol, _symbol_source, find_pattern, get_symbol_source
 
-        if symbol is None:
-            raise ValueError(f"No symbol found at line {selector.line_start}")
-
-        selector = ExtendedSelector(
-            file_path=selector.file_path,
-            symbol_path=symbol.path,
-            language_override=selector.language_override,
-        )
-
-    # Handle metadata output
     if metadata:
-        from emend.ast_utils import find_nested_definitions, find_symbol_by_path
-        file_path = Path(selector.file_path)
-        symbols = find_nested_definitions(str(file_path), ext=selector.extension)
-        symbol = find_symbol_by_path(symbols, selector.symbol_path)
+        source = read_source(selector.file_path)
+        if selector.line_start is None:
+            symbol = _named_symbol(source, selector)
+        else:
+            symbols = find_nested_definitions(selector.file_path, ext=selector.extension, source_override=source)
+            symbol = find_symbol_by_line(symbols, selector.line_start, selector.line_end)
+            if symbol is None:
+                raise ValueError(f"No symbol found at line {selector.line_start}")
 
-        if symbol is None:
-            raise ValueError(f"Symbol {'.'.join(selector.symbol_path)} not found in {selector.file_path}")
-
+        if matching:
+            contains = _body_filter(matching, selector.file_path, source, selector.language)
+            if not contains(symbol.byte_range(selector.file_path)):
+                return ""
         selector_path = f"{selector.file_path}::{'.'.join(symbol.path)}"
         total_lines = symbol.line_end - symbol.line_start + 1
-
-        with open(selector.file_path) as f:
-            lines = f.readlines()
-        offset_start = sum(len(line) for line in lines[:symbol.line_start - 1])
-        offset_end = sum(len(line) for line in lines[:symbol.line_end])
+        lines = StringIO(source).readlines()
+        offset_start = sum(map(len, lines[:symbol.line_start - 1]))
+        offset_end = offset_start + sum(map(len, lines[symbol.line_start - 1:symbol.line_end]))
 
         output = [
             selector_path,
@@ -84,43 +70,32 @@ def _cmd_lookup_single_selector(  # noqa: C901
 
         return "\n".join(output) + "\n"
 
-    # If wildcard without component and with query flags, treat as query
-    if selector.has_wildcards() and not selector.component and (count or paths_only or json_output):
-        return format_query_results(
-            query_symbols(Path(file_or_pattern), QueryFilter(
-                case_insensitive=case_insensitive, smart_case=smart_case,
-            )),
-            output_json=json_output, paths_only=paths_only, count_only=count,
-        )
-
-    def lookup(concrete: ExtendedSelector) -> str:
-        return (
-            get_component(concrete) if concrete.component
-            else get_symbol_source(concrete, dedent=dedent)
-        )
-
     if not selector.has_wildcards():
-        return lookup(selector)
+        value = get_component(selector) if selector.component else get_symbol_source(selector, dedent=dedent)
+        if matching and not find_pattern(matching, selector.file_path, source_override=value, language=selector.language):
+            return ""
+        return value
 
-    from dataclasses import replace
-    from emend.ast_utils import find_nested_definitions, expand_wildcard_path
-
-    symbols = find_nested_definitions(selector.file_path, ext=selector.extension)
-    matched_symbols = expand_wildcard_path(symbols, selector.symbol_path)
-    if not matched_symbols:
-        raise ValueError(f"No symbols match pattern {'.'.join(selector.symbol_path)}")
+    source = read_source(selector.file_path)
+    symbols = find_nested_definitions(selector.file_path, ext=selector.extension, source_override=source)
+    matches = expand_wildcard_path(symbols, selector.symbol_path)
+    if not matches:
+        raise SymbolNotFoundError(f"No symbols match pattern {'.'.join(selector.symbol_path)}")
+    if matching:
+        contains = _body_filter(matching, selector.file_path, source, selector.language)
+        matches = [sym for sym in matches if contains(sym.byte_range(selector.file_path))]
+    if not selector.component:
+        data = source.encode()
+        return '\n'.join(_symbol_source(data, sym, selector) for sym in matches)
 
     results = []
-    for sym in matched_symbols:
+    for sym in matches:
         try:
-            result = lookup(replace(selector, symbol_path=sym.path))
-            results.append(
-                {"symbol": '.'.join(sym.path), "value": result}
-                if selector.component and json_output else result
-            )
-        except (ValueError, FileNotFoundError):
-            continue
-    return json.dumps(results, indent=2) if selector.component and json_output else '\n'.join(results)
+            value = get_component(replace(selector, symbol_path=sym.path))
+        except ValueError:
+            continue  # A wildcard can select symbols without this component.
+        results.append({"symbol": '.'.join(sym.path), "value": value} if json_output else value)
+    return json.dumps(results, indent=2) if json_output else '\n'.join(results)
 
 
 def cmd_lookup(
@@ -151,29 +126,31 @@ def cmd_lookup(
     If filter flags provided, acts like query.
     Otherwise acts like show (display source code).
     """
-    # If filter flags provided, act as query
-    if any([kind, name, has_decorator, returns, in_class, depth, has_param]):
-        # Expand file globs for query mode
-        import glob as glob_mod
-        from emend.language_registry import is_source_file, matches_language
-        source_file = (
-            is_source_file
-            if language is None
-            else lambda path: matches_language(path, language)
+    from emend.language_registry import detect_language, load_config
+    from emend.ast_utils import matches_symbol_path
+
+    # Namespace commands have no symbol of their own. Query the declarations
+    # directly, retaining the full path for both exact and wildcard selectors.
+    namespaced = load_config(language or detect_language(file_or_pattern) or "python").get(
+        "symbols", {}
+    ).get("namespaces")
+    target = parse_extended_selector(selector_str).with_language(language) if selector_str else None
+    has_filters = any([kind, name, has_decorator, returns, in_class, depth, has_param])
+    if target and target.component:
+        query_declarations = bool(namespaced)
+    else:
+        query_declarations = (json_output or count or paths_only) and bool(
+            namespaced or matching or (target and target.has_wildcards())
         )
-        files_to_query = []
-        fop = Path(file_or_pattern)
-        if fop.is_dir():
-            # Collect all known source files under the directory
-            files_to_query = [
-                str(f) for f in fop.rglob("*")
-                if f.is_file() and source_file(f)
-            ]
+    if metadata or (target and target.line_start is not None):
+        query_declarations = False
+    if query_declarations or has_filters or (matching and target is None):
+        if Path(file_or_pattern).is_dir():
+            from emend.file_collection import collect_all_source_files
+            files_to_query = sorted(collect_all_source_files(str(Path(file_or_pattern).resolve()),
+                                                           [language] if language else None))
         elif '*' in file_or_pattern or '?' in file_or_pattern:
-            files_to_query = [
-                f for f in glob_mod.glob(file_or_pattern, recursive=True)
-                if source_file(f)
-            ]
+            files_to_query = ExtendedSelector(file_or_pattern, []).expand_file_glob(language)
         else:
             files_to_query = [file_or_pattern]
 
@@ -183,145 +160,92 @@ def cmd_lookup(
             depths=depth or [], params=has_param or [],
             case_insensitive=case_insensitive, smart_case=smart_case,
         )
+        if namespaced and target and target.component:
+            from .components import declaration_components
+
+            include_file = paths_only or target.has_file_glob() or Path(file_or_pattern).is_dir()
+            rows = []
+            for file in files_to_query:
+                source = read_source(file)
+                allowed = None
+                if has_filters:
+                    symbols = query_symbols(Path(file), filters, type_oracle, source=source, language=language)
+                    allowed = {s.path_parts for s in symbols}
+                for symbol, value in declaration_components(target.with_file_path(file), source, allowed, matching):
+                    row = {"symbol": symbol, "value": value}
+                    if include_file:
+                        row["file"] = file
+                    rows.append(row)
+            if not rows and not (has_filters or matching or target.has_wildcards()):
+                raise ValueError(f"No matching component for {selector_str}")
+            if count:
+                return f"{len(rows)}\n"
+            if paths_only:
+                return "".join(f"{r['file']}::{r['symbol']}[{target.component}]\n" for r in rows)
+            if json_output:
+                return json.dumps(rows, indent=2)
+            return "\n".join(row["value"] for row in rows)
+
         all_output = []
+        combined_symbols = []
         total_count = 0
         for fpath in files_to_query:
-            symbols = query_symbols(Path(fpath), filters, type_oracle=type_oracle)
+            source = read_source(fpath)
+            symbols = query_symbols(Path(fpath), filters, type_oracle, source=source, language=language)
+            if target and target.symbol_path and (namespaced or matching):
+                symbols = [s for s in symbols if matches_symbol_path(s.path_parts, target.symbol_path, depth=s.depth)]
+            if matching:
+                contains = _body_filter(matching, fpath, source, language)
+                symbols = [s for s in symbols if contains(s.span)]
+            if json_output:
+                combined_symbols.extend(symbols)
+                continue
             if count:
                 total_count += len(symbols)
                 continue
-            result = format_query_results(
-                symbols, output_json=json_output, paths_only=paths_only,
-            )
+            result = format_query_results(symbols, paths_only=paths_only)
             if out is not None:
                 out.write(result)
                 out.flush()
             else:
                 all_output.append(result)
 
+        if json_output:
+            return format_query_results(combined_symbols, output_json=True)
         return f"{total_count}\n" if count else "".join(all_output)
 
-    # Parse selector if provided
-    if selector_str:
-        selector = parse_extended_selector(selector_str).with_language(language)
-
-        # Reject line selectors with file globs
-        if selector.has_file_glob() and selector.line_start is not None:
-            raise ValueError("Line selectors cannot be combined with file globs")
-
-        # Multi-file dispatch for file globs
-        if selector.has_file_glob():
-            expanded_files = selector.expand_file_glob(language=language)
-
-            streaming = out is not None and not matching
-            any_results = False
-            all_results = []
-            for fpath in expanded_files:
-                concrete = selector.with_file_path(fpath)
-                try:
-                    result = _cmd_lookup_single_selector(
-                        concrete,
-                        file_or_pattern=fpath,
-                        case_insensitive=case_insensitive,
-                        smart_case=smart_case,
-                        json_output=json_output,
-                        metadata=metadata,
-                        paths_only=paths_only,
-                        count=count,
-                        dedent=dedent,
-                    )
-                    if result:
-                        any_results = True
-                        if streaming:
-                            out.write(result if result.endswith('\n') else result + '\n')
-                            out.flush()
-                        else:
-                            all_results.append(result)
-                except (ValueError, FileNotFoundError):
-                    continue
-
-            if not any_results:
-                raise ValueError(f"No symbols found matching {selector_str}")
-
-            if streaming:
-                return ''
-            combined = '\n'.join(all_results)
-
-            # Apply --matching filter if specified
-            if matching:
-                combined = _apply_matching_filter(combined, matching, selector, expanded_files, json_output)
-
-            return combined
-
-        result = _cmd_lookup_single_selector(
-            selector,
-            file_or_pattern=file_or_pattern,
-            case_insensitive=case_insensitive,
-            smart_case=smart_case,
-            json_output=json_output,
-            metadata=metadata,
-            paths_only=paths_only,
-            count=count,
-            dedent=dedent,
-        )
-
-        # Apply --matching filter for single-file selectors
-        if matching and result:
-            result = _apply_matching_filter(
-                result, matching, selector, [selector.file_path], json_output
-            )
-
-        return result
-    else:
+    if target is None:
         raise ValueError("No selector provided")
+    multiple = target.has_file_glob()
+    if multiple and target.line_start is not None:
+        raise ValueError("Line selectors cannot be combined with file globs")
 
-
-def _apply_matching_filter(
-    lookup_result: str,
-    matching_pattern: str,
-    selector: ExtendedSelector,
-    files: list[str],
-    json_output: bool = False,
-) -> str:
-    """Filter lookup results to only symbols whose body matches a pattern."""
-    from .patterns import get_symbol_source, find_pattern
-    filtered_parts = []
-    for part in lookup_result.split('\n'):
-        part = part.strip()
-        if not part:
+    files = target.expand_file_glob(language) if multiple else [target.file_path]
+    results = []
+    found = False
+    for file in files:
+        try:
+            result = _cmd_lookup_single_selector(
+                target.with_file_path(file),
+                json_output=json_output, metadata=metadata, dedent=dedent, matching=matching,
+            )
+        except ValueError as exc:
+            # The native component reader signals absent fields with ValueError.
+            # Whole-symbol lookups must distinguish absence from unsafe ranges.
+            if not multiple or (not target.component and not isinstance(exc, SymbolNotFoundError)):
+                raise
             continue
-        # Try to parse as a selector path (file.py::Symbol.path format)
-        if '::' in part:
-            try:
-                sel = parse_extended_selector(part).with_language(selector.language_override)
-                source = get_symbol_source(sel)
-                matches = find_pattern(
-                    matching_pattern,
-                    sel.file_path,
-                    source_override=source,
-                    language=sel.language,
-                )
-                if matches:
-                    filtered_parts.append(part)
-            except (ValueError, FileNotFoundError):
-                continue
+        if not result:
+            continue
+        found = True
+        if multiple and out is not None:
+            out.write(result if result.endswith('\n') else result + '\n')
+            out.flush()
         else:
-            # For source code output, check the whole result against the pattern
-            for fpath in files:
-                try:
-                    matches = find_pattern(
-                        matching_pattern,
-                        fpath,
-                        source_override=lookup_result,
-                        language=selector.language,
-                    )
-                    if matches:
-                        return lookup_result
-                except (ValueError, FileNotFoundError):
-                    pass
-            return ""
-
-    return '\n'.join(filtered_parts)
+            results.append(result)
+    if multiple and not found and not matching:
+        raise ValueError(f"No symbols found matching {selector_str}")
+    return '\n'.join(results)
 
 
 def _merge_type_filter(
@@ -349,66 +273,42 @@ def _merge_type_filter(
     return returns_filter
 
 
-def _expand_selector_with_returns_filter(
+def _edit_targets(
     selector: ExtendedSelector,
-    returns_filter: list[str],
-    type_oracle: TypeOracle | None = None,
-) -> list[ExtendedSelector]:
-    """Expand a selector to only include symbols matching a returns filter.
-
-    Uses annotation-based matching, falling back to type oracle when available.
-    Returns concrete selectors for each matching symbol.
-    """
-    import fnmatch as _fnmatch
+    returns_filter: list[str] | None,
+    type_oracle: TypeOracle | None,
+) -> Iterator[list[ExtendedSelector]]:
+    """Resolve a file glob or return-type filter one source file at a time."""
+    from emend.ast_utils import matches_symbol_path
     from emend.query import _collect_symbols, _filter_by_returns_with_oracle
 
-    file_path = Path(selector.file_path)
-    if not file_path.exists():
-        return []
-    from emend.edit_session import read_source
-    source = read_source(file_path)
-    symbols = _collect_symbols(file_path, source)
+    if returns_filter and not selector.symbol_path:
+        raise ValueError("--returns requires a symbol selector")
 
-    # Build type index if oracle available
-    file_types = None
-    if type_oracle is not None:
-        file_types = type_oracle.infer_file(file_path)
-
-    result = []
-    for symbol in symbols:
-        # Extract symbol's path segments from its full path (file.py::Class.method → [Class, method])
-        parts = symbol.path.split("::")
-        sym_path = parts[1].split(".") if len(parts) > 1 else [symbol.name]
-
-        # Check if symbol matches the selector's symbol_path pattern
-        if len(sym_path) != len(selector.symbol_path):
+    files = (selector.expand_file_glob(selector.language_override)
+             if selector.has_file_glob() else [selector.file_path])
+    for file in files:
+        concrete = selector.with_file_path(file)
+        if not concrete.symbol_path:
+            yield [concrete]
             continue
-        match = True
-        for seg, pat in zip(sym_path, selector.symbol_path):
-            if pat != "*" and not _fnmatch.fnmatch(seg, pat):
-                match = False
-                break
-        if not match:
+        path = Path(file)
+        symbols = _collect_symbols(path, read_source(path), language=concrete.language_override)
+        if not returns_filter:
+            if any(s.path_parts == tuple(selector.symbol_path) for s in symbols):
+                yield [concrete]
             continue
-
-        # Check returns filter
-        if not _filter_by_returns_with_oracle(
-            symbol, returns_filter, case_insensitive=False, file_types=file_types,
-        ):
-            continue
-
-        # Create concrete selector for this symbol
-        concrete = ExtendedSelector(
-            file_path=selector.file_path,
-            symbol_path=sym_path,
-            component=selector.component,
-            accessor=selector.accessor,
-            pseudo_class=selector.pseudo_class,
-            language_override=selector.language_override,
-        )
-        result.append(concrete)
-
-    return result
+        file_types = type_oracle.infer_file(path) if type_oracle is not None else None
+        targets = [
+            replace(concrete, symbol_path=list(symbol.path_parts))
+            for symbol in symbols
+            if matches_symbol_path(symbol.path_parts, selector.symbol_path, depth=symbol.depth)
+            and _filter_by_returns_with_oracle(
+                symbol, returns_filter, case_insensitive=False, file_types=file_types,
+            )
+        ]
+        if targets:
+            yield targets
 
 
 def _dispatch_with_returns_filter(
@@ -416,68 +316,27 @@ def _dispatch_with_returns_filter(
     selector: ExtendedSelector,
     returns_filter: list[str] | None,
     type_oracle: TypeOracle | None,
-    single_fn: Callable[[ExtendedSelector], str],
-    language: str | None = None,
+    single_fn: Callable[[list[ExtendedSelector], bool], str],
+    apply: bool,
 ) -> str:
-    """Common dispatch logic for cmd_edit and cmd_add.
+    """Plan all matching changes in one snapshot before publishing the diff."""
+    from emend.edit_session import EditSession, current_edit_session
 
-    Handles:
-    - Returns-filter expansion: expand wildcard selector to matching symbols
-    - File-glob dispatch: iterate over multiple matching files
-    - Single-selector fall-through
-
-    *single_fn* is called with each concrete selector and should return a diff
-    string (empty string = no change).
-    """
     if not returns_filter and not selector.has_file_glob():
-        return single_fn(selector)
+        return single_fn([selector], apply)
 
-    files = (
-        selector.expand_file_glob(language=language)
-        if selector.has_file_glob()
-        else [selector.file_path]
-    )
-    all_results = []
-    for fpath in files:
-        base = selector.with_file_path(fpath) if fpath != selector.file_path else selector
-        selectors = (
-            _expand_selector_with_returns_filter(base, returns_filter, type_oracle)
-            if returns_filter else [base]
-        )
-        for concrete in selectors:
-            try:
-                result = single_fn(concrete)
-                if result:
-                    all_results.append(result)
-            except (ValueError, FileNotFoundError):
-                continue
-    if not all_results:
-        suffix = f" with --returns {returns_filter}" if returns_filter else ""
-        raise ValueError(f"No symbols found matching {selector_str}{suffix}")
-    return '\n'.join(all_results)
+    def plan(stage: bool) -> list[str]:
+        diffs = [single_fn(group, stage) for group in _edit_targets(selector, returns_filter, type_oracle)]
+        if not diffs:
+            suffix = f" with --returns {returns_filter}" if returns_filter else ""
+            raise ValueError(f"No symbols found matching {selector_str}{suffix}")
+        return diffs
 
-
-def _cmd_edit_single(
-    selector: ExtendedSelector,
-    value: str | None = None,
-    rm: bool = False,
-    apply: bool = False,
-) -> str:
-    """Edit logic for a single (non-glob) selector."""
-    from .components import remove_component, set_component
-    if rm or value == "":
-        return remove_component(selector, apply=apply)
-
-    if selector.pseudo_class is not None:
-        raise ValueError(
-            f"Cannot use pseudo-class '{selector.pseudo_class}' with 'edit' command. "
-            "Use 'add' command to insert new items."
-        )
-
-    if value is not None:
-        return set_component(selector, value, apply=apply)
-
-    raise ValueError("No operation specified (provide value or --rm)")
+    if current_edit_session() is not None:
+        return "\n".join(plan(apply))
+    with EditSession() as session:
+        plan(True)
+        return session.publish(apply)
 
 
 def cmd_edit(
@@ -499,37 +358,24 @@ def cmd_edit(
     """
     selector = parse_extended_selector(selector_str).with_language(language)
 
-    # Merge selector type_filter into returns_filter
     returns_filter = _merge_type_filter(selector, returns_filter)
 
-    def _single(sel: ExtendedSelector) -> str:
-        return _cmd_edit_single(sel, value=value, rm=rm, apply=apply)
+    def edit_file(targets: list[ExtendedSelector], stage: bool) -> str:
+        from .components import remove_component, set_components
+
+        if rm or value == "":
+            return "\n".join(remove_component(s, apply=stage) for s in targets)
+        if selector.pseudo_class is not None:
+            raise ValueError(
+                f"Cannot use pseudo-class '{selector.pseudo_class}' with 'edit' command. "
+                "Use 'add' command to insert new items."
+            )
+        if value is None:
+            raise ValueError("No operation specified (provide value or --rm)")
+        return set_components(targets, value, stage)
 
     return _dispatch_with_returns_filter(
-        selector_str, selector, returns_filter, type_oracle, _single, language
-    )
-
-
-def _cmd_add_single(
-    selector: ExtendedSelector,
-    value: str,
-    before: str | None = None,
-    after: str | None = None,
-    at: int | None = None,
-    apply: bool = False,
-) -> str:
-    """Add logic for a single (non-glob) selector."""
-    from .components import add_to_component
-    position = at if at is not None else -1
-    kind = selector.pseudo_class if selector.pseudo_class else None
-    return add_to_component(
-        selector,
-        value,
-        position=position,
-        before=before,
-        after=after,
-        apply=apply,
-        kind=kind,
+        selector_str, selector, returns_filter, type_oracle, edit_file, apply
     )
 
 
@@ -554,12 +400,17 @@ def cmd_add(
     """
     selector = parse_extended_selector(selector_str).with_language(language)
 
-    # Merge selector type_filter into returns_filter
     returns_filter = _merge_type_filter(selector, returns_filter)
 
-    def _single(sel: ExtendedSelector) -> str:
-        return _cmd_add_single(sel, value=value, before=before, after=after, at=at, apply=apply)
+    def add_file(targets: list[ExtendedSelector], stage: bool) -> str:
+        from .components import add_to_component
+
+        return "\n".join(
+            add_to_component(s, value, position=at if at is not None else -1, before=before,
+                             after=after, apply=stage, kind=s.pseudo_class)
+            for s in targets
+        )
 
     return _dispatch_with_returns_filter(
-        selector_str, selector, returns_filter, type_oracle, _single, language
+        selector_str, selector, returns_filter, type_oracle, add_file, apply
     )

@@ -127,15 +127,11 @@ def find_pattern_in_project(
         or scope_local
         or type_oracle is not None
     )
-    from emend.language_registry import detect_language, get_extensions
-    matcher_language = language or detect_language(file_contents[0][0]) or "python"
-    extensions = get_extensions(matcher_language)
     dialects = {Path(fp).suffix.lstrip('.') for fp, _ in file_contents}
-    extension = next(iter(dialects)) if len(dialects) == 1 else None
-    if extension not in extensions:
-        extension = extensions[0] if extensions else None
-
     if not has_constraints and len(dialects) == 1:
+        from emend.language_registry import detect_language, grammar_extension
+        matcher_language = language or detect_language(file_contents[0][0]) or "python"
+        extension = grammar_extension(file_contents[0][0], matcher_language)
         from emend.pattern import (
             compile_pattern_to_rust_ir,
             compile_constraint_to_rust_ir,

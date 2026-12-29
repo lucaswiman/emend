@@ -18,15 +18,19 @@ from __future__ import annotations
 import logging
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import TYPE_CHECKING, Protocol
 
 from emend.errors import BUG_EXCEPTIONS
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from emend.analysis_snapshot import FileRevision, LanguageConfigRevision, ReferenceFact
     from emend.pattern import MetaVar
+    from emend.component_selector import ExtendedSelector
 
 logger = logging.getLogger(__name__)
 
@@ -180,13 +184,61 @@ class PatternCompiler(ABC):
 # LanguagePlugin dataclass
 # ---------------------------------------------------------------------------
 
+class CompilerReferences(Protocol):
+    """Optional, versioned reference data from a language's own compiler."""
+
+    def version(self, root: Path, source: Path, modified: int) -> int | None: ...
+
+    def read(self, revision: FileRevision, stored_path: str, source: str) -> list[ReferenceFact] | None:
+        """Return None for unusable artifacts, an empty list for a valid empty index."""
+        ...
+
+
+@lru_cache(maxsize=16)
+def compiler_index(config: LanguageConfigRevision | None) -> CompilerReferences | None:
+    """Load a provider only for a language present in this source inventory."""
+    if config is None:
+        return None
+    from emend.language_registry import load_config
+
+    language = load_config(config.language, config=config).get("language", {})
+    if language.get("compiler_references"):
+        return load_plugin(config.language).compiler_references
+    return None
+
+
+@dataclass(frozen=True)
+class EditCandidate:
+    path: Path
+    selector: ExtendedSelector
+    source: bytes
+    # UTF-8 byte range of the replacement in the proposed source.
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    verified: bool
+    diagnostics: list[dict] = field(default_factory=list)
+    details: dict = field(default_factory=dict)
+    diff: str = ""
+    applied: bool = False
+
+
+class VerificationError(ValueError):
+    """The verifier could not provide a trustworthy result."""
+
+
 @dataclass
 class LanguagePlugin:
-    """Composes the three handlers for a single language."""
+    """Compose syntax handlers and optional compiler data for one language."""
 
     import_handler: ImportHandler
     comment_handler: CommentHandler
     pattern_compiler: PatternCompiler
+    compiler_references: CompilerReferences | None = None
+    edit_verifier: Callable[[EditCandidate, float], VerificationResult] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -800,14 +852,15 @@ def load_plugin(language: str) -> "LanguagePlugin":
 
     from emend.language_registry import _find_languages_dir, _discover_entry_point_languages
 
-    # 1. Check built-in languages directory
+    # Import packaged plugins by name so relative imports and runtime
+    # annotation resolution work, and Python can reuse the module.
     lang_dir = _find_languages_dir()
-    if lang_dir:
-        plugin = _load_plugin_file(language, lang_dir / language / "plugin.py")
-        if plugin is not None:
-            return plugin
+    if lang_dir and (lang_dir / language / "plugin.py").is_file():
+        from importlib import import_module
 
-    # 2. Check entry-point plugins from third-party packages
+        return import_module(f"emend.languages.{language}.plugin").create_plugin()
+
+    # Third-party entry points provide a directory, not a module name.
     ep_langs = _discover_entry_point_languages()
     if language in ep_langs:
         plugin = _load_plugin_file(language, ep_langs[language] / "plugin.py")

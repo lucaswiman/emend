@@ -10,7 +10,7 @@ from emend.cli_base import (
     JsonFlag,
     _maybe_create_oracle,
     _reject_file_glob,
-    _state,
+    target_language,
     cli_error_handler,
     parse_where_clause,
     print_module_rename_move,
@@ -29,7 +29,48 @@ from emend.transform import (
     replace_pattern,
     safe_delete,
 )
-from emend.cli_output import emit_json
+from emend.cli_output import emit_json, format_proof_state
+
+
+def _verified_set(
+    selector: str, value: str | None, apply: bool, json_output: bool,
+    timeout: float, *, remove: bool, has_filters: bool,
+) -> None:
+    from dataclasses import asdict
+    from emend.transform import verify_component_edit
+
+    try:
+        if remove or not value or has_filters:
+            raise ValueError("--verify needs one replacement without removal or type filters")
+        target = parse_extended_selector(selector).with_language(target_language(selector))
+        report = verify_component_edit(target, value, apply=apply, timeout=timeout)
+    except (ValueError, OSError) as error:
+        if not json_output:
+            raise
+        emit_json({
+            "selector": selector, "verified": False, "applied": False, "diff": "", "details": {},
+            "diagnostics": [{"severity": "error", "kind": type(error).__name__, "message": str(error)}],
+        }, ensure_ascii=False)
+        raise typer.Exit(3 if isinstance(error, FileNotFoundError) else 2) from error
+
+    if json_output:
+        emit_json({"selector": selector, **asdict(report)}, ensure_ascii=False)
+    else:
+        for diagnostic in report.diagnostics:
+            location = diagnostic.get("file", selector)
+            if diagnostic.get("line") is not None:
+                location += f":{diagnostic['line']}:{diagnostic.get('column', 0)}"
+            print(f"{location}: {diagnostic['severity']}: {diagnostic['message']}", file=sys.stderr)
+        state = report.details.get("proof_state")
+        # Lean includes remaining goals in its unsolved-goals text already.
+        if state and state["phase"] != "after":
+            print(format_proof_state(state), file=sys.stderr)
+        if report.verified:
+            print(report.diff, end="")
+            print(f"Verified {selector}", file=sys.stderr)
+    if not report.verified:
+        raise typer.Exit(1)
+
 
 def edit_set_cmd(
     selector: Annotated[str, typer.Argument(help="Symbol selector (file.py::Symbol[component])")],
@@ -42,6 +83,13 @@ def edit_set_cmd(
         typer.Option("--rm", help="Remove component or symbol")
     ] = False,
     apply: ApplyFlag = False,
+    verify: Annotated[bool, typer.Option(
+        "--verify", help="Check a Lean theorem proof using the project compiler. Only run on trusted code."
+    )] = False,
+    verify_timeout: Annotated[Optional[float], typer.Option(
+        "--verify-timeout", help="Maximum seconds for --verify (default 60)."
+    )] = None,
+    json_output: JsonFlag = False,
     returns: Annotated[
         Optional[list[str]],
         typer.Option("--returns", help="Only edit symbols whose return type matches (annotation or inferred)")
@@ -52,28 +100,38 @@ def edit_set_cmd(
                      help="Type inference engine for --returns fallback: auto, pyrefly, pyright, ty")
     ] = None,
 ):
-    """Edit or replace existing symbol components.
+    r"""Edit or replace existing symbol components.
 
     Examples:
+        # Verify a Lean proof without writing it
+        emend edit set 'Demo.lean::Demo.t\[proof]' 'by rfl' --verify --json
+
         # Change return type
-        emend edit api.py::get_user[returns] "User | None" --apply
+        emend edit api.py::get_user\[returns] "User | None" --apply
 
         # Replace entire parameter list
-        emend edit api.py::get_user[params] "x: int, y: str" --apply
+        emend edit api.py::get_user\[params] "x: int, y: str" --apply
 
         # Modify specific parameter
-        emend edit api.py::get_user[params][x] "x: float" --apply
+        emend edit api.py::get_user\[params]\[x] "x: float" --apply
 
         # Remove a parameter
-        emend edit api.py::get_user[params][force] --rm --apply
+        emend edit api.py::get_user\[params]\[force] --rm --apply
 
         # Remove entire function
         emend edit api.py::deprecated_function --rm --apply
 
         # Edit return type of all functions returning str (annotation or inferred)
-        emend edit '*.py::*[returns]' 'str | None' --returns str --type-engine auto --apply
+        emend edit '*.py::*\[returns]' 'str | None' --returns str --type-engine auto --apply
     """
     with cli_error_handler():
+        if verify:
+            return _verified_set(
+                selector, value, apply, json_output, 60 if verify_timeout is None else verify_timeout,
+                remove=rm, has_filters=bool(type_engine or returns),
+            )
+        if verify_timeout is not None:
+            raise ValueError("--verify-timeout requires --verify")
         # Create TypeOracle when --type-engine or --returns is specified
         oracle = None
         if type_engine is not None or returns:
@@ -86,9 +144,12 @@ def edit_set_cmd(
             apply=apply,
             returns_filter=returns,
             type_oracle=oracle,
-            language=_state["language"],
+            language=target_language(selector),
         )
-        print(result, end='')
+        if json_output:
+            emit_json({"selector": selector, "applied": bool(apply and result), "diff": result})
+        else:
+            print(result, end='')
 
 
 def remove_cmd(
@@ -114,7 +175,7 @@ def remove_cmd(
     """
     with cli_error_handler():
         result = cmd_edit(
-            selector_str=selector, rm=True, apply=apply, language=_state["language"]
+            selector_str=selector, rm=True, apply=apply, language=target_language(selector)
         )
         print(result, end='')
 
@@ -259,7 +320,7 @@ def add(
             apply=apply,
             returns_filter=returns,
             type_oracle=oracle,
-            language=_state["language"],
+            language=target_language(selector),
         )
         print(result, end='')
 
@@ -321,7 +382,7 @@ def replace_cmd(
         if type_engine is not None or ":type[" in pattern or ":returns[" in pattern:
             oracle = _maybe_create_oracle(type_engine)
 
-        _lang = _state["language"]
+        _lang = target_language(*(paths or []))
         files, is_multi_file = resolve_file_scopes(paths, language=_lang)
 
         file_strs = [str(f) for f in files]
@@ -531,6 +592,11 @@ def batch_cmd(
                         "expected a mapping of settings (e.g. 'selector', 'value')"
                     )
 
+                if op_args.keys() & {"verify", "verify_timeout", "verify-timeout"}:
+                    raise ValueError(
+                        f"Operation #{i+1}: batch does not support verification. "
+                        "Use 'edit set --verify' for a single proof."
+                    )
                 if op_type in ("edit", "add"):
                     selector_str = op_args.get("selector")
                     value = op_args.get("value")
@@ -538,15 +604,15 @@ def batch_cmd(
                         raise ValueError(
                             f"Operation #{i+1} ({op_type}): requires 'selector' and 'value'"
                         )
-                    command = cmd_add if op_type == "add" else cmd_edit
-                    positioning = (
-                        {key: op_args.get(key) for key in ("before", "after", "at")}
-                        if op_type == "add" else {}
-                    )
-                    command(
-                        selector_str=selector_str, value=value, apply=True,
-                        language=_state["language"], **positioning,
-                    )
+                    language = target_language(selector_str)
+                    if op_type == "add":
+                        cmd_add(
+                            selector_str, value, apply=True, language=language,
+                            before=op_args.get("before"), after=op_args.get("after"),
+                            at=op_args.get("at"),
+                        )
+                    else:
+                        cmd_edit(selector_str, value, apply=True, language=language)
 
                 elif op_type == "remove":
                     selector_str = op_args.get("selector")
@@ -556,7 +622,7 @@ def batch_cmd(
                         )
                     cmd_edit(
                         selector_str=selector_str, rm=True, apply=True,
-                        language=_state["language"],
+                        language=target_language(selector_str),
                     )
 
                 elif op_type == "replace":
@@ -569,7 +635,7 @@ def batch_cmd(
                             "'replacement', and 'path'"
                         )
 
-                    _lang = _state["language"]
+                    _lang = target_language(target_path)
                     files, _ = resolve_files(target_path, language=_lang)
 
                     for fp in files:
@@ -638,7 +704,7 @@ def saturate_cmd(
             print("No rewrite rules configured.", file=sys.stderr)
             raise typer.Exit(0)
 
-        _lang = _state["language"]
+        _lang = target_language()
         resolved, _ = resolve_files(path, language=_lang)
         files = [str(f) for f in resolved]
 

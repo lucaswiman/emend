@@ -24,14 +24,6 @@ use crate::transform::FileTransform;
 // Pure-Rust Pattern Compiler: pattern string -> matcher::PatternNode
 // ---------------------------------------------------------------------------
 
-fn lang_for_ext(ext: &str) -> &'static str {
-    match ext {
-        "ts" | "tsx" | "js" | "jsx" => "typescript",
-        "rs" => "rust",
-        _ => "python",
-    }
-}
-
 fn node_str<'a>(node: Node, src: &'a [u8]) -> &'a str {
     std::str::from_utf8(&src[node.byte_range()]).unwrap_or("")
 }
@@ -73,23 +65,6 @@ fn name_or_metavar(raw: &str, metavars: &FxHashMap<String, ParsedMetaVar>) -> Na
     } else {
         NameOrMetavar::Literal(raw.to_string())
     }
-}
-
-fn unquote_string(raw: &str) -> String {
-    let trimmed =
-        raw.trim_start_matches(|c: char| matches!(c, 'r' | 'R' | 'b' | 'B' | 'f' | 'F' | 'u' | 'U'));
-    if (trimmed.starts_with("\"\"\"") && trimmed.ends_with("\"\"\"") && trimmed.len() >= 6)
-        || (trimmed.starts_with("'''") && trimmed.ends_with("'''") && trimmed.len() >= 6)
-    {
-        return trimmed[3..trimmed.len() - 3].to_string();
-    }
-    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
-        || (trimmed.starts_with('`') && trimmed.ends_with('`') && trimmed.len() >= 2)
-    {
-        return trimmed[1..trimmed.len() - 1].to_string();
-    }
-    raw.to_string()
 }
 
 fn convert_param(
@@ -192,7 +167,7 @@ fn ts_to_pattern(
         return PatternNode::Float(node_str(node, src).to_string());
     }
     if kind == pm.string || kind == "string" || kind == "string_literal" {
-        return PatternNode::StringLiteral(Some(unquote_string(node_str(node, src))));
+        return PatternNode::StringLiteral(Some(node_str(node, src).to_owned()));
     }
     if !pm.true_literal.is_empty() && kind == pm.true_literal {
         return PatternNode::BoolLiteral(true);
@@ -711,7 +686,9 @@ fn ts_to_pattern(
     }
 
     // Generic CST syntax fallback (handles Rust `Vec::new()`, turbofish, TS syntax, etc.)
-    if node.named_child_count() == 0 {
+    // Syntax patterns compare every non-extra child, including punctuation
+    // and operators, just like the Python binding's node_to_ir.
+    if node.child_count() == 0 {
         PatternNode::Syntax {
             kind: kind.to_string(),
             text: Some(node_str(node, src).to_string()),
@@ -720,7 +697,8 @@ fn ts_to_pattern(
     } else {
         let mut cursor = node.walk();
         let children = node
-            .named_children(&mut cursor)
+            .children(&mut cursor)
+            .filter(|child| !child.is_extra())
             .map(|c| ts_to_pattern(c, src, cfg, mvs))
             .collect();
         PatternNode::Syntax {
@@ -733,7 +711,8 @@ fn ts_to_pattern(
 
 /// Compile an emend pattern string directly into a Rust `PatternNode`.
 pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, String> {
-    let lang = lang_for_ext(ext);
+    let cfg = config_for_ext(ext);
+    let lang = cfg.language.name.as_str();
     let (mut temp_code, entries) = replace_pattern_metavars_rs(pattern_str, lang)?;
     let mut mvs: FxHashMap<String, ParsedMetaVar> = entries.into_iter().collect();
 
@@ -774,7 +753,11 @@ pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, S
         }
     }
 
-    let cfg = config_for_ext(ext);
+    if !cfg.pattern_matching.expression_prefix.is_empty() {
+        return crate::pattern::contextual_pattern(&temp_code, ext, cfg,
+            |node, bytes| ts_to_pattern(node, bytes, cfg, &mvs))
+            .ok_or_else(|| format!("Invalid pattern syntax: {pattern_str:?}"));
+    }
     // Wrap standalone Python compound headers with a body so tree-sitter parses cleanly.
     let wrapped;
     let source = if lang == "python"
@@ -841,6 +824,14 @@ pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, S
 /// Compile a `--within` / `--not-within` constraint string into a `PatternNode`.
 pub fn compile_constraint_rs(constraint: &str, ext: &str) -> Result<PatternNode, String> {
     let trimmed = constraint.trim();
+    let contexts = &config_for_ext(ext).pattern_matching.context_nodes;
+    if !contexts.is_empty() {
+        return if contexts.iter().any(|kind| kind == trimmed) {
+            Ok(PatternNode::NodeKindMatch(vec![trimmed.to_owned()]))
+        } else {
+            compile_pattern_rs(trimmed, ext)
+        };
+    }
     match trimmed {
         "def" => {
             return Ok(PatternNode::FuncDef {
@@ -954,6 +945,18 @@ pub fn find_pattern_in_files_rs(
     inside: Option<&str>,
     not_inside: Option<&str>,
 ) -> Result<Vec<PatternMatchRs>, String> {
+    find_pattern_matches(pattern_str, files, inside, not_inside, false)
+}
+
+/// Text output includes complete source lines from the matching snapshot.
+/// Replacements, JSON, and other consumers need only the exact matched text.
+pub(crate) fn find_pattern_matches(
+    pattern_str: &str,
+    files: &[String],
+    inside: Option<&str>,
+    not_inside: Option<&str>,
+    whole_lines: bool,
+) -> Result<Vec<PatternMatchRs>, String> {
     // Group files by extension so each grammar compiles once.
     let mut by_ext: FxHashMap<String, Vec<String>> = FxHashMap::default();
     for f in files {
@@ -1001,6 +1004,7 @@ pub fn find_pattern_in_files_rs(
                 if spans.is_empty() {
                     return None;
                 }
+                let lines = whole_lines.then(|| source.lines().collect::<Vec<_>>());
                 let hits = spans
                     .into_iter()
                     .map(|s| {
@@ -1020,7 +1024,10 @@ pub fn find_pattern_in_files_rs(
                             end_column: s.end_column,
                             start_byte: s.start_byte,
                             end_byte: s.end_byte,
-                            matched_text: s.text,
+                            matched_text: match &lines {
+                                Some(lines) => lines[s.line - 1..s.end_line.min(lines.len())].join("\n"),
+                                None => s.text,
+                            },
                             captures,
                             capture_spans,
                         }
@@ -1128,7 +1135,7 @@ pub fn unified_diff_rs(file_path: &str, old_text: &str, new_text: &str) -> Strin
 /// Pattern-based replacement across `files` with optional `--apply`.
 ///
 /// All files are rewritten in memory and checked first; a replacement that
-/// would leave a parseable file unparseable is an error and nothing is
+/// leaves a file unparseable is an error and nothing is
 /// written. Files that are not valid UTF-8 are skipped with a warning.
 pub fn replace_pattern_in_files_rs(
     pattern_str: &str,
@@ -1179,7 +1186,7 @@ pub fn replace_pattern_in_files_rs(
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("py");
-        if edit_breaks_syntax_rs(&old_text, &new_text, ext) {
+        if !crate::validate_syntax_rs(&new_text, ext, false) {
             return Err(format!(
                 "The replacement would leave {file} unparseable; nothing written"
             ));
@@ -1302,6 +1309,9 @@ pub fn rename_symbol_in_project_rs(
         .and_then(|e| e.to_str())
         .unwrap_or("py");
     let cfg = config_for_ext(ext);
+    if cfg.language.compiler_references {
+        return Err(format!("{} rename is unsupported by the native binary", cfg.language.name));
+    }
     // tree-sitter accepts some reserved words where an identifier is expected
     // (`def class(x):` parses), so the syntax check below cannot catch these.
     if cfg.trace.keywords.iter().any(|kw| kw == new_name) {
@@ -1394,6 +1404,9 @@ pub fn rename_symbol_in_project_rs(
 /// another `p`. Returns `None` when no such definition exists.
 pub fn resolve_symbol_rs(source: &str, symbol_path: &[String], ext: &str) -> Option<RustSymbol> {
     let mut level = collect_symbols_from_source(source, usize::MAX, &None, ext);
+    if config_for_ext(ext).symbols.namespaces.is_some() {
+        return level.into_iter().find(|sym| sym.path == symbol_path);
+    }
     let mut found = None;
     for name in symbol_path {
         let next = level
@@ -1539,8 +1552,8 @@ pub fn require_component_range_rs(
     if sel.symbol_path.is_empty() {
         return Err(format!("Component '{component}' requires a symbol path"));
     }
-    // The range lookup walks definitions only; make sure the path names one.
-    require_symbol_rs(source, &sel.symbol_path, ext, &sel.file_path)?;
+    // The range resolver already checks the exact path. Only collect symbol
+    // metadata for a missing field, to explain the failure.
     get_symbol_component_range_rs(source, &sel.symbol_path, component, sel.accessor.as_ref(), ext)?
         .ok_or_else(|| component_not_found(source, sel, ext))
 }
@@ -1787,8 +1800,8 @@ fn remove_component_edit(
     ext: &str,
     transform: &mut FileTransform,
 ) -> Result<(), String> {
-    if component == "body" {
-        return Err("Cannot remove body component".to_string());
+    if matches!(component, "body" | "proof" | "statement") {
+        return Err(format!("Cannot remove {component} component"));
     }
     let (start, end) = require_component_range_rs(source, sel, ext)?;
     let bytes = source.as_bytes();
@@ -1881,6 +1894,11 @@ pub fn edit_selector_rs(
             "selector for {} must name a symbol (file.py::Symbol)",
             sel.file_path
         ));
+    }
+    if let (Some(_), SelectorEdit::Set(value)) = (&sel.component, edit) {
+        if config_for_ext(ext).symbols.namespaces.is_some() {
+            return crate::namespaces::set_components(source, std::slice::from_ref(sel), value, ext);
+        }
     }
     let mut transform = FileTransform::new(source.to_string());
     match (sel.component.as_deref(), edit) {

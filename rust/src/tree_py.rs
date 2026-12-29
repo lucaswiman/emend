@@ -25,7 +25,7 @@ use pyo3::prelude::*;
 use pyo3::exceptions::PyIOError;
 use tree_sitter::{Node, Tree};
 
-use crate::pattern::parse_by_extension;
+use crate::pattern::parse_raw;
 
 /// Detect the tree-sitter language name from a file extension. Returns
 /// `None` for unknown extensions rather than silently falling back to
@@ -37,6 +37,7 @@ fn language_from_ext(ext: &str) -> Option<&'static str> {
         "tsx" | "jsx" => "tsx",
         "js" => "typescript",
         "rs" => "rust",
+        "lean" => "lean",
         "html" | "htm" => "html",
         "css" => "css",
         "sql" => "sql",
@@ -256,11 +257,11 @@ impl PyNode {
 ///
 /// Returns `None` if the parser fails (tree-sitter virtually never returns
 /// `None`, but the option keeps the API honest). Unknown extensions fall
-/// back to the Python grammar, matching `parse_by_extension`.
+/// back to the Python grammar, matching `parse_raw`.
 #[pyfunction]
 pub fn parse_source(source: &str, ext: &str) -> Option<PyTree> {
     let lang = language_from_ext(ext)?;
-    let tree = parse_by_extension(source, ext)?;
+    let tree = parse_raw(source, ext)?;
     Some(PyTree {
         tree: Arc::new(tree),
         source: Arc::new(source.as_bytes().to_vec()),
@@ -290,7 +291,7 @@ pub fn parse_file(path: &str) -> PyResult<Option<PyTree>> {
         Some(l) => l,
         None => return Ok(None),
     };
-    let tree = match parse_by_extension(&source, ext) {
+    let tree = match parse_raw(&source, ext) {
         Some(t) => t,
         None => return Ok(None),
     };

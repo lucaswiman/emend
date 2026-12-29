@@ -9,6 +9,25 @@ use pyo3::exceptions::PyValueError;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 
+/// A scoped expression may contain the selector separator as an operator
+/// (e.g. Lean list cons). Keep an explicit file, glob or directory prefix.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn is_scoped_expression(query: &str, ext: &str) -> bool {
+    let cfg = crate::scope::config_for_ext(ext);
+    let pm = &cfg.pattern_matching;
+    if pm.expression_prefix.is_empty() {
+        return false;
+    }
+    if let Some((left, _)) = query.split_once("::") {
+        let path = std::path::Path::new(left);
+        return !left.is_empty() && !left.contains('*')
+            && !path.extension().is_some_and(|e| cfg.language.file_extensions.iter().any(|s| e == s.as_str()))
+            && !path.is_dir();
+    }
+    query.contains('$') || query.contains(char::is_whitespace)
+        || pm.literal_patterns.iter().any(|p| p == query)
+}
+
 /// A parsed metavariable from an emend pattern string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedMetaVar {
@@ -320,12 +339,14 @@ fn replace_dict_spread(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "python", derive(pyo3::FromPyObject))]
 pub enum SelectorAccessor {
     Int(i64),
     Name(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "python", derive(pyo3::FromPyObject))]
 pub struct ParsedSelector {
     pub file_path: String,
     pub symbol_path: Vec<String>,
@@ -343,6 +364,10 @@ const VALID_COMPONENTS: &[&str] = &[
     "decorators",
     "bases",
     "body",
+    "statement",
+    "proof",
+    "binders",
+    "attributes",
     "imports",
 ];
 
@@ -454,24 +479,25 @@ impl<'a> SelectorCursor<'a> {
         Ok(self.src[start..self.pos].to_string())
     }
 
-    /// Parse `symbol_segment: WILDCARD | IDENTIFIER` = `/[a-zA-Z_*][a-zA-Z0-9_*]*/`.
+    /// Accept Unicode names and primes in declaration selectors.
     fn try_parse_symbol_segment(&mut self) -> Option<String> {
         self.skip_ws();
         let start = self.pos;
-        let first = self.peek()?;
-        if !(first.is_ascii_alphabetic() || first == b'_' || first == b'*') {
-            return None;
-        }
-        self.pos += 1;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'*' {
-                self.pos += 1;
-            } else {
-                break;
+        let rest = &self.src[start..];
+        if rest.starts_with('«') {
+            self.pos += rest.find('»')? + '»'.len_utf8();
+        } else {
+            for c in rest.chars() {
+                if c == '_' || c == '*' || c.is_alphabetic()
+                    || (self.pos > start && (c.is_numeric() || matches!(c, '\'' | '!' | '?')))
+                {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
             }
         }
-        Some(self.src[start..self.pos].to_string())
+        (self.pos > start).then(|| self.src[start..self.pos].to_string())
     }
 
     /// Parse `symbol_path: symbol_segment ("." symbol_segment)*`.

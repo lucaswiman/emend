@@ -212,13 +212,8 @@ fn project_symbols(
                 .unwrap_or_else(|| symbol.path.join("."));
             let module_qn = format!("{normalized_module}.{local_qn}");
             let depth = symbol.path.len().max(1);
-            let parent = if depth > 1 {
-                module_qn
-                    .rsplit_once('.')
-                    .map(|(prefix, _)| prefix.to_string())
-            } else {
-                None
-            };
+            let parent = (depth > 1)
+                .then(|| format!("{normalized_module}.{}", symbol.path[..depth - 1].join(".")));
             let signature = if matches!(symbol.kind.as_str(), "function" | "method") {
                 format!(
                     "def {}{}",
@@ -816,6 +811,29 @@ pub(crate) fn extract_batch(
     let config = load_config(ext, language, config_toml)?;
     let tree = crate::pattern::parse_for_config(source, ext, &config)?
         .ok_or_else(|| format!("failed to parse {abs_path}"))?;
+    let raw_symbols = symbols::collect_symbols_from_tree(source, &tree, usize::MAX, &None, &config);
+    let mut batch = FactBatch::new();
+    batch.search_symbols = search_symbol_rows(&raw_symbols);
+    let symbols = project_symbols(&mut batch, &raw_symbols, rel_path, module_name);
+    batch.qnames = symbols.iter().map(|s| s.qualified_name.clone())
+        .collect::<HashSet<_>>().into_iter().collect();
+    if config.language.compiler_references {
+        // ScopeResolver cannot model elaboration (e.g. open namespaces and
+        // notation). Keep syntactic imports but never publish guessed edges.
+        let imports = &config.imports;
+        let root = tree.root_node();
+        for node in root.named_children(&mut root.walk()) {
+            if node.kind() == imports.import_statement {
+                if let Some(module) = node.child_by_field_name(&imports.module_field) {
+                    batch.relation("imports").push(row![
+                        rel_path, symbols::node_text(module, source.as_bytes()), "",
+                        node.start_position().row + 1, "",
+                    ]);
+                }
+            }
+        }
+        return Ok(batch);
+    }
     let resolver = ScopeResolver::new_with_module_root(
         (*config).clone(),
         PathBuf::from(project_root),
@@ -828,10 +846,8 @@ pub(crate) fn extract_batch(
         &tree,
         module_name.to_string(),
     );
-    let raw_symbols = symbols::collect_symbols_from_tree(source, &tree, usize::MAX, &None, &config);
     let (cfgs, flow) = cfg::build_analysis_from_tree(source, &tree, &config);
 
-    let mut batch = FactBatch::new();
     // Flow occurrences are only ever read back per file, so the whole file's
     // facts are one stored value instead of a row per occurrence.
     if !flow.events.is_empty() || !flow.edges.is_empty() {
@@ -841,9 +857,7 @@ pub(crate) fn extract_batch(
         ]);
     }
 
-    batch.search_symbols = search_symbol_rows(&raw_symbols);
     batch.search_qnames = file_scope.all_qnames.clone();
-    let symbols = project_symbols(&mut batch, &raw_symbols, rel_path, module_name);
     let exports = exported_names(source, &tree, language, &config, &raw_symbols);
     for symbol in &symbols {
         if symbol.module_level && exports.contains(&symbol.name) {
@@ -911,12 +925,6 @@ pub(crate) fn extract_batch(
         &block_ranges,
     );
     add_def_use_rows(&mut batch, &cfgs, &symbols, rel_path, module_name);
-    batch.qnames = symbols
-        .iter()
-        .map(|symbol| symbol.qualified_name.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
     Ok(batch)
 }
 

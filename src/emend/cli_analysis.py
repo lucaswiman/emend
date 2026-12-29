@@ -9,9 +9,9 @@ from emend.cli_base import (
     JsonFlag,
     DiffOption,
     _reject_file_glob,
-    _state,
     cli_error_handler,
     resolve_files,
+    target_language,
 )
 from emend.component_selector import parse_extended_selector
 from emend.checks.rules_config import resolve_rules_path
@@ -25,12 +25,34 @@ from emend.transform import (
     find_impact,
     find_references,
     generate_graph,
+    initial_proof_state,
 )
 from emend.transform.impact import IMPACT_OUTPUTS, impact_projection
-from emend.cli_output import emit_json
+from emend.cli_output import emit_json, format_proof_state
 from emend.git_diff import DiffSelection, resolve_diff
 
 logger = logging.getLogger("emend.cli.analysis")
+
+
+def goals_cmd(
+    selector: Annotated[str, typer.Argument(help="Lean theorem selector, e.g. Demo.lean::Demo.t")],
+    json_output: JsonFlag = False,
+    timeout: Annotated[float, typer.Option(help="Maximum compiler runtime in seconds.")] = 60,
+):
+    """Show initial Lean goals with the proof masked. Only run on trusted projects."""
+    with cli_error_handler():
+        try:
+            target = parse_extended_selector(selector).with_language(target_language(selector))
+            state = initial_proof_state(target, timeout=timeout)
+        except (OSError, ValueError) as error:
+            if not json_output:
+                raise
+            emit_json({"selector": selector, "error": str(error)}, ensure_ascii=False)
+            raise typer.Exit(3 if isinstance(error, FileNotFoundError) else 2) from error
+        if json_output:
+            emit_json({"selector": selector, "proof_state": state}, ensure_ascii=False)
+        else:
+            print(format_proof_state(state))
 
 
 def _project_relative(file_path: str, project_root: Path) -> str:
@@ -125,7 +147,7 @@ def _trace_cmd_impl(
             print("No trace sinks configured.", file=sys.stderr)
             raise typer.Exit(0)
 
-        _lang = _state["language"]
+        _lang = target_language()
         resolved, _ = resolve_files(path, language=_lang)
         files = [str(f) for f in resolved]
 
@@ -253,7 +275,7 @@ def dsl_debug_cmd(
                 print(f"Error: Unknown DSL type '{dsl_type}'. Valid types: sql, css, html, graphql, jinja", file=sys.stderr)
                 raise typer.Exit(2)
 
-        _lang = _state["language"]
+        _lang = target_language()
         resolved_files, _ = resolve_files(path, language=_lang)
         files = [str(f) for f in resolved_files]
 
@@ -374,7 +396,7 @@ def refs_cmd(
         _sel_name = parsed_selector.symbol_path[-1] if parsed_selector.symbol_path else ""
         if _sel_name:
             _proj = project or (str(Path(parsed_selector.file_path).parent) if parsed_selector.file_path else ".")
-            _lang = _state["language"]
+            _lang = target_language()
             _dsl_files, _ = resolve_files(_proj, language=_lang)
             _dsl_all_symbols = _extract_dsl_symbols(_dsl_files)
             if _dsl_all_symbols:
@@ -731,7 +753,7 @@ def types_cmd(
             print(f"Error: {resolved_engine} is not installed or not available on PATH.", file=sys.stderr)
             raise typer.Exit(2)
 
-        _lang = _state["language"]
+        _lang = target_language()
         if is_glob:
             files, _ = resolve_files(path, language=_lang)
         elif target.is_dir():
@@ -944,7 +966,7 @@ def cfg_cmd(
             format_cfgs_json,
         )
 
-        _lang = _state["language"]
+        _lang = target_language()
         resolved, _ = resolve_files(path, language=_lang)
         files = [str(f) for f in resolved]
         from emend.transform import _find_project_root

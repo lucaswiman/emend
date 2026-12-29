@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 import zipfile
 
-LANGUAGES = {"css", "datalog", "html", "jinja2", "python", "rust", "sql", "typescript"}
+LANGUAGES = {"css", "datalog", "html", "jinja2", "lean", "python", "rust", "sql", "typescript"}
 SMOKE = '''
 from pathlib import Path
 import sys
@@ -19,6 +19,13 @@ from emend.duplicate import query_duplicates
 assert Path(emend.__file__).resolve().parent == Path(sys.argv[1]) / "emend"
 for language in sys.argv[2:]:
     assert load_config(language)["language"]["name"] == language
+from emend.language_plugins import load_plugin
+from emend.transform import find_pattern
+assert load_plugin("lean").compiler_references is not None
+assert load_plugin("lean").edit_verifier is not None
+assert (Path(emend.__file__).parent / "languages/lean/Verify.lean").is_file()
+Path("Demo.lean").write_text("theorem t : True := by trivial")
+assert find_pattern("theorem $N : $T := $P", "Demo.lean")[0].captures["N"] == "t"
 source = "def compute(value):\\n    a = value + 17\\n    b = a * 23\\n    c = b - 41\\n    d = c / 7\\n    return d\\n"
 for name in ("one.py", "two.py"):
     Path(name).write_text(source)
@@ -44,7 +51,8 @@ def main(wheel, sdist):
             names = archive.getnames()
             prefix = names[0].split("/")[0]
             expected = {f"{prefix}/src/emend/languages/{lang}/config.toml" for lang in LANGUAGES}
-            assert expected <= set(names), "sdist missing language configs"
+            expected.add(f"{prefix}/src/emend/languages/lean/Verify.lean")
+            assert expected <= set(names), "sdist missing language resources"
             archive.extractall(root / "sdist", filter="data")
         source = root / "sdist" / prefix
         # Reused Cargo targets can hide missing include_str! inputs when tarball

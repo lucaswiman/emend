@@ -213,7 +213,22 @@ def format_module_rename_move(
     return "".join(parts) + "\nDry-run. Set apply=True to write changes."
 
 
-_state: dict[str, str] = {"language": "python"}
+_state: dict[str, str | None] = {"language": None}
+
+
+def target_language(*targets: str) -> str:
+    """Honor -L and preserve the Python default unless a grammar opts in."""
+    from emend.language_registry import detect_language, load_config
+
+    if override := _state["language"]:
+        return override
+    if targets:
+        languages = {detect_language(path.partition("::")[0]) for path in targets}
+        if len(languages) == 1:
+            language = languages.pop()
+            if language and load_config(language).get("language", {}).get("infer_cli_language"):
+                return language
+    return "python"
 
 
 @dataclass
@@ -229,6 +244,14 @@ class QueryShape:
 
 def detect_query_shape(query: str, path: str | None = None) -> QueryShape:
     """Detect whether a search query is a pattern, selector, or line selector."""
+    if path:
+        import emend.emend_core as core
+        from emend.language_registry import get_extensions
+
+        extensions = get_extensions(target_language(path))
+        if extensions and core.is_scoped_expression(query, extensions[0]):
+            return QueryShape(query, path, True, False, False)
+
     is_line_selector = bool(_re_module.search(r":\d+(-\d+)?$", query))
     is_pattern_mode = False
     has_selector = False
@@ -363,7 +386,7 @@ def _app_callback(
         typer.Option(
             "--language",
             "-L",
-            help="Source language (python, typescript, etc.). Default: python.",
+            help="Source language (python, typescript, rust, lean). Default: python for directories.",
         ),
     ] = None,
 ) -> None:
@@ -381,7 +404,7 @@ def _app_callback(
             datefmt="%H:%M:%S",
             stream=sys.stderr,
         )
-    _state["language"] = language or "python"
+    _state["language"] = language
 
 
 __all__ = [

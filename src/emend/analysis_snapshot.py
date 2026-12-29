@@ -38,6 +38,7 @@ class FileRevision:
         default=None, compare=False, repr=False
     )
     origin: Literal["disk", "overlay"] = "disk"
+    # Editor version for overlays, compiler index identity for disk revisions.
     version: int | None = None
 
     @classmethod
@@ -123,7 +124,7 @@ class ReferenceFact:
     file_path: str
     line: int
     col: int
-    ref_kind: Literal["read", "write", "call", "import", "definition"]
+    ref_kind: Literal["read", "write", "call", "import", "definition", "dependency"]
     func_qn: str = ""
     block_id: int = -1
 

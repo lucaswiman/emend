@@ -54,7 +54,7 @@ def detect_project_languages(project_root: str) -> list[str]:
     """Detect which languages are present in a project.
 
     Walks source files using the configured language-extension registry and
-    also checks root-level Python, TypeScript, and Rust project markers.
+    also checks root-level Python, TypeScript, Rust and Lean project markers.
 
     Returns a list of detected language names (e.g. ``["python", "typescript"]``).
     """
@@ -71,16 +71,12 @@ def detect_project_languages(project_root: str) -> list[str]:
         if Path(file).suffix.removeprefix(".").lower() in extension_languages
     }
 
-    py_markers = {"pyproject.toml", "setup.py", "setup.cfg"}
-    if any((root / marker).is_file() for marker in py_markers):
-        detected.add("python")
+    from emend.project_config import PROJECT_MARKERS
 
-    ts_markers = {"package.json", "tsconfig.json"}
-    if any((root / marker).is_file() for marker in ts_markers):
-        detected.add("typescript")
-
-    rs_markers = {"Cargo.toml", "Cargo.lock"}
-    if any((root / marker).is_file() for marker in rs_markers):
+    for language, markers in PROJECT_MARKERS.items():
+        if any((root / marker).is_file() for marker in markers):
+            detected.add(language)
+    if (root / "Cargo.lock").is_file():
         detected.add("rust")
 
     return [language for language in language_extensions if language in detected]

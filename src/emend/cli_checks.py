@@ -3,7 +3,7 @@ from typing import Annotated, Optional
 
 import typer
 
-from emend.cli_base import DiffOption, JsonFlag, _state, resolve_file_scopes, resolve_files
+from emend.cli_base import DiffOption, JsonFlag, resolve_file_scopes, resolve_files, target_language
 from emend.checks.rules_config import resolve_rules_path
 from emend.cli_output import emit_json
 from emend.git_diff import DiffSelection
@@ -47,7 +47,7 @@ def lint_cmd(
             print(f"Error: Config file not found: {config_path}", file=sys.stderr)
             raise typer.Exit(2)
 
-        _lang = _state["language"]
+        _lang = target_language(path)
         resolved, _ = resolve_files(path, language=_lang)
         files = [str(f) for f in resolved]
 
@@ -106,7 +106,7 @@ def policy_cmd(
             print(f"Error: Config file not found: {config_path}", file=sys.stderr)
             raise typer.Exit(2)
 
-        _lang = _state["language"]
+        _lang = target_language(path)
         resolved, _ = resolve_files(path, language=_lang)
         files = [str(f) for f in resolved]
 
@@ -196,7 +196,7 @@ def check_cmd(
     try:
         from emend.checks import run_checks
 
-        _lang = _state["language"]
+        _lang = target_language(*(paths or []))
         resolved, _ = resolve_file_scopes(paths or ["."], language=_lang)
         file_paths = [str(f) for f in resolved]
         project_path = paths[0] if paths else "."

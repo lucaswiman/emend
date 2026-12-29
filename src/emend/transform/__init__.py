@@ -58,6 +58,7 @@ from emend.file_collection import (
 # ---------------------------------------------------------------------------
 # components.py
 # ---------------------------------------------------------------------------
+from .verification import initial_proof_state, verify_component_edit
 from .components import (
     add_to_component,
     get_component,
@@ -131,7 +132,6 @@ from .rename_move import (
 # dispatch.py
 # ---------------------------------------------------------------------------
 from .dispatch import (
-    _apply_matching_filter,
     cmd_add,
     cmd_edit,
     cmd_lookup,
@@ -161,6 +161,7 @@ __all__ = [
     "_collect_all_source_files",
     # components
     "add_to_component", "get_component", "remove_component", "set_component",
+    "initial_proof_state", "verify_component_edit",
     # patterns
     "PatternMatch", "_resolve_relative_module", "_substitute_metavars",
     "analyze_imports", "copy_symbol", "find_pattern", "get_symbol_source", "remove_symbol",
@@ -178,7 +179,7 @@ __all__ = [
     # rename_move
     "move_module", "move_symbol", "rename_module", "rename_symbol",
     # dispatch
-    "_apply_matching_filter", "cmd_add", "cmd_edit", "cmd_lookup",
+    "cmd_add", "cmd_edit", "cmd_lookup",
     # rust
     "_rust",
 ]

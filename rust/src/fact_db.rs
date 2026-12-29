@@ -260,6 +260,8 @@ CREATE INDEX IF NOT EXISTS idx_search_symbol_mqn ON search_symbol(module_qualifi
 CREATE INDEX IF NOT EXISTS idx_call_callee ON call(callee_qn);
 CREATE INDEX IF NOT EXISTS idx_call_file ON call(file_path);
 CREATE INDEX IF NOT EXISTS idx_reference_file ON reference(file_path);
+CREATE INDEX IF NOT EXISTS idx_dependency ON reference(func_qn, symbol_qn, file_path)
+    WHERE ref_kind = 'dependency';
 CREATE INDEX IF NOT EXISTS idx_import_mod ON import(imported_module);
 CREATE INDEX IF NOT EXISTS idx_decorator_file ON decorator_on(file_path);
 CREATE INDEX IF NOT EXISTS idx_source_loc_id ON source_loc(loc_id);
@@ -1646,6 +1648,43 @@ impl FactDbInner {
         Ok(out)
     }
 
+    /// Both impact views walk the same reverse edges. Keep language partitions
+    /// separate even when two projects use identical qualified names.
+    fn impact_edges<'a, 'b>(
+        &self,
+        namespaces: &'a FxHashMap<i64, String>,
+        max_depth: usize,
+        seeds: impl Fn(&str) -> Option<&'b FxHashSet<i64>>,
+    ) -> Result<Vec<(&'a str, i64, i64)>, String> {
+        let mut callers: FxHashMap<&str, FxHashMap<i64, Vec<i64>>> = FxHashMap::default();
+        let mut stmt = self.conn()?.prepare(
+            "SELECT caller_qn, callee_qn, file_path FROM call
+             UNION ALL SELECT func_qn, symbol_qn, file_path FROM reference WHERE ref_kind = 'dependency'"
+        ).map_err(|e| e.to_string())?;
+        while let State::Row = stmt.next().map_err(|e| e.to_string())? {
+            let file: i64 = stmt.read(2).map_err(|e| e.to_string())?;
+            let Some(ns) = namespaces.get(&file) else { continue };
+            if seeds(ns).is_none() {
+                continue;
+            }
+            let caller = stmt.read::<i64, _>(0).map_err(|e| e.to_string())?;
+            let callee = stmt.read::<i64, _>(1).map_err(|e| e.to_string())?;
+            callers.entry(ns).or_default().entry(callee).or_default().push(caller);
+        }
+        let mut edges = Vec::new();
+        for (ns, reverse) in callers {
+            let changed = seeds(ns).unwrap();
+            for callee in within_caller_steps(&reverse, changed, max_depth - 1) {
+                for &caller in reverse.get(&callee).into_iter().flatten() {
+                    if !changed.contains(&caller) {
+                        edges.push((ns, caller, callee));
+                    }
+                }
+            }
+        }
+        Ok(edges)
+    }
+
     fn impact_closure_native(
         &mut self,
         changed_qns: &[String],
@@ -1664,38 +1703,12 @@ impl FactDbInner {
             return Ok(Vec::new());
         }
         let ns_map = self.load_namespaces()?;
-        let conn = self.conn()?;
-        let mut by_ns: FxHashMap<String, Vec<(i64, i64)>> = FxHashMap::default();
-        let mut stmt = conn
-            .prepare("SELECT caller_qn, callee_qn, file_path FROM call")
-            .map_err(|e| e.to_string())?;
-        while let State::Row = stmt.next().map_err(|e| e.to_string())? {
-            let caller: i64 = stmt.read(0).map_err(|e| e.to_string())?;
-            let callee: i64 = stmt.read(1).map_err(|e| e.to_string())?;
-            let fp: i64 = stmt.read(2).map_err(|e| e.to_string())?;
-            if let Some(ns) = ns_map.get(&fp) {
-                by_ns.entry(ns.clone()).or_default().push((caller, callee));
-            }
-        }
-
-        let mut edges_out: BTreeSet<(String, String)> = BTreeSet::new();
-        for edges in by_ns.values() {
-            let mut rev: FxHashMap<i64, Vec<i64>> = FxHashMap::default();
-            for &(caller, callee) in edges {
-                rev.entry(callee).or_default().push(caller);
-            }
-            let causes = within_caller_steps(&rev, &changed, max_depth - 1);
-            for &(caller, callee) in edges {
-                if changed.contains(&caller) {
-                    continue;
-                }
-                if causes.contains(&callee) {
-                    edges_out.insert((
-                        self.dict.text_of(caller).to_owned(),
-                        self.dict.text_of(callee).to_owned(),
-                    ));
-                }
-            }
+        let mut edges_out = BTreeSet::new();
+        for (_, caller, callee) in self.impact_edges(&ns_map, max_depth, |_| Some(&changed))? {
+            edges_out.insert((
+                self.dict.text_of(caller).to_owned(),
+                self.dict.text_of(callee).to_owned(),
+            ));
         }
         Ok(edges_out.into_iter().collect())
     }
@@ -1722,23 +1735,7 @@ impl FactDbInner {
         }
         let ns_map = self.load_namespaces()?;
         let conn = self.conn()?;
-        let mut by_ns: FxHashMap<String, Vec<(i64, i64)>> = FxHashMap::default();
-        {
-            let mut stmt = conn
-                .prepare("SELECT caller_qn, callee_qn, file_path FROM call")
-                .map_err(|e| e.to_string())?;
-            while let State::Row = stmt.next().map_err(|e| e.to_string())? {
-                let caller: i64 = stmt.read(0).map_err(|e| e.to_string())?;
-                let callee: i64 = stmt.read(1).map_err(|e| e.to_string())?;
-                let fp: i64 = stmt.read(2).map_err(|e| e.to_string())?;
-                if let Some(ns) = ns_map.get(&fp) {
-                    if changed_by_ns.contains_key(ns) {
-                        by_ns.entry(ns.clone()).or_default().push((caller, callee));
-                    }
-                }
-            }
-        }
-        let mut search_by_ns_mqn: FxHashMap<(String, i64), Vec<(i64, String)>> = FxHashMap::default();
+        let mut search_by_ns_mqn: FxHashMap<(&str, i64), Vec<(i64, String)>> = FxHashMap::default();
         {
             let mut stmt = conn
                 .prepare("SELECT file_path, module_qualified_name, qualified_name FROM search_symbol")
@@ -1751,34 +1748,21 @@ impl FactDbInner {
                 }
                 let mqn: i64 = stmt.read(1).map_err(|e| e.to_string())?;
                 let local: String = stmt.read(2).map_err(|e| e.to_string())?;
-                search_by_ns_mqn.entry((ns.clone(), mqn)).or_default().push((fp, local));
+                search_by_ns_mqn.entry((ns, mqn)).or_default().push((fp, local));
             }
         }
 
         let mut rows: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
-        for (ns, changed) in &changed_by_ns {
-            let Some(edges) = by_ns.get(ns) else { continue };
-            let mut rev: FxHashMap<i64, Vec<i64>> = FxHashMap::default();
-            for &(caller, callee) in edges {
-                rev.entry(callee).or_default().push(caller);
-            }
-            let causes = within_caller_steps(&rev, changed, max_depth - 1);
-            for &(caller, callee) in edges {
-                if changed.contains(&caller) {
-                    continue;
-                }
-                if causes.contains(&callee) {
-                    if let Some(matches) = search_by_ns_mqn.get(&(ns.clone(), caller)) {
-                        for (fp, local_name) in matches {
-                            rows.insert((
-                                ns.clone(),
-                                self.dict.text_of(caller).to_owned(),
-                                self.dict.text_of(*fp).to_owned(),
-                                local_name.clone(),
-                                self.dict.text_of(callee).to_owned(),
-                            ));
-                        }
-                    }
+        for (ns, caller, callee) in self.impact_edges(&ns_map, max_depth, |ns| changed_by_ns.get(ns))? {
+            if let Some(matches) = search_by_ns_mqn.get(&(ns, caller)) {
+                for (fp, local_name) in matches {
+                    rows.insert((
+                        ns.to_string(),
+                        self.dict.text_of(caller).to_owned(),
+                        self.dict.text_of(*fp).to_owned(),
+                        local_name.clone(),
+                        self.dict.text_of(callee).to_owned(),
+                    ));
                 }
             }
         }
@@ -2772,6 +2756,7 @@ impl PyFactDb {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (schema_version, project_root, snapshot_id, analysis_context_id, revisions, invalid_compiler_indexes="[]"))]
     fn publish_snapshot_data(
         &self,
         py: Python<'_>,
@@ -2780,6 +2765,7 @@ impl PyFactDb {
         snapshot_id: &str,
         analysis_context_id: &str,
         revisions: Vec<(String, String, String, String, String, i64)>,
+        invalid_compiler_indexes: &str,
     ) -> PyResult<()> {
         let sv = schema_version.to_owned();
         let pr = project_root.to_owned();
@@ -2816,6 +2802,7 @@ impl PyFactDb {
                         ("project_root", pr.as_str()),
                         ("snapshot_id", sid.as_str()),
                         ("analysis_context_id", cid.as_str()),
+                        ("invalid_compiler_indexes", invalid_compiler_indexes),
                     ] {
                         stmt.reset().map_err(|e| e.to_string())?;
                         stmt.bind((1, k)).map_err(|e| e.to_string())?;
@@ -3058,7 +3045,7 @@ impl PyFactDb {
             if writes_only {
                 clauses.push("r.ref_kind = 'write'");
             } else if reads_only {
-                clauses.push("r.ref_kind = 'read'");
+                clauses.push("r.ref_kind IN ('read', 'dependency')");
             } else if calls_only {
                 clauses.push("r.ref_kind = 'call'");
             }
@@ -4822,19 +4809,6 @@ fn module_name_for_rel_path(rel_path: &str, ext: &str) -> String {
     }
 }
 
-fn config_lang_for_ext(ext: &str) -> &'static str {
-    match ext {
-        "py" | "pyi" => "python",
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => "typescript",
-        "rs" => "rust",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "sql" => "sql",
-        "jinja" | "jinja2" | "j2" => "jinja2",
-        _ => "python",
-    }
-}
-
 /// Identifies a database built by this binary and the form of its revision
 /// records (`file_revision` rows with origin `native`). Change the suffix when
 /// that form changes.
@@ -5046,7 +5020,11 @@ impl NativeFactDb {
                 .and_then(|e| e.to_str())
                 .unwrap_or("py")
                 .to_lowercase();
-            let lang = config_lang_for_ext(&ext);
+            let language = &crate::scope::config_for_ext(&ext).language;
+            if language.compiler_references {
+                return Err(format!("compiler-backed .{ext} project analysis is unsupported by the native binary"));
+            }
+            let lang = language.name.as_str();
             let rel = p
                 .strip_prefix(project_root)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -5432,7 +5410,7 @@ impl NativeFactDb {
         if writes_only {
             clauses.push("ref_kind = 'write'");
         } else if reads_only {
-            clauses.push("ref_kind = 'read'");
+            clauses.push("ref_kind IN ('read', 'dependency')");
         } else if calls_only {
             clauses.push("ref_kind = 'call'");
         }

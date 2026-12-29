@@ -31,6 +31,7 @@ const HTML_CONFIG_TOML: &str = include_str!("../../src/emend/languages/html/conf
 const CSS_CONFIG_TOML: &str = include_str!("../../src/emend/languages/css/config.toml");
 const SQL_CONFIG_TOML: &str = include_str!("../../src/emend/languages/sql/config.toml");
 const JINJA2_CONFIG_TOML: &str = include_str!("../../src/emend/languages/jinja2/config.toml");
+const LEAN_CONFIG_TOML: &str = include_str!("../../src/emend/languages/lean/config.toml");
 const DATALOG_CONFIG_TOML: &str = include_str!("../../src/emend/languages/datalog/config.toml");
 
 /// Return the embedded raw TOML language config string for a file extension.
@@ -43,6 +44,7 @@ pub fn config_toml_for_ext(ext: &str) -> &'static str {
         "css" => CSS_CONFIG_TOML,
         "sql" => SQL_CONFIG_TOML,
         "jinja" | "jinja2" | "j2" => JINJA2_CONFIG_TOML,
+        "lean" => LEAN_CONFIG_TOML,
         "dl" | "datalog" => DATALOG_CONFIG_TOML,
         _ => PYTHON_CONFIG_TOML,
     }
@@ -58,13 +60,14 @@ pub fn config_for_ext(ext: &str) -> &'static LanguageConfig {
     static CSS_CONFIG: OnceLock<LanguageConfig> = OnceLock::new();
     static SQL_CONFIG: OnceLock<LanguageConfig> = OnceLock::new();
     static JINJA2_CONFIG: OnceLock<LanguageConfig> = OnceLock::new();
+    static LEAN_CONFIG: OnceLock<LanguageConfig> = OnceLock::new();
     static DATALOG_CONFIG: OnceLock<LanguageConfig> = OnceLock::new();
     match ext {
         "py" | "pyi" => PY_CONFIG.get_or_init(|| {
             LanguageConfig::from_toml(PYTHON_CONFIG_TOML)
                 .unwrap_or_else(|_| LanguageConfig::python_default())
         }),
-        "ts" | "tsx" | "js" | "jsx" => TS_CONFIG.get_or_init(|| {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => TS_CONFIG.get_or_init(|| {
             LanguageConfig::from_toml(TS_CONFIG_TOML)
                 .expect("Failed to parse TypeScript config")
         }),
@@ -87,6 +90,10 @@ pub fn config_for_ext(ext: &str) -> &'static LanguageConfig {
         "jinja" | "jinja2" | "j2" => JINJA2_CONFIG.get_or_init(|| {
             LanguageConfig::from_toml(JINJA2_CONFIG_TOML)
                 .expect("Failed to parse Jinja2 config")
+        }),
+        "lean" => LEAN_CONFIG.get_or_init(|| {
+            LanguageConfig::from_toml(LEAN_CONFIG_TOML)
+                .expect("Failed to parse Lean config")
         }),
         "dl" | "datalog" => DATALOG_CONFIG.get_or_init(|| {
             LanguageConfig::from_toml(DATALOG_CONFIG_TOML)
@@ -394,6 +401,15 @@ pub struct TraceConfigSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PatternMatchingSection {
+    /// Optional command context for grammars that reject bare expressions.
+    #[serde(default)]
+    pub expression_prefix: String,
+    #[serde(default)]
+    pub expression_field: String,
+    #[serde(default)]
+    pub literal_patterns: Vec<String>,
+    #[serde(default)]
+    pub context_nodes: Vec<String>,
     #[serde(default)]
     pub function_def: String,
     #[serde(default)]
@@ -628,9 +644,31 @@ impl StatementsConfig {
     }
 }
 
+/// Command-delimited namespaces whose declarations are siblings in the CST.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamespaceConfig {
+    pub open: String,
+    pub unqualified_scopes: Vec<String>,
+    pub close: String,
+    pub root: String,
+    pub binders: String,
+    pub proof_nodes: Vec<String>,
+    pub modifiers: String,
+    pub private: String,
+    #[serde(default)]
+    pub recovery_commands: Vec<String>,
+    #[serde(default)]
+    pub continuation_node: String,
+    #[serde(default)]
+    pub contextual_keywords: HashMap<String, String>,
+    #[serde(default)]
+    pub block_placeholders: HashMap<String, String>,
+}
+
 /// All symbol-extraction settings for `symbols.rs`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SymbolsSection {
+    #[serde(default)] pub namespaces: Option<NamespaceConfig>,
     #[serde(default)] pub function_node: Option<String>,
     #[serde(default)] pub additional_function_nodes: Vec<String>,
     #[serde(default)] pub definition_wrappers: Vec<String>,
@@ -783,6 +821,7 @@ impl SymbolsSection {
 
     pub fn python_default() -> Self {
         SymbolsSection {
+            namespaces: None,
             function_node: Some("function_definition".to_string()),
             additional_function_nodes: Vec::new(),
             definition_wrappers: Vec::new(),
@@ -836,6 +875,9 @@ impl SymbolsSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanguageSection {
+    /// Semantic references come from a compiler index, not lexical guesses.
+    #[serde(default)]
+    pub compiler_references: bool,
     pub name: String,
     pub tree_sitter_grammar: String,
     pub file_extensions: Vec<String>,
@@ -4264,6 +4306,7 @@ impl LanguageConfig {
             "css" => "css",
             "sql" => "sql",
             "jinja" | "jinja2" | "j2" => "jinja2",
+            "lean" => "lean",
             "dl" | "datalog" => "datalog",
             _ => return Err(format!("Unsupported extension: {}", ext)),
         };
@@ -4282,6 +4325,7 @@ impl LanguageConfig {
             "css" => Ok(Self::from_toml(CSS_CONFIG_TOML).expect("Failed to parse embedded CSS config")),
             "sql" => Ok(Self::from_toml(SQL_CONFIG_TOML).expect("Failed to parse embedded SQL config")),
             "jinja2" => Ok(Self::from_toml(JINJA2_CONFIG_TOML).expect("Failed to parse embedded Jinja2 config")),
+            "lean" => Ok(Self::from_toml(LEAN_CONFIG_TOML).expect("Failed to parse embedded Lean config")),
             "datalog" => Ok(Self::from_toml(DATALOG_CONFIG_TOML).expect("Failed to parse embedded Datalog config")),
             _ => Err(format!("No config found for {}", lang_name)),
         }
@@ -4290,6 +4334,7 @@ impl LanguageConfig {
     pub fn python_default() -> Self {
         LanguageConfig {
             language: LanguageSection {
+                compiler_references: false,
                 name: "python".to_string(),
                 tree_sitter_grammar: "tree-sitter-python".to_string(),
                 file_extensions: vec!["py".to_string(), "pyi".to_string()],
@@ -4402,6 +4447,10 @@ impl LanguageConfig {
             },
             symbols: SymbolsSection::python_default(),
             pattern_matching: PatternMatchingSection {
+                expression_prefix: String::new(),
+                expression_field: String::new(),
+                literal_patterns: Vec::new(),
+                context_nodes: Vec::new(),
                 function_def: "function_definition".to_string(),
                 class_def: "class_definition".to_string(),
                 decorated_def: "decorated_definition".to_string(),

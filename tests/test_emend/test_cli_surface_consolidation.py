@@ -23,7 +23,7 @@ def _strip_ansi(text: str) -> str:
         pytest.param([], ("│ mcp", "│ tool"), id="root"),
         pytest.param(["edit"], ("Commands", "rm", "replace"), id="edit"),
         pytest.param(
-            ["analyze"], ("Commands", "refs", "graph", "impact"), id="analyze"
+            ["analyze"], ("Commands", "refs", "goals", "graph", "impact"), id="analyze"
         ),
         pytest.param(["tool"], ("Commands",), id="tool"),
     ],

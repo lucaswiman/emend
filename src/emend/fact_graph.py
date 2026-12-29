@@ -306,7 +306,15 @@ class FactGraph:
             analysis_context_id=ctx_id,
         )
 
-    def publish_snapshot(self, snapshot: AnalysisSnapshot) -> None:
+    def invalid_compiler_indexes(self) -> set[str]:
+        """Remember unreadable artifacts across warm queries and generation clones."""
+        import msgspec
+        rows = self.run_query('?[v] := *facts_meta["invalid_compiler_indexes", v]')["rows"]
+        return msgspec.json.decode(rows[0][0], type=set[str]) if rows else set()
+
+    def publish_snapshot(
+        self, snapshot: AnalysisSnapshot, invalid_indexes: Iterable[str] = (),
+    ) -> None:
         """Mark a generation current after all relation mutations succeed."""
         revisions = [
             (
@@ -325,6 +333,7 @@ class FactGraph:
             snapshot.snapshot_id,
             snapshot.analysis_context_id,
             revisions,
+            json.dumps(sorted(invalid_indexes)),
         )
         self.bind_snapshot(snapshot)
 
@@ -484,6 +493,29 @@ class FactGraph:
 
     def add_def_use(self, fact: DefUseFact) -> None:
         self.add_def_uses_batch([fact])
+
+    def warn_incomplete_references(self, language: str) -> None:
+        """Distinguish a partial compiler index from a project with no usages."""
+        if self._snapshot is None:
+            return
+        from emend.language_registry import load_config
+
+        config = load_config(language).get("language", {})
+        if not config.get("compiler_references"):
+            return
+        invalid = self.invalid_compiler_indexes()
+        exclude = config.get("compiler_index_exclude", ())
+        missing = sum(
+            revision.language == language
+            and (revision.origin == "overlay" or revision.version is None or revision.file_path in invalid)
+            and Path(revision.file_path).name not in exclude
+            for revision in self._snapshot.files
+        )
+        if missing:
+            logger.warning(
+                "Partial results. %d %s source file(s) lack a current compiler index. %s",
+                missing, language, config.get("compiler_index_hint", ""),
+            )
 
     def namespace_for_file(self, file_path: str) -> str:
         ns = self._client.namespace_for_paths([file_path, self.stored_path(file_path)])

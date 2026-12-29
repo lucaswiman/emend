@@ -1,0 +1,116 @@
+# Lean 4. The parser recognizes common Lean syntax without invoking a toolchain.
+[language]
+name = "lean"
+file_extensions = ["lean"]
+tree_sitter_grammar = "tree-sitter-lean"
+comment_prefix = "--"
+compiler_references = true
+proof_placeholder = "by sorry"
+compiler_index_hint = "Run lake build to refresh Lean reference indexes."
+compiler_index_exclude = ["lakefile.lean"]
+dead_code = false
+semantic_edits = false
+impact_edge = "depends_on"
+infer_cli_language = true
+keywords = ["theorem", "lemma", "def", "instance", "abbrev", "axiom", "by", "namespace", "section", "end", "structure", "inductive", "class", "import", "open"]
+
+[scoping]
+scope_creators = [
+    { node = "module", kind = "module" },
+    { node = "def", kind = "function" },
+    { node = "theorem", kind = "function" },
+    { node = "structure", kind = "class" },
+    { node = "inductive", kind = "class" },
+]
+
+[scoping.rules.module]
+is_closure_boundary = false
+names_visible_to_inner = true
+
+[scoping.rules.function]
+is_closure_boundary = true
+names_visible_to_inner = true
+
+[scoping.rules.class]
+is_closure_boundary = false
+names_visible_to_inner = true
+
+[scoping.declarations]
+
+[bindings]
+assignment = [{node = "let", target = "name"}]
+
+[bindings.parameters]
+param_nodes = ["explicit_binder", "implicit_binder", "strict_implicit_binder", "instance_binder"]
+name_field = "name"
+
+[bindings.definitions]
+function_def = "def"
+class_def = "structure"
+name_field = "name"
+
+[imports]
+import_statement = "import"
+module_field = "name"
+name_field = "name"
+identifier = "identifier"
+dotted_name = "identifier"
+resolution = "none"
+
+[qualified_names]
+# The default Lake module root includes any src/ directory in the module name.
+project_relative = true
+module_separator = "."
+class_member_prefix = true
+nested_function_prefix = false
+locals_marker = ""
+
+[exports]
+public_by_default = true
+private_prefix = ""
+
+[symbols]
+function_node = "def"
+additional_function_nodes = ["theorem", "abbrev", "axiom", "constant", "instance", "opaque", "inductive"]
+class_node = "structure"
+definition_wrappers = ["declaration"]
+return_type_field = "type"
+body_field = "body"
+decorator_node = "attributes"
+parameter_names_only = true
+
+[symbols.statements]
+simple = ["import", "open", "check", "eval"]
+compound = ["declaration"]
+recurse_into = ["module"]
+
+[pattern_matching]
+# Use concrete syntax for curried applications, binders, tactics and notation.
+identifier = "identifier"
+string = "str_lit"
+statement_nodes = ["declaration", "import", "open", "check", "eval", "namespace", "section", "end"]
+expression_prefix = "#check "
+expression_field = "term"
+literal_patterns = ["sorry", "admit"]
+context_nodes = ["declaration", "theorem", "example", "def", "instance", "by", "abbrev", "structure", "inductive"]
+
+[cfg]
+string_nodes = ["str_lit", "raw_string", "interpolated_str", "char_lit"]
+
+# Commands affect subsequent siblings. Sections balance end but do not qualify names.
+[symbols.namespaces]
+open = "namespace"
+unqualified_scopes = ["section", "mutual"]
+close = "end"
+root = "_root_"
+binders = "binders"
+proof_nodes = ["theorem"]
+continuation_node = "custom_command"
+# The two-byte hole preserves offsets for an unfinished tactic block.
+block_placeholders = { by = "?_" }
+# In a simpa tactic the grammar can split the using clause into an ERROR node.
+contextual_keywords = { using = "simpa" }
+modifiers = "decl_modifiers"
+private = "private"
+# Column-zero tokens that start commands after a broken declaration.
+recovery_commands = ["#", "theorem", "lemma", "example", "def", "abbrev", "instance", "structure", "class", "inductive", "opaque", "axiom"]

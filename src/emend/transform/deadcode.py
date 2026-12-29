@@ -1159,7 +1159,10 @@ def find_dead_code(
     query_options = {}
     first_pass = {}
     raw_dead, raw_unreachable = [], []
+    from emend.language_registry import load_config
     for namespace in graph.namespaces():
+        if not load_config(namespace).get("language", {}).get("dead_code", True):
+            continue
         query_options[namespace] = dict(
             **_project_entry_point_options(
                 graph, project_root_resolved, entry_point_decorators, entry_point_names,
@@ -1463,6 +1466,10 @@ def safe_delete(
 
     scan_root = project_path or _find_project_root(selector.file_path)
 
+    if cascade:
+        from emend.language_registry import require_semantic_edits
+        require_semantic_edits(selector.language)
+
     # ----- Phase 1: Build the delete set via BFS -------------------------
     delete_set: list[dict] = []  # [{selector_str, file_path, name, kind, line, reason}]
     delete_qns: set[str] = set()  # qualified names already scheduled
@@ -1576,7 +1583,7 @@ def safe_delete(
             if sym is None:
                 raise ValueError(f"Symbol disappeared while planning deletion: {entry['selector']}")
             selected.append(sym)
-        edits[fpath] = (source_code, _remove_symbols_from_source(source_code, selected))
+        edits[fpath] = (source_code, _remove_symbols_from_source(fpath, source_code, selected))
 
     return DeletePlan(
         target=selector_str,

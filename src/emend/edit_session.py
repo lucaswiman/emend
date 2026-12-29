@@ -72,3 +72,36 @@ class EditSession:
             for path, (source, _) in changed.items():
                 path.write_text(source)
         return output
+
+
+def publish_verified_source(path: Path, original: bytes, candidate: bytes) -> None:
+    """Publish one verified file atomically, retaining its permission bits."""
+    from contextlib import nullcontext
+    import os
+    import stat
+    import tempfile
+
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".emend-", delete=False)
+    try:
+        with temporary:
+            temporary.write(candidate)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        # Only serialize publication. A racing writer may have opened the
+        # old inode, so compare against the path again under the lock.
+        with path.open("rb") if os.name == "posix" else nullcontext() as guard:
+            if guard is not None:
+                import fcntl
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise ValueError(f"Source is locked by another writer: {path}") from error
+            current = path.lstat()
+            if (not stat.S_ISREG(current.st_mode)
+                    or (guard is not None and not os.path.samestat(os.fstat(guard.fileno()), current))
+                    or path.read_bytes() != original):
+                raise ValueError(f"Source changed during verification: {path}")
+            os.chmod(temporary.name, stat.S_IMODE(current.st_mode))
+            os.replace(temporary.name, path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)

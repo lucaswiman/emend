@@ -593,12 +593,7 @@ class TestDispatchAnnotations:
     """Runtime-evaluation of module annotations (guards against missing imports)."""
 
     def test_single_fn_annotation_resolves(self):
-        """`_dispatch_with_returns_filter`'s `single_fn` param is annotated
-        `Callable[[ExtendedSelector], str]`. With `from __future__ import
-        annotations` the annotation is stored as a string and only fails when
-        evaluated. Evaluating it against the module namespace raises NameError
-        if `Callable` was never imported into the module.
-        """
+        """Deferred annotations still need all names available at runtime."""
         from emend.transform import dispatch
 
         ann = dispatch._dispatch_with_returns_filter.__annotations__["single_fn"]
@@ -610,6 +605,20 @@ class TestDispatchAnnotations:
 
 class TestCmdLookupLineBasedMetadata:
     """Tests for cmd_lookup with line-based selectors and metadata=True."""
+
+    def test_line_and_metadata_share_the_staged_source(self, tmp_path):
+        from emend.edit_session import EditSession, write_source
+
+        path = tmp_path / "Demo.lean"
+        path.write_text("def x := 1\n")
+        staged = "namespace Ω\ndef y := 1234\nend Ω\n"
+        with EditSession():
+            write_source(path, staged)
+            line = cmd_lookup(str(path), f"{path}:2")
+            meta = parse_show_metadata_output(cmd_lookup(str(path), f"{path}::Ω.y", metadata=True))
+        assert line == "def y := 1234\n"
+        assert staged[meta.offset_start:meta.offset_end] == line
+        assert path.read_text() == "def x := 1\n"
 
     def test_line_with_no_symbol_raises_value_error(self, tmp_path):
         """When a line-based selector points to an empty line (no symbol),

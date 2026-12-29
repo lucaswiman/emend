@@ -1,12 +1,15 @@
 """Pattern matching, find, replace, copy, and symbol source utilities."""
 from __future__ import annotations
+from bisect import bisect_left
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 import logging
 import re
 
-from ..component_selector import ExtendedSelector
+from ..component_selector import ExtendedSelector, SymbolNotFoundError
 from ..pattern import (
     parse_pattern,
     compile_pattern_to_rust_ir,
@@ -18,6 +21,7 @@ from emend.edit_session import read_source, write_source
 from .components import _extract_string_content_from_text
 
 if TYPE_CHECKING:
+    from ..component_selector import NestedSymbol
     from ..type_oracle import TypeOracle
 
 logger = logging.getLogger(__name__)
@@ -47,6 +51,7 @@ class PatternMatch:
     col: int | None = None
     end_col: int | None = None
     capture_spans: dict[str, list[tuple[int, int, int, int]]] = field(default_factory=dict)
+    byte_range: tuple[int, int] | None = field(default=None, compare=False, repr=False)
 
 
 
@@ -222,11 +227,8 @@ def find_pattern(
         from emend.language_registry import detect_language
         language = detect_language(file_path) or "python"
 
-    from emend.language_registry import get_extensions
-    extensions = get_extensions(language)
-    ext = Path(file_path).suffix.lstrip('.') if file_path else None
-    if ext not in extensions:
-        ext = extensions[0] if extensions else ext
+    from emend.language_registry import grammar_extension
+    ext = grammar_extension(file_path, language)
 
     # Compile pattern, constraints and source with the same grammar dialect.
     rust_ir = compile_pattern_to_rust_ir(pattern_str, language=language, extension=ext)
@@ -246,11 +248,22 @@ def find_pattern(
         [(str(file_path), source_code)], rust_ir, inside_ir, not_inside_ir,
         extension=ext
     )
+    if scope is not None:
+        from emend.ast_utils import find_nested_definitions, find_symbol_by_path
+
+        symbols = find_nested_definitions(file_path, ext=ext, source_override=source_code)
+        target = find_symbol_by_path(symbols, scope)
+        if target is None:
+            return []
+        start, end = target.byte_range(file_path)
+        raw_matches = [m for m in raw_matches if start <= m["start_byte"] and m["end_byte"] <= end]
+
     matches = []
     for m in raw_matches:
         captures = {k: v["text"] for k, v in m["captures"].items() if k != "_"}
         matches.append(PatternMatch(
             node_text=m["matched_text"],
+            byte_range=(m["start_byte"], m["end_byte"]),
             captures=captures,
             line=m["line"],
             col=m["column"],
@@ -264,19 +277,6 @@ def find_pattern(
                 for name, capture in m["captures"].items() if name != "_"
             },
         ))
-
-    # Post-filter by scope if requested
-    if scope is not None:
-        from emend.ast_utils import find_nested_definitions, find_symbol_by_path
-        symbols = find_nested_definitions(file_path, ext=ext, source_override=source_code)
-        target_sym = find_symbol_by_path(symbols, scope)
-        if target_sym:
-            starts = [0] + [i + 1 for i, byte in enumerate(source_code.encode()) if byte == 10]
-            matches = [m for m in matches if m.line is not None and m.end_line is not None
-                       and target_sym.start_byte <= starts[m.line - 1] + m.col
-                       and starts[m.end_line - 1] + m.end_col <= target_sym.end_byte]
-        else:
-            matches = []
 
     # Post-filter by import origin if requested
     if imported_from is not None:
@@ -303,9 +303,29 @@ def find_pattern(
     return matches
 
 
-def remove_symbol(
-selector: ExtendedSelector, apply: bool = False) -> str:
-    """Remove a symbol, returning a diff; only write when apply is requested."""
+def _body_filter(
+    pattern: str, file: str, source: str, language: str | None,
+) -> Callable[[tuple[int, int] | None], bool]:
+    """Test declaration containment without reparsing each declaration."""
+    matches = find_pattern(pattern, file, source_override=source, language=language)
+    spans = sorted(m.byte_range for m in matches if m.byte_range is not None)
+    # Matches can nest. At each start keep the earliest end among all later
+    # matches, so one binary search answers whether any one fits entirely.
+    for i in range(len(spans) - 2, -1, -1):
+        start, end = spans[i]
+        spans[i] = (start, min(end, spans[i + 1][1]))
+
+    def contains(span: tuple[int, int] | None) -> bool:
+        if span is None:
+            raise ValueError(f"No reliable source range for --matching in {file}")
+        index = bisect_left(spans, (span[0], 0))
+        return index < len(spans) and spans[index][1] <= span[1]
+
+    return contains
+
+
+def remove_symbol(selector: ExtendedSelector, apply: bool = False) -> str:
+    """Return a removal diff and write it when requested."""
     from .components import _generate_diff
     original, updated = _remove_symbol_content(selector)
     if apply:
@@ -313,42 +333,28 @@ selector: ExtendedSelector, apply: bool = False) -> str:
     return _generate_diff(selector.file_path, original, updated)
 
 
-def _remove_symbol_content(selector: ExtendedSelector) -> tuple[str, str]:
-    """Remove a symbol (function, class) from a file.
-
-    Args:
-        selector: Extended selector specifying the symbol to remove
-        apply: If True, write changes to file. If False, return diff only.
-
-    Returns:
-        Unified diff showing the changes
-
-    Raises:
-        FileNotFoundError: If file doesn't exist
-        ValueError: If symbol not found
-    """
-    file_path = Path(selector.file_path)
-    if not file_path.exists():
-        raise FileNotFoundError(f"File not found: {selector.file_path}")
-
-    # Use tree-sitter symbols to find the target symbol's range
+def _named_symbol(source: str, selector: ExtendedSelector) -> NestedSymbol:
     from emend.ast_utils import find_nested_definitions, find_symbol_by_path
-    source_code = read_source(file_path)
-    symbols = find_nested_definitions(str(file_path), ext=selector.extension, source_override=source_code)
-    sym = find_symbol_by_path(symbols, selector.symbol_path)
-    
-    if sym is None:
-        raise ValueError(f"Symbol {'.'.join(selector.symbol_path)} not found in {selector.file_path}")
 
-    return source_code, _remove_symbols_from_source(source_code, [sym])
+    symbols = find_nested_definitions(selector.file_path, ext=selector.extension, source_override=source)
+    symbol = find_symbol_by_path(symbols, selector.symbol_path)
+    if symbol is None:
+        raise SymbolNotFoundError(f"Symbol {'.'.join(selector.symbol_path)} not found in {selector.file_path}")
+    return symbol
 
 
-def _remove_symbols_from_source(source: str, symbols) -> str:
+def _remove_symbol_content(selector: ExtendedSelector) -> tuple[str, str]:
+    source = read_source(selector.file_path)
+    symbol = _named_symbol(source, selector)
+    return source, _remove_symbols_from_source(selector.file_path, source, [symbol])
+
+
+def _remove_symbols_from_source(file_path: str, source: str, symbols: list[NestedSymbol]) -> str:
     """Remove original-source spans once, preserving same-line neighbors."""
     data = source.encode()
     ranges = []
     for sym in symbols:
-        start, end = sym.start_byte, sym.end_byte
+        start, end = sym.byte_range(file_path)
         line_start = data.rfind(b'\n', 0, start) + 1
         line_end = data.find(b'\n', end)
         line_end = len(data) if line_end < 0 else line_end + 1
@@ -365,69 +371,33 @@ def _remove_symbols_from_source(source: str, symbols) -> str:
 
 
 def get_symbol_source(selector: ExtendedSelector, dedent: bool = False) -> str:
-    """Get the complete source code of a symbol including decorators.
+    """Read a dedented symbol, or a line range with optional dedentation."""
+    source = read_source(selector.file_path)
+    if selector.line_start is None:
+        return _symbol_source(source.encode(), _named_symbol(source, selector), selector)
 
-    Args:
-        selector: Extended selector specifying the symbol
-        dedent: Remove leading indentation. Only applies to line-based
-            selectors; symbol source is always dedented.
-
-    Returns:
-        String containing the complete source code of the symbol
-
-    Raises:
-        FileNotFoundError: If file doesn't exist
-        ValueError: If symbol not found
-    """
-    file_path = Path(selector.file_path)
-    if not file_path.exists():
-        raise FileNotFoundError(f"File not found: {selector.file_path}")
-
-    # Handle line-based selectors (file.py:42 or file.py:10-20)
-    if selector.line_start is not None:
-        # Read the lines directly
-        with open(file_path) as f:
-            lines = f.readlines()
-
-        # Extract the specified lines (1-indexed)
-        start_idx = selector.line_start - 1
-        end_idx = (selector.line_end or selector.line_start) - 1
-
-        if start_idx < 0 or end_idx >= len(lines):
-            raise ValueError(f"Line range {selector.line_start}-{selector.line_end or selector.line_start} out of bounds")
-
-        code = ''.join(lines[start_idx:end_idx + 1])
-
-        if dedent:
-            prefix = next((line[:len(line) - len(line.lstrip(" \t"))]
-                           for line in code.splitlines() if line.strip()), "")
-            code = _indent_template(code, prefix, selector.language, selector.extension, dedent=True)
-
-        return code
-
-    # Handle symbol-based selectors
-    from emend.ast_utils import find_nested_definitions, find_symbol_by_path
-    source_code = file_path.read_text()
-    symbols = find_nested_definitions(str(file_path), ext=selector.extension, source_override=source_code)
-    sym = find_symbol_by_path(symbols, selector.symbol_path)
-    
-    if sym is None:
-        raise ValueError(f"Symbol {'.'.join(selector.symbol_path)} not found in {selector.file_path}")
-
-    data = source_code.encode()
-    line_start = data.rfind(b'\n', 0, sym.start_byte) + 1
-    prefix = data[line_start:sym.start_byte]
-    code = ((prefix if not prefix.strip() else b'') + data[sym.start_byte:sym.end_byte]).decode()
-
-    # Relocate structural indentation without changing literal payloads.
-    code = _indent_template(code, prefix.decode() if not prefix.strip() else "",
-                            selector.language, selector.extension, dedent=True)
-
-    # Ensure it ends with exactly one newline to match expected test behavior
-    if not code.endswith("\n"):
-        code += "\n"
-
+    lines = StringIO(source).readlines()
+    start = selector.line_start
+    end = selector.line_end or start
+    if start < 1 or end > len(lines):
+        raise ValueError(f"Line range {start}-{end} out of bounds")
+    code = ''.join(lines[start - 1:end])
+    if dedent:
+        prefix = next((line[:len(line) - len(line.lstrip(" \t"))]
+                       for line in code.splitlines() if line.strip()), "")
+        code = _indent_template(code, prefix, selector.language, selector.extension, dedent=True)
     return code
+
+
+def _symbol_source(data: bytes, symbol: NestedSymbol, selector: ExtendedSelector) -> str:
+    """Slice one symbol from the same snapshot that supplied its byte offsets."""
+    start, end = symbol.byte_range(selector.file_path)
+    prefix = data[data.rfind(b'\n', 0, start) + 1:start]
+    if prefix.strip():
+        prefix = b""
+    code = (prefix + data[start:end]).decode()
+    code = _indent_template(code, prefix.decode(), selector.language, selector.extension, dedent=True)
+    return code if code.endswith("\n") else code + "\n"
 
 
 def _collect_name_contexts(source: str) -> tuple[set[str], set[str]]:

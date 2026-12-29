@@ -3,12 +3,12 @@ from functools import partial
 from pathlib import Path
 
 
-def format_json(data: object) -> str:
-    return json.dumps(data, indent=2)
+def format_json(data: object, *, ensure_ascii: bool = True) -> str:
+    return json.dumps(data, indent=2, ensure_ascii=ensure_ascii)
 
 
-def emit_json(data: object) -> None:
-    print(format_json(data))
+def emit_json(data: object, *, ensure_ascii: bool = True) -> None:
+    print(format_json(data, ensure_ascii=ensure_ascii))
 
 
 _ANSI_RESET = "\033[0m"
@@ -114,3 +114,17 @@ def print_pattern_matches(matches, output: str, *, dedent: bool = False, is_tty:
         else:
             _print_pattern_match_code(file_path, match, file_lines, is_tty=is_tty, stream=stream)
     return count
+
+
+def format_proof_state(state: dict) -> str:
+    """Display each goal with its own hypotheses, preserving Lean's case names."""
+    blocks = []
+    for goal in state["goals"]:
+        lines = [f"case {goal['case']}"] if goal.get("case") else []
+        for name, typ in goal["hypotheses"].items():
+            value = goal.get("values", {}).get(name)
+            suffix = f" := {value}" if value is not None else ""
+            lines.append(f"{name} : {typ}{suffix}")
+        lines.append(f"⊢ {goal['goal']}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)

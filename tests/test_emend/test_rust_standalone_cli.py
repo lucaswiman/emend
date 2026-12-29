@@ -1655,3 +1655,103 @@ def test_mcp_check_refuses_noqa_and_rejects_negative_limit(tmp_path: Path) -> No
     assert "noqa" in lines[0]["result"]["content"][0]["text"]
     assert lines[1]["result"]["isError"] is True
     assert "limit" in lines[1]["result"]["content"][0]["text"]
+
+
+def test_lean_patterns_and_proof_edit(tmp_path):
+    files = {"Demo.lean": "namespace N\ndef f := 1\ndef f? := f\ndef cons (x : Nat) (xs : List Nat) := x :: xs\ntheorem t : f = 1 := by rfl\nend N\n"}
+    root = _project(tmp_path / "proj", files)
+    for args in (
+        ["find", "theorem $N : $T := $P", "Demo.lean", "--output=count"],
+        ["find", "$X = $Y", "Demo.lean", "--within=theorem", "--output=count"],
+        ["find", "Demo.lean::N.t[proof]"],
+        ["find", "N.f?", "Demo.lean"],
+        ["find", "by rfl", "Demo.lean"],
+        ["find", "by rfl", "Demo.lean", "-o", "location"],
+        ["find", "theorem $N : $T := $P", "Demo.lean", "-o", "code"],
+        ["find", "N.t[proof]", "Demo.lean"],
+        ["find", "Demo.lean::N.t[statement]"],
+        ["find", "Demo.lean::N.t"],
+        ["find", "Demo.lean"],
+    ):
+        rust, py = _run(args, root), _py(args, root)
+        assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+        assert rust.stdout.strip() == py.stdout.strip()
+    for query in (["Demo.lean"], ["Demo.lean::N.t"], ["Demo.lean::N.t[proof]"],
+                  ["N.f?", "Demo.lean"], ["sorry", "Demo.lean"],
+                  ["$X :: $XS", "Demo.lean"], ["x :: xs", "Demo.lean"],
+                  ["theorem $N : $T := $P", "Demo.lean"]):
+        args = ["find", *query, "--output=json"]
+        rust, py = _run(args, root), _py(args, root)
+        assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+        assert json.loads(rust.stdout) == json.loads(py.stdout)
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, files, ["edit", "set", "Demo.lean::N.t[proof]", "by simp [f]", "--apply"]
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    assert (rust_root / "Demo.lean").read_text() == (py_root / "Demo.lean").read_text()
+    unsupported = _run(["edit", "set", "Demo.lean::N.t[proof]", "by sorry", "--verify", "--apply"], root)
+    assert unsupported.returncode == 2 and "--verify" in unsupported.stderr
+    assert (root / "Demo.lean").read_text() == files["Demo.lean"]
+    unsupported = _run(["analyze", "goals", "Demo.lean::N.t"], root)
+    assert unsupported.returncode == 2 and "goals" in unsupported.stderr
+    unsupported = _run(["analyze", "refs", "Demo.lean::N.f"], root)
+    assert unsupported.returncode == 2 and "unsupported" in unsupported.stderr
+
+
+def test_directory_defaults_do_not_rewrite_other_languages(tmp_path):
+    files = {"demo.py": "x = 42\n", "Demo.lean": "def x := 42\n"}
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, files, ["edit", "replace", "42", "7", ".", "--apply"],
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for root, cli in ((rust_root, _run), (py_root, _py)):
+        assert (root / "demo.py").read_text() == "x = 7\n"
+        assert (root / "Demo.lean").read_text() == files["Demo.lean"]
+        listing = cli(["find", "."], root)
+        assert listing.returncode == 0 and "Demo.lean" not in listing.stdout
+
+
+def test_lean_recovery_preserves_later_proof(tmp_path):
+    source = (
+        "namespace Ω\ndef prev := 0\ntheorem broken : True := by\n  " + "(" * 32
+        + "\n\ntheorem later (x : Nat) : x = x := by rfl\nend Ω\n"
+    )
+    root = _project(tmp_path / "project", {"Demo.lean": source})
+    proof = "Demo.lean::Ω.later[proof]"
+    args = ["find", proof]
+    assert _run(args, root).stdout.strip() == _py(args, root).stdout.strip() == "by rfl"
+    args = ["edit", "set", proof, "(", "--apply"]
+    assert _run(args, root).returncode == 2
+    assert _py(args, root).returncode != 0
+    assert (root / "Demo.lean").read_text() == source
+
+
+@pytest.mark.parametrize("original", ["by", "by simpa [id] using h"])
+def test_lean_proof_range_recovery_matches_python(tmp_path, original):
+    source = f"namespace N\ntheorem t (p : Prop) (h : p) : p := {original}\nend N\n"
+    files = {"Demo.lean": source}
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, files, ["edit", "set", "Demo.lean::N.t[proof]", "by exact h", "--apply"]
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    expected = source.replace(original, "by exact h")
+    for root in (rust_root, py_root):
+        assert (root / "Demo.lean").read_text() == expected
+
+
+def test_lean_literal_and_partial_tactic_replacement(tmp_path):
+    source = (
+        'def a := "abc"\ndef b := "xyz"\n'
+        "theorem t (p : Prop) (h : p) : p := by simpa [id] using h\n"
+    )
+    files = {"Demo.lean": source}
+    root = _project(tmp_path / "project", files)
+    args = ["find", 'def $N := "abc"', "Demo.lean", "--output=count"]
+    assert _run(args, root).stdout.strip() == _py(args, root).stdout.strip() == "1"
+    rust_root, py_root, rust, py = _apply_both(tmp_path, files, [
+        "edit", "replace", "theorem t $...ARGS : $T := $P",
+        "theorem t $...ARGS : $T := by sorry", "Demo.lean", "--apply",
+    ])
+    assert rust.returncode == 2 and py.returncode != 0
+    for root in (rust_root, py_root):
+        assert (root / "Demo.lean").read_text() == source

@@ -4,7 +4,7 @@ import json
 import pytest
 from pathlib import Path
 from emend.component_selector import parse_extended_selector, ExtendedSelector
-from emend.transform import cmd_lookup, cmd_edit, cmd_add, _apply_matching_filter
+from emend.transform import cmd_lookup, cmd_edit, cmd_add
 
 
 # ============================================================================
@@ -216,6 +216,14 @@ class TestEditFileGlob:
 
 
 class TestAddFileGlob:
+    def test_returns_filter_cannot_add_unconditional_imports(self, tmp_path):
+        path = tmp_path / "foo.py"
+        original = "def foo() -> int: return 0\n"
+        path.write_text(original)
+        with pytest.raises(ValueError, match="--returns"):
+            cmd_add(f"{tmp_path}/*.py::[imports]", "import math", returns_filter=["str"], apply=True)
+        assert path.read_text() == original
+
     def test_add_glob_decorator(self, tmp_path):
         (tmp_path / "a.py").write_text("def hello():\n    pass\n")
         (tmp_path / "b.py").write_text("def hello():\n    pass\n")
@@ -241,33 +249,14 @@ class TestAddFileGlob:
 
 
 class TestMatchingFlag:
-    def test_matching_filters_symbols(self, tmp_path):
-        test_file = tmp_path / "test.py"
-        test_file.write_text(
-            "def has_print():\n    print('hello')\n\n"
-            "def no_print():\n    return 42\n"
-        )
-
-        # Without matching, both symbols appear
-        result_all = cmd_lookup(
-            file_or_pattern=str(test_file),
-            selector_str=f"{test_file}::has_print",
-        )
-        assert "print" in result_all
-
-    def test_matching_with_pattern(self, tmp_path):
-        test_file = tmp_path / "test.py"
-        test_file.write_text(
-            "def has_print():\n    print('hello')\n\n"
-            "def no_print():\n    return 42\n"
-        )
-
-        result = cmd_lookup(
-            file_or_pattern=str(test_file),
-            selector_str=f"{test_file}::has_print",
-            matching="print($X)",
-        )
-        assert "print" in result
+    def test_glob_matching_selects_only_symbols_containing_the_pattern(self, tmp_path):
+        (tmp_path / "a.py").write_text("def a():\n    print(1)\n\ndef b():\n    pass\n")
+        (tmp_path / "b.py").write_text("def b():\n    print(2)\n")
+        (tmp_path / "c.py").write_text("x = 1\n")
+        scope = str(tmp_path / "*.py")
+        result = cmd_lookup(scope, f"{scope}::*", matching="print($X)")
+        assert "print(1)" in result and "print(2)" in result and "pass" not in result
+        assert cmd_lookup(scope, f"{scope}::a", matching="print($X)").strip() == "def a():\n    print(1)"
 
 
 # ============================================================================
@@ -387,30 +376,3 @@ class TestResolveFiles:
         files, is_multi = resolve_files(str(tmp_path / "a.py"))
         assert not is_multi
         assert len(files) == 1
-
-
-class TestMatchingFilterExcludesUnparseable:
-    def test_unparseable_selector_excluded_from_matching_results(self, tmp_path):
-        """Selectors that raise ValueError during source retrieval must not
-        appear in the filtered output."""
-        test_file = tmp_path / "test.py"
-        test_file.write_text(
-            "def has_print():\n    print('hello')\n\n"
-            "def no_print():\n    return 42\n"
-        )
-
-        valid_selector = f"{test_file}::has_print"
-        bogus_selector = f"{test_file}::nonexistent_symbol"
-
-        lookup_result = f"{valid_selector}\n{bogus_selector}"
-
-        sel = parse_extended_selector(f"{test_file}::has_print")
-        result = _apply_matching_filter(
-            lookup_result,
-            matching_pattern="print($X)",
-            selector=sel,
-            files=[str(test_file)],
-        )
-
-        assert valid_selector in result
-        assert "nonexistent_symbol" not in result

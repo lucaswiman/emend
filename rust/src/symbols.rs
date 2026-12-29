@@ -460,6 +460,12 @@ pub fn get_symbol_component_range_rs(
     let source_bytes = source.as_bytes();
     let root = tree.root_node();
 
+    if let Some(ns) = &cfg.symbols.namespaces {
+        if accessor.is_some() {
+            return Err("Declaration components do not support accessors".into());
+        }
+        return crate::namespaces::component(root, source_bytes, cfg, ns, target_path, component);
+    }
     let node = match find_node_by_path(root, source_bytes, target_path, &cfg.symbols) {
         Some(n) => n,
         None => return Ok(None),
@@ -700,30 +706,17 @@ pub fn get_symbol_component_range_rs(
 #[pyfunction]
 #[pyo3(signature = (source, target_path, component, accessor=None, ext=None))]
 pub fn get_symbol_component_range(
-    _py: Python,
     source: &str,
     target_path: Vec<String>,
     component: &str,
-    accessor: Option<Py<PyAny>>, // Could be int or str
+    accessor: Option<crate::syntax::SelectorAccessor>,
     ext: Option<&str>,
 ) -> PyResult<Option<(usize, usize)>> {
-    let parsed_acc = match accessor {
-        Some(acc) => {
-            if let Ok(idx) = acc.extract::<i64>(_py) {
-                Some(crate::syntax::SelectorAccessor::Int(idx))
-            } else if let Ok(name) = acc.extract::<String>(_py) {
-                Some(crate::syntax::SelectorAccessor::Name(name))
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
     get_symbol_component_range_rs(
         source,
         &target_path,
         component,
-        parsed_acc.as_ref(),
+        accessor.as_ref(),
         ext.unwrap_or("py"),
     )
     .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
@@ -1129,6 +1122,9 @@ pub(crate) fn collect_symbols_from_tree(
 ) -> Vec<RustSymbol> {
     let source_bytes = source.as_bytes();
     let root = tree.root_node();
+    if let Some(ns) = &cfg.symbols.namespaces {
+        return crate::namespaces::collect(root, source_bytes, cfg, ns, selector);
+    }
     let mut defined_names_stack: Vec<std::collections::HashSet<String>> =
         vec![std::collections::HashSet::new()];
 
@@ -1147,7 +1143,7 @@ pub fn collect_symbols_batch(
 ) -> PyResult<Vec<(String, Py<PyAny>)>> {
     let depth = max_depth.unwrap_or(usize::MAX);
     let selector_path: Option<Vec<String>> = selector.map(|s| {
-        s.split('.').map(|part| part.to_string()).collect()
+        crate::namespaces::segments(&s).map(str::to_owned).collect()
     });
 
     let raw_results: Vec<(String, Vec<RustSymbol>)> = files
@@ -1189,7 +1185,7 @@ pub fn collect_symbols_from_str(
     let ext = ext.unwrap_or("py");
     let depth = max_depth.unwrap_or(usize::MAX);
     let selector_path: Option<Vec<String>> = selector.map(|s| {
-        s.split('.').map(|part| part.to_string()).collect()
+        crate::namespaces::segments(&s).map(str::to_owned).collect()
     });
 
     let rust_syms = collect_symbols_from_source(source, depth, &selector_path, ext);
