@@ -224,6 +224,28 @@ def test_find_pattern_selector_and_summary(sample_project: Path) -> None:
     assert "compute" in sym_names
 
 
+def test_summary_skips_undecodable_files_only_in_multi_file_results(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("def first(): pass\n")
+    (tmp_path / "b.py").write_bytes(b'x = "\xe9"\n')
+    (tmp_path / "c.py").write_text("def last(): pass\n")
+    for run in (_py, _run):
+        result = run(["find", ".", "--output=summary"], tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert "first" in result.stdout and "last" in result.stdout
+        assert "b.py" in result.stderr
+        assert run(["find", "b.py", "--output=summary"], tmp_path).returncode == 2
+
+
+def test_code_output_excludes_the_line_after_a_final_newline(tmp_path: Path) -> None:
+    source = "-- whole file\ndef one : Nat := 1\n"
+    (tmp_path / "Demo.lean").write_text(source)
+    # The file node ends at line 3, column 0 (exclusive).
+    for run in (_py, _run):
+        result = run(["find", "$X", "Demo.lean", "--output=code"], tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(f"Demo.lean:1-2\n{source}")
+
+
 def test_index_and_editor_search(sample_project: Path) -> None:
     res = _run(["tool", "index", str(sample_project), "--json"], sample_project)
     assert res.returncode == 0, res.stderr

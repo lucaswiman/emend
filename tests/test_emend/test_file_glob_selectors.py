@@ -185,16 +185,6 @@ class TestLookupFileGlob:
         result = cmd_lookup(str(path), f"{path}::A.*", paths_only=True, **filters)
         assert result.splitlines() == [f"{path}::A.f"]
 
-    def test_directory_summary_skips_undecodable_files(self, tmp_path):
-        (tmp_path / "a.py").write_text("def first(): pass\n")
-        (tmp_path / "b.py").write_bytes(b'x = "\xe9"\n')
-        (tmp_path / "c.py").write_text("def last(): pass\n")
-        result = CliRunner().invoke(app, ["find", str(tmp_path), "--output=summary"])
-        assert result.exit_code == 0, result.output
-        assert "first" in result.stdout and "last" in result.stdout
-        single = CliRunner().invoke(app, ["find", str(tmp_path / "b.py"), "--output=summary"])
-        assert single.exit_code == 2
-
 
 # ============================================================================
 # cmd_edit with file globs

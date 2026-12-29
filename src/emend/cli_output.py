@@ -40,6 +40,10 @@ def _print_pattern_match_code(
 
     start_line = match.line
     end_line = match.end_line or start_line
+    # A match ending at column zero excludes the following line.
+    ends_after_newline = match.end_col == 0 and end_line > start_line
+    if ends_after_newline:
+        end_line -= 1
 
     if file_path_str not in file_lines_cache:
         try:
@@ -62,18 +66,8 @@ def _print_pattern_match_code(
     for i in range(start_line, min(end_line + 1, len(lines) + 1)):
         line_text = lines[i - 1] if i <= len(lines) else ""
         if is_tty and col is not None and end_col_val is not None:
-            if start_line == end_line:
-                hl_start = col
-                hl_end = end_col_val
-            elif i == start_line:
-                hl_start = col
-                hl_end = len(line_text)
-            elif i == end_line:
-                hl_start = 0
-                hl_end = end_col_val
-            else:
-                hl_start = 0
-                hl_end = len(line_text)
+            hl_start = col if i == start_line else 0
+            hl_end = end_col_val if i == end_line and not ends_after_newline else len(line_text)
             hl_start = max(0, min(hl_start, len(line_text)))
             hl_end = max(hl_start, min(hl_end, len(line_text)))
             before = line_text[:hl_start]

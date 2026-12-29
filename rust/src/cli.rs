@@ -704,8 +704,14 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
         let max_depth = args.depth.unwrap_or(usize::MAX);
         let mut entries = Vec::new();
         for file in &files {
-            let content = std::fs::read_to_string(file)
-                .map_err(|e| format!("failed to read {file}: {e}"))?;
+            let content = match std::fs::read_to_string(file) {
+                Ok(content) => content,
+                Err(e) if files.len() > 1 => {
+                    eprintln!("warning: failed to read {file}: {e}");
+                    continue;
+                }
+                Err(e) => return Err(format!("failed to read {file}: {e}")),
+            };
             if exclude_declarations(file) {
                 continue;
             }
@@ -742,12 +748,13 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
         println!("{}", matches.len());
     } else {
         for m in &matches {
+            let end = crate::refactor::last_match_line(m.line, m.end_line, m.end_column);
             if !code {
                 println!("{}:{}", m.file, m.line);
-            } else if m.line == m.end_line {
+            } else if m.line == end {
                 println!("{}:{}\n{}", m.file, m.line, m.matched_text);
             } else {
-                println!("{}:{}-{}\n{}", m.file, m.line, m.end_line, m.matched_text);
+                println!("{}:{}-{}\n{}", m.file, m.line, end, m.matched_text);
             }
         }
     }

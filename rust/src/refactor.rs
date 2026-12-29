@@ -944,6 +944,11 @@ pub struct FileDiffRs {
     pub replacements: usize,
 }
 
+/// Convert the exclusive end position to the last source line shown to users.
+pub(crate) fn last_match_line(start: usize, end: usize, end_column: usize) -> usize {
+    if end_column == 0 && end > start { end - 1 } else { end }
+}
+
 /// Find all matches of `pattern_str` across `files` in parallel.
 pub fn find_pattern_in_files_rs(
     pattern_str: &str,
@@ -1033,11 +1038,7 @@ pub(crate) fn find_pattern_matches(
                             matched_text: match &lines {
                                 Some(lines) => {
                                     let start = s.line.saturating_sub(1).min(lines.len());
-                                    let end_line = if s.end_column == 0 && s.end_line > s.line {
-                                        s.end_line - 1
-                                    } else {
-                                        s.end_line
-                                    };
+                                    let end_line = last_match_line(s.line, s.end_line, s.end_column);
                                     let end = end_line.min(lines.len()).max(start);
                                     lines[start..end].join("\n")
                                 }
