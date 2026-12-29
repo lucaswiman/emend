@@ -90,7 +90,8 @@ private def proofEnd? (tree : InfoTree) (start : String.Pos.Raw) : Option Nat :=
 -- A replacement may end in comments, which are not part of the term. Each
 -- must close within the replacement, or it would hide the source after it.
 private def isTrivia (input : String) (start stop : String.Pos.Raw) (env : Environment) : Bool :=
-  let newline := if stop.atEnd input || String.Pos.Raw.get input stop == '\n' then "\n" else ""
+  let next := ((input.pos! stop).skipWhile fun c => c == ' ' || c == '\t').get?
+  let newline := if next.getD '\n' == '\n' then "\n" else ""
   let text := String.Pos.Raw.extract input start stop ++ newline
   let ctx := Parser.mkInputContext (text ++ "x") "<proof>"
   let state := Parser.whitespace.run ctx { env, options := {} } {} (Parser.mkParserState ctx.inputString)

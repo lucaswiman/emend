@@ -140,16 +140,17 @@ class LeanReferences:
         index = _index(root, path, modified)
         if not index or index[1] != revision.version:
             raise RuntimeError(f"compiler index changed during analysis of {path}")
+        invalid = None
         try:
             data = msgspec.json.decode(index[0].read_bytes(), type=_Index)
             refs = list(_references(data, revision.module_name, stored_path, source))
         except (OSError, ValueError, KeyError, RecursionError) as error:
-            if _index(root, path, modified) != index:
-                raise RuntimeError(f"compiler index changed during analysis of {path}") from error
-            logger.warning("Ignoring invalid compiler index %s (%s)", index[0], error)
+            invalid = error
             refs = None
         if _index(root, path, modified) != index:
-            raise RuntimeError(f"compiler index changed during analysis of {path}")
+            raise RuntimeError(f"compiler index changed during analysis of {path}") from invalid
+        if invalid is not None:
+            logger.warning("Ignoring invalid compiler index %s (%s)", index[0], invalid)
         return refs
 
 

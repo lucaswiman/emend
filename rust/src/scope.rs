@@ -660,6 +660,8 @@ pub struct NamespaceConfig {
     #[serde(default)]
     pub continuation_node: String,
     #[serde(default)]
+    pub multiline_terms: Vec<String>,
+    #[serde(default)]
     pub contextual_keywords: HashMap<String, String>,
     #[serde(default)]
     pub block_placeholders: HashMap<String, String>,
@@ -682,6 +684,9 @@ pub struct SymbolsSection {
     #[serde(default)] pub name_field: Option<String>,
     #[serde(default)] pub parameters_field: Option<String>,
     #[serde(default)] pub return_type_field: Option<String>,
+    #[serde(default)] pub return_type_prefix: Option<String>,
+    #[serde(default)] pub untyped_extensions: Vec<String>,
+    #[serde(default)] pub body_delimiters: Option<[String; 2]>,
     #[serde(default)] pub body_field: Option<String>,
     #[serde(default)] pub superclasses_field: Option<String>,
     #[serde(default)] pub decorator_node: Option<String>,
@@ -738,6 +743,9 @@ impl SymbolsSection {
     }
     pub fn return_type_field(&self) -> &str {
         self.return_type_field.as_deref().unwrap_or("return_type")
+    }
+    pub fn return_type_prefix(&self) -> &str {
+        self.return_type_prefix.as_deref().unwrap_or(" -> ")
     }
     pub fn body_field(&self) -> &str {
         self.body_field.as_deref().unwrap_or("body")
@@ -832,6 +840,9 @@ impl SymbolsSection {
             name_field: Some("name".to_string()),
             parameters_field: Some("parameters".to_string()),
             return_type_field: Some("return_type".to_string()),
+            return_type_prefix: None,
+            untyped_extensions: Vec::new(),
+            body_delimiters: None,
             body_field: Some("body".to_string()),
             superclasses_field: Some("superclasses".to_string()),
             key_field: Some("key".to_string()),
@@ -1284,7 +1295,7 @@ fn canonical_import_module(
 }
 
 fn normalize_node_module(mut module: String, separator: &str) -> String {
-    for extension in [".d.ts", ".tsx", ".jsx", ".ts", ".js"] {
+    for extension in [".d.ts", ".tsx", ".jsx", ".ts", ".js", ".mjs", ".cjs"] {
         if module.ends_with(extension) {
             module.truncate(module.len() - extension.len());
             break;

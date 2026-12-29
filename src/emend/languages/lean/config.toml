@@ -13,6 +13,9 @@ semantic_edits = false
 impact_edge = "depends_on"
 keywords = ["theorem", "lemma", "def", "instance", "abbrev", "axiom", "by", "namespace", "section", "end", "structure", "inductive", "class", "import", "open"]
 
+[duplicates]
+comment_nodes = ["line_comment", "block_comment", "doc_comment"]
+
 [scoping]
 scope_creators = [
     { node = "module", kind = "module" },
@@ -50,6 +53,7 @@ name_field = "name"
 
 [imports]
 import_statement = "import"
+preamble_nodes = ["moduleTk", "prelude"]
 module_field = "name"
 name_field = "name"
 identifier = "identifier"
@@ -91,7 +95,7 @@ statement_nodes = ["declaration", "import", "open", "check", "eval", "namespace"
 expression_prefix = "#check "
 expression_field = "term"
 literal_patterns = ["sorry", "admit"]
-context_nodes = ["declaration", "theorem", "example", "def", "instance", "by", "abbrev", "structure", "inductive", "axiom", "opaque", "namespace", "section"]
+context_nodes = ["declaration", "theorem", "example", "def", "instance", "by", "abbrev", "structure", "inductive", "axiom", "opaque"]
 
 [cfg]
 string_nodes = ["str_lit", "raw_string", "interpolated_str", "char_lit"]
@@ -105,6 +109,8 @@ root = "_root_"
 binders = "binders"
 proof_nodes = ["theorem"]
 continuation_node = "custom_command"
+# Only these parents unambiguously continue a term at column zero.
+multiline_terms = ["binary_op", "paren", "list_lit", "array_lit", "anon_ctor", "struct_lit"]
 # The two-byte hole preserves offsets for an unfinished tactic block.
 block_placeholders = { by = "?_" }
 # In a simpa tactic the grammar can split the using clause into an ERROR node.

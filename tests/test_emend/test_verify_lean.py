@@ -84,7 +84,9 @@ def test_verification_is_confined_to_the_proof_term(demo, lean, extra):
     assert demo.read_bytes() == before
 
 
-@pytest.mark.parametrize("proof", ["by rfl -- done", "by\n  rfl\n  -- done", "by rfl /- a /- b -/ -/"])
+@pytest.mark.parametrize("proof", [
+    "by rfl -- done", "by rfl -- done \t ", "by\n  rfl\n  -- done", "by rfl /- a /- b -/ -/",
+])
 def test_proof_may_end_in_a_comment(demo, lean, proof):
     before = demo.read_text()
     result = run_set(demo, proof, "--apply")
@@ -488,74 +490,64 @@ def test_inspect_and_complete_an_empty_tactic_block(demo, lean):
     assert demo.read_text() == "theorem t (P : Prop) : P → P := by intro h; exact h\n"
 
 
-def test_offline_mocked_verifier_statuses_and_cli_validation(demo, monkeypatch):
+@pytest.mark.parametrize(("status", "kind", "exit_code"), [
+    ("checked", None, 0),
+    ("checked", "sorryAx", 1),
+    ("checked", "proofRange", 1),
+    ("importFailed", "VerificationError", 2),
+    ("notFound", "notFound", 1),
+    ("noRange", "noRange", 1),
+])
+def test_verification_receipts_without_a_toolchain(demo, monkeypatch, status, kind, exit_code):
     from emend.languages.lean import verification
 
-    before = demo.read_bytes()
+    def run(command, cwd, source, timeout):
+        report = {"emendVerification": 1, "version": "4.20.0", "status": status}
+        if status == "checked":
+            name = "eq₁".encode()
+            end = source.index(b"\nend Demo")
+            report.update(
+                theorem="Demo.eq₁", nameEnd=source.index(name) + len(name),
+                end=end - 1 if kind == "proofRange" else end,
+                axioms=["sorryAx"] if kind == "sorryAx" else [],
+            )
+        return int(status != "checked"), json.dumps(report).encode(), b""
 
-    # 1. Valid checked receipt + atomic --apply
-    def ok_run(command, cwd, source, timeout):
+    monkeypatch.setattr(verification, "_run", run)
+    before = demo.read_text()
+    result = run_set(demo, "by rfl", "--apply")
+    assert result.exit_code == exit_code, result.output
+    payload = json.loads(result.stdout)
+    if kind:
+        assert payload["diagnostics"][0]["kind"] == kind
+        assert not payload["applied"] and demo.read_text() == before
+    else:
+        assert payload["verified"] and payload["applied"]
+        assert demo.read_text() == before.replace("x = x := by sorry", "x = x := by rfl")
+
+
+def test_goals_receipt_without_a_toolchain(demo, monkeypatch):
+    from emend.languages.lean import verification
+
+    def run(command, cwd, source, timeout):
+        name = "eq₁".encode()
         return 0, json.dumps({
             "emendVerification": 1, "version": "4.20.0", "status": "checked",
-            "theorem": "Demo.eq₁", "axioms": [], "nameEnd": 2, "end": len(source),
-        }).encode(), b""
-
-    monkeypatch.setattr(verification, "_run", ok_run)
-    applied = run_set(demo, "by rfl", "--apply")
-    assert applied.exit_code == 0, applied.output
-    payload = json.loads(applied.stdout)
-    assert payload["verified"] and payload["applied"]
-    assert b"by rfl" in demo.read_bytes()
-
-    # Reset file
-    demo.write_bytes(before)
-
-    # 2. sorryAx rejection
-    def sorry_run(command, cwd, source, timeout):
-        return 0, json.dumps({
-            "emendVerification": 1, "version": "4.20.0", "status": "checked",
-            "theorem": "Demo.eq₁", "axioms": ["sorryAx"], "nameEnd": 2, "end": len(source),
+            "theorem": "Demo.eq₁", "axioms": ["sorryAx"],
+            "nameEnd": source.index(name) + len(name), "end": source.index(b"\nend Demo"),
             "proof_state": {"phase": "initial", "line": 3, "column": 34,
                             "goals": [{"goal": "x = x", "locals": [["x", "Nat", None]], "case": None}]},
         }).encode(), b""
 
-    monkeypatch.setattr(verification, "_run", sorry_run)
-    rejected = run_set(demo, "by sorry", "--apply")
-    assert rejected.exit_code == 1
-    assert json.loads(rejected.stdout)["diagnostics"][0]["kind"] == "sorryAx"
-    assert demo.read_bytes() == before
+    monkeypatch.setattr(verification, "_run", run)
+    args = ["analyze", "goals", f"{demo}::Demo.eq₁"]
+    result = CliRunner().invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["proof_state"]["goals"][0]["goal"] == "x = x"
+    assert "⊢ x = x" in CliRunner().invoke(app, args).stdout
 
-    # 3. analyze goals happy path (JSON + text)
-    goals_json = CliRunner().invoke(app, ["analyze", "goals", f"{demo}::Demo.eq₁", "--json"])
-    assert goals_json.exit_code == 0, goals_json.output
-    assert json.loads(goals_json.stdout)["proof_state"]["goals"][0]["goal"] == "x = x"
-    goals_text = CliRunner().invoke(app, ["analyze", "goals", f"{demo}::Demo.eq₁"])
-    assert goals_text.exit_code == 0 and "⊢ x = x" in goals_text.stdout
 
-    # 4. proofRange rejection
-    def range_run(command, cwd, source, timeout):
-        return 0, json.dumps({
-            "emendVerification": 1, "version": "4.20.0", "status": "checked",
-            "theorem": "Demo.eq₁", "axioms": [], "nameEnd": 2, "end": 10,
-        }).encode(), b""
-
-    monkeypatch.setattr(verification, "_run", range_run)
-    out_of_range = run_set(demo, "by rfl", "--apply")
-    assert out_of_range.exit_code == 1
-    assert json.loads(out_of_range.stdout)["diagnostics"][0]["kind"] == "proofRange"
-
-    # 5. importFailed / notFound / noRange receipts
-    for status, expected_exit in (("importFailed", 2), ("notFound", 1), ("noRange", 1)):
-        def status_run(command, cwd, source, timeout, _status=status):
-            return 1, json.dumps({
-                "emendVerification": 1, "version": "4.20.0", "status": _status,
-            }).encode(), b""
-
-        monkeypatch.setattr(verification, "_run", status_run)
-        res = run_set(demo, "by rfl")
-        assert res.exit_code == expected_exit
-
-    # 6. CLI validation & exit codes (missing file -> 3, --verify-timeout without --verify -> 2)
+def test_missing_file_and_unpaired_timeout(demo):
     missing = demo.parent / "Missing.lean"
     assert run_set(missing, "by rfl").exit_code == 3
     assert CliRunner().invoke(app, ["analyze", "goals", f"{missing}::t"]).exit_code == 3

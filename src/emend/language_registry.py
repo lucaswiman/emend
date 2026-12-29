@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 _BUILTIN: dict[str, list[str]] = {
     "python": ["py", "pyi"],
-    "typescript": ["ts", "tsx", "js", "jsx"],
+    "typescript": ["ts", "tsx", "js", "jsx", "mjs", "cjs"],
     "rust": ["rs"],
     "html": ["html", "htm"],
     "css": ["css"],
@@ -382,7 +382,7 @@ def get_extensions(language: str) -> list[str]:
     Example::
 
         get_extensions("python")       # ["py", "pyi"]
-        get_extensions("typescript")   # ["ts", "tsx", "js", "jsx"]
+        get_extensions("typescript")   # ["ts", "tsx", "js", "jsx", "mjs", "cjs"]
         get_extensions("cobol")        # []
     """
     _, lang_to_exts = registry_snapshot()

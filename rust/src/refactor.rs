@@ -1347,13 +1347,8 @@ pub fn rename_symbol_in_project_rs(
     )?;
 
     // Collect candidate project files of the same language
-    let exts: &[&str] = match ext {
-        "py" | "pyi" => &["py", "pyi"],
-        "ts" | "tsx" | "js" | "jsx" => &["ts", "tsx", "js", "jsx"],
-        "rs" => &["rs"],
-        other => &[other],
-    };
-    let all_files = crate::scanner::collect_files(project_root, exts, crate::scanner::SKIP_DIRS);
+    let exts: Vec<&str> = cfg.language.file_extensions.iter().map(String::as_str).collect();
+    let all_files = crate::scanner::collect_files(project_root, &exts, crate::scanner::SKIP_DIRS);
     let old_leaf = symbol_path.last().map(String::as_str).unwrap_or("");
 
     // Phase 1: plan every file. Nothing is written until all of them succeed.
@@ -1445,7 +1440,7 @@ pub fn require_symbol_rs(
     file_path: &str,
 ) -> Result<RustSymbol, String> {
     if config_for_ext(ext).symbols.namespaces.is_some() {
-        let mut matches = collect_symbols_from_source(source, usize::MAX, &None, ext)
+        let mut matches = collect_symbols_from_source(source, usize::MAX, &Some(symbol_path.to_vec()), ext)
             .into_iter()
             .filter(|sym| sym.path == symbol_path);
         let first = matches
@@ -1602,7 +1597,10 @@ pub fn component_text_rs(source: &str, sel: &ParsedSelector, ext: &str) -> Resul
         .get(start..end)
         .ok_or_else(|| "component range is not on a character boundary".to_string())?;
     Ok(match component {
-        "returns" => raw.trim().trim_start_matches("->").trim().to_string(),
+        "returns" => {
+            let prefix = config_for_ext(ext).symbols.return_type_prefix();
+            raw.trim().trim_start_matches(prefix.trim()).trim().to_string()
+        }
         "body" => raw.trim_matches('\n').trim_end().to_string(),
         _ => raw.trim().to_string(),
     })
@@ -1688,27 +1686,56 @@ fn set_component_edit(
     let bytes = source.as_bytes();
     let stripped = value.trim();
     let whole = sel.accessor.is_none();
+    let cfg = &config_for_ext(ext).symbols;
     let replacement = match component {
         "returns" if stripped.is_empty() => String::new(),
-        "returns" if !stripped.starts_with("->") => format!(" -> {stripped}"),
+        "returns" if cfg.untyped_extensions.iter().any(|e| e == ext) => {
+            return Err(format!("Return type annotations are unsupported in .{ext} files"));
+        }
+        "returns" if !stripped.starts_with(cfg.return_type_prefix().trim()) => {
+            format!("{}{stripped}", cfg.return_type_prefix())
+        }
         "decorators" if whole && stripped.is_empty() => {
             return Err("Use `rm` to remove decorators".to_string());
         }
-        "decorators" if !stripped.contains('\n') => {
-            let decorator = if stripped.starts_with('@') {
+        "decorators" => {
+            let indent = line_indent(source, start);
+            let decorator = if stripped.contains('\n') {
+                stripped.replace('\n', &format!("\n{indent}"))
+            } else if stripped.starts_with('@') {
                 stripped.to_string()
             } else {
                 format!("@{stripped}")
             };
             if whole && start == end {
                 // No decorators yet: the range is the start of the definition.
-                format!("{decorator}\n{}", line_indent(source, start))
+                format!("{decorator}\n{indent}")
             } else {
                 decorator
             }
         }
         "body" if stripped.is_empty() => {
             return Err("Cannot set an empty body".to_string());
+        }
+        "body" if cfg.body_delimiters.is_some() => {
+            let [open, close] = cfg.body_delimiters.as_ref().unwrap();
+            let old = source[start..end].trim();
+            if !old.starts_with(open) || !old.ends_with(close) {
+                return Err(format!("Expected a {open}...{close} block"));
+            }
+            if stripped.starts_with(open) && stripped.ends_with(close) {
+                stripped.to_owned()
+            } else if old.contains('\n') || stripped.contains('\n') {
+                let indent = line_indent(source, start);
+                let inner = old.lines().skip(1).find(|l| !l.trim().is_empty())
+                    .map(|l| &l[..l.len() - l.trim_start().len()])
+                    .filter(|i| i.len() > indent.len())
+                    .map_or_else(|| format!("{indent}    "), str::to_owned);
+                let lines = stripped.replace('\n', &format!("\n{inner}"));
+                format!("{open}\n{inner}{lines}\n{indent}{close}")
+            } else {
+                format!("{open} {stripped} {close}")
+            }
         }
         "body" if start > 0 && bytes[start - 1] != b'\n' && bytes[start - 1] != b'\r' => {
             return Err(format!(
@@ -1905,6 +1932,30 @@ fn remove_component_edit(
     Ok(())
 }
 
+/// Resolve every selector against a single snapshot. Both frontends use the
+/// same delimiters, indentation and return annotation syntax.
+pub fn set_components_rs(
+    source: &str,
+    selectors: &[ParsedSelector],
+    value: &str,
+    ext: &str,
+) -> Result<String, String> {
+    let first = selectors.first().ok_or("Expected a component selector")?;
+    if config_for_ext(ext).symbols.namespaces.is_some() {
+        return crate::namespaces::set_components(source, selectors, value, ext);
+    }
+    let mut transform = FileTransform::new(source.to_string());
+    for sel in selectors {
+        let component = sel.component.as_deref().ok_or("Expected a component")?;
+        set_component_edit(source, sel, component, value, ext, &mut transform)?;
+    }
+    let updated = transform.apply().ok_or("Overlapping component edits")?;
+    if !crate::validate_syntax_rs(&updated, ext, false) {
+        return Err(format!("The edit would leave {} unparseable; nothing written", first.file_path));
+    }
+    Ok(updated)
+}
+
 /// Apply `edit` to the code addressed by `sel` and return the new file text.
 ///
 /// The result is refused when it turns a file that parsed into one that does
@@ -1925,11 +1976,6 @@ pub fn edit_selector_rs(
             sel.file_path
         ));
     }
-    if let (Some(_), SelectorEdit::Set(value)) = (&sel.component, edit) {
-        if config_for_ext(ext).symbols.namespaces.is_some() {
-            return crate::namespaces::set_components(source, std::slice::from_ref(sel), value, ext);
-        }
-    }
     let mut transform = FileTransform::new(source.to_string());
     match (sel.component.as_deref(), edit) {
         (None, SelectorEdit::Remove) => {
@@ -1945,8 +1991,8 @@ pub fn edit_selector_rs(
                     .to_string(),
             );
         }
-        (Some(component), SelectorEdit::Set(value)) => {
-            set_component_edit(source, sel, component, value, ext, &mut transform)?;
+        (Some(_), SelectorEdit::Set(value)) => {
+            return set_components_rs(source, std::slice::from_ref(sel), value, ext);
         }
         (Some(component), SelectorEdit::Add(value)) => {
             add_component_edit(source, sel, component, value, ext, &mut transform)?;

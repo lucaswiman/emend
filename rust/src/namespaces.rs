@@ -237,15 +237,24 @@ fn repair_blocks(
     Some((tree, bytes))
 }
 
-fn is_command_start_token(text: &str) -> bool {
-    text.chars()
-        .next()
-        .is_some_and(|c| c.is_alphabetic() || matches!(c, '#' | '@' | '_' | '«'))
+/// The enclosing term must already be open on the previous line. In
+/// particular, a new parenthesized argument could be a macro command.
+fn continues_term(mut token: Node, ns: &NamespaceConfig) -> bool {
+    while let Some(parent) = token.parent() {
+        if parent.start_byte() < token.start_byte() {
+            return ns.multiline_terms.iter().any(|kind| kind == parent.kind());
+        }
+        token = parent;
+    }
+    false
 }
 
 /// An unknown command can still parse as an argument of a preceding term.
 /// Do not give matchers or editors a range across a command boundary.
-pub(crate) fn crosses_boundary(outer: Node, source: &[u8], cfg: &LanguageConfig) -> bool {
+pub(crate) fn crosses_boundary(outer: Node, cfg: &LanguageConfig) -> bool {
+    let Some(ns) = &cfg.symbols.namespaces else {
+        return false;
+    };
     if !cfg
         .symbols
         .definition_wrappers
@@ -259,7 +268,7 @@ pub(crate) fn crosses_boundary(outer: Node, source: &[u8], cfg: &LanguageConfig)
             body.start_position().row != body.end_position().row
                 && tokens(body, body.start_byte(), cfg)
                     .skip(1)
-                    .any(|n| n.start_position().column == 0 && is_command_start_token(node_text(n, source)))
+                    .any(|n| n.start_position().column == 0 && !continues_term(n, ns))
         })
     })
 }
@@ -273,7 +282,7 @@ fn declaration_end<'a>(
     config: &LanguageConfig,
     ns: &NamespaceConfig,
 ) -> Option<Node<'a>> {
-    if d.ambiguous || crosses_boundary(d.outer, source, config) {
+    if d.ambiguous || crosses_boundary(d.outer, config) {
         return None;
     }
     let cfg = &config.symbols;
@@ -414,46 +423,41 @@ pub(crate) fn component(
     let Some(&i) = by_path.get(target) else {
         return Ok(None);
     };
-    selected_component(&items[i], source, config, ns, component)
-}
-
-fn selected_component(
-    d: &Declaration,
-    source: &[u8],
-    config: &LanguageConfig,
-    ns: &NamespaceConfig,
-    component: &str,
-) -> Result<Option<Span>, String> {
-    let last = declaration_end(d, source, config, ns)
-        .ok_or_else(|| format!("Ambiguous or incomplete declaration {}", d.path.join(".")))?;
+    let d = &items[i];
+    let last = require_end(d, source, config, ns)?;
     Ok(component_range(d, last, &config.symbols, ns, component))
 }
 
-fn has_error_outside(node: Node, allowed: &[Span]) -> bool {
-    if allowed
-        .iter()
-        .any(|&(s, e)| node.start_byte() >= s && node.end_byte() <= e)
-    {
-        return false;
-    }
-    if node.is_error() || node.is_missing() {
-        return true;
-    }
-    if !node.has_error() {
-        return false;
-    }
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            if has_error_outside(cursor.node(), allowed) {
-                return true;
-            }
-            if !cursor.goto_next_sibling() {
-                break;
-            }
+fn require_end<'a>(
+    d: &Declaration<'a>,
+    source: &[u8],
+    config: &LanguageConfig,
+    ns: &NamespaceConfig,
+) -> Result<Node<'a>, String> {
+    declaration_end(d, source, config, ns)
+        .ok_or_else(|| format!("Ambiguous or incomplete declaration {}", d.path.join(".")))
+}
+
+/// Trivia around a new term must end inside the inserted bytes. In particular,
+/// a line comment must not consume a following command on the same line.
+fn only_trivia(root: Node, source: &str, mut start: usize, end: usize) -> bool {
+    while start < end {
+        start = end - source[start..end].trim_start().len();
+        if start == end {
+            break;
         }
+        let Some(node) = root.named_descendant_for_byte_range(start, start + 1) else {
+            return false;
+        };
+        if !node.is_extra() || node.has_error() || node.start_byte() != start {
+            return false;
+        }
+        if node.end_byte() > end {
+            return source[end..node.end_byte()].trim().is_empty();
+        }
+        start = node.end_byte();
     }
-    false
+    start == end
 }
 
 /// Resolve every affected declaration on one snapshot, then check the same
@@ -470,10 +474,7 @@ pub(crate) fn set_components(
         .namespaces
         .as_ref()
         .ok_or("Expected declaration commands")?;
-    if ns.block_placeholders.contains_key(value.trim()) {
-        return Err("The edit would not form a complete declaration component".into());
-    }
-    let ranges = |text: &str| -> Result<Vec<(Span, Span)>, String> {
+    let ranges = |text: &str, checking: bool| -> Result<Vec<(Span, Span)>, String> {
         let tree =
             crate::pattern::parse_by_extension(text, ext).ok_or("Cannot parse declarations")?;
         let bytes = text.as_bytes();
@@ -493,33 +494,70 @@ pub(crate) fn set_components(
                     )
                 })?;
                 let d = &items[i];
-                let last = declaration_end(d, bytes, cfg, ns).ok_or_else(|| {
-                    format!("Ambiguous or incomplete declaration {}", d.path.join("."))
-                })?;
+                let last = require_end(d, bytes, cfg, ns)?;
                 let comp = component_range(d, last, &cfg.symbols, ns, component)
                     .ok_or_else(|| format!("No [{component}] in {}", sel.symbol_path.join(".")))?;
+                // Recovery can represent a trailing block keyword as an
+                // equal-width hole. It is a valid target, never a completed edit.
+                if checking
+                    && tree
+                        .root_node()
+                        .descendant_for_byte_range(comp.1.saturating_sub(1), comp.1)
+                        .is_some_and(|n| ns.block_placeholders.contains_key(node_text(n, bytes)))
+                {
+                    return Err("Incomplete block".into());
+                }
                 Ok(((d.outer.start_byte(), last.end_byte()), comp))
             })
             .collect()
     };
 
+    let mut before = ranges(source, false)?;
+    before.sort_unstable();
     let mut edit = crate::transform::FileTransform::new(source.to_string());
-    for (_, (start, end)) in ranges(source)? {
+    for &(_, (start, end)) in &before {
         edit.replace_range(start, end, value.to_owned());
     }
     let updated = edit.apply().ok_or("Overlapping declaration edits")?;
-    let after_ranges = ranges(&updated)
-        .map_err(|_| "The edit would not form a complete declaration component".to_string())?;
-    let decl_spans: Vec<Span> = after_ranges.iter().map(|&(decl, _)| decl).collect();
-    let breaks_outside = crate::validate_syntax_rs(source, ext, false)
-        && crate::pattern::parse_raw(&updated, ext)
-            .is_none_or(|t| has_error_outside(t.root_node(), &decl_spans));
-    if after_ranges
-        .iter()
-        .any(|&(_, (start, end))| updated[start..end].trim() != value.trim())
-        || breaks_outside
-    {
-        return Err("The edit would not form a complete declaration component".into());
+    const INVALID: &str = "The edit would not form a complete declaration component";
+    let mut after = ranges(&updated, true).map_err(|_| INVALID)?;
+    after.sort_unstable();
+    let raw = crate::pattern::parse_raw(&updated, ext).ok_or(INVALID)?;
+    let root = raw.root_node();
+
+    // Walk in source order so each untouched gap has the same byte length
+    // before and after. Each new span must account for exactly one component.
+    let (mut old_end, mut new_end) = (0, 0);
+    for ((_, (start, end)), &(_, (first, last))) in before.into_iter().zip(&after) {
+        let new_start = new_end + (start - old_end);
+        new_end = new_start + value.len();
+        old_end = end;
+        if !only_trivia(root, &updated, new_start, first)
+            || !only_trivia(root, &updated, last, new_end)
+        {
+            return Err(INVALID.into());
+        }
+    }
+
+    // declaration_end has already validated each changed command, including
+    // contextual keywords. No other top-level command may acquire a parse error.
+    if root.has_error() && crate::validate_syntax_rs(source, ext, false) {
+        let mut commands = after.iter().map(|&(decl, _)| decl).peekable();
+        for node in root.children(&mut root.walk()).filter(Node::has_error) {
+            while commands
+                .next_if(|&(_, end)| end <= node.start_byte())
+                .is_some()
+            {}
+            let covered = commands
+                .peek()
+                .is_some_and(|&(start, end)| start <= node.start_byte() && node.end_byte() <= end);
+            if !covered && crate::has_error_or_missing(node, &cfg.cfg.block_nodes) {
+                return Err(INVALID.into());
+            }
+        }
+        if root.is_error() {
+            return Err(INVALID.into());
+        }
     }
     Ok(updated)
 }
@@ -611,42 +649,53 @@ pub(crate) fn recover(
     cfg: &LanguageConfig,
     ns: &NamespaceConfig,
 ) -> Option<tree_sitter::Tree> {
-    let repaired = repair_blocks(parser, tree.root_node(), source, cfg, ns);
-    let (current_tree, current_source): (&tree_sitter::Tree, &[u8]) = match &repaired {
-        Some((t, bytes)) => (t, bytes),
-        None => (tree, source),
-    };
-    let root = current_tree.root_node();
-    if !root.is_error() {
-        return repaired.map(|(t, _)| t);
+    if let Some((tree, bytes)) = repair_blocks(parser, tree.root_node(), source, cfg, ns) {
+        recover_command(parser, &tree, &bytes, cfg, ns).or(Some(tree))
+    } else {
+        recover_command(parser, tree, source, cfg, ns)
     }
-    let fallback = || repaired.as_ref().map(|(t, _)| t.clone());
-    let Some(broken) = root.children(&mut root.walk()).find(|n| {
-        n.start_position().column == 0
-            && ((!n.is_named() && ns.recovery_commands.iter().any(|kind| kind == n.kind()))
-                || n.kind() == ns.modifiers
-                || n.kind() == cfg.symbols.decorator_node())
-    }) else {
-        return fallback();
-    };
+}
+
+fn recover_command(
+    parser: &mut tree_sitter::Parser,
+    tree: &tree_sitter::Tree,
+    source: &[u8],
+    cfg: &LanguageConfig,
+    ns: &NamespaceConfig,
+) -> Option<tree_sitter::Tree> {
+    let root = tree.root_node();
+    if !root.is_error() {
+        return None;
+    }
+    // Attributes and modifiers can each have their own line. Omit them with
+    // the broken declaration and resume only after its actual keyword.
+    let keyword = root
+        .children(&mut root.walk())
+        .find(|n| !n.is_named() && ns.recovery_commands.iter().any(|kind| kind == n.kind()))?;
+    let mut broken = keyword;
+    while let Some(prefix) = broken
+        .prev_sibling()
+        .filter(|n| n.kind() == ns.modifiers || n.kind() == cfg.symbols.decorator_node())
+    {
+        broken = prefix;
+    }
+    if broken.start_position().column != 0 {
+        return None;
+    }
     // Find the next top-level token in the original CST. A command keyword
     // can lex as an identifier in the erroneous term context. Do not inspect
     // the contents of strings or comments.
-    let Some(resume) =
-        tokens(root, broken.end_byte(), cfg).find(|n| n.start_position().column == 0)
-    else {
-        return fallback();
-    };
-    let resume_text = node_text(resume, current_source);
+    let resume = tokens(root, keyword.end_byte(), cfg).find(|n| n.start_position().column == 0)?;
+    let resume_text = node_text(resume, source);
     if !ns.recovery_commands.iter().any(|k| k == resume_text)
         && resume_text != ns.open
         && resume_text != ns.close
         && !ns.unqualified_scopes.iter().any(|k| k == resume_text)
     {
-        return fallback();
+        return None;
     }
 
-    let full = current_tree.included_ranges()[0];
+    let full = tree.included_ranges()[0];
     let prefix = tree_sitter::Range {
         end_byte: broken.start_byte(),
         end_point: broken.start_position(),
@@ -658,22 +707,17 @@ pub(crate) fn recover(
         ..full
     };
     let ranges = [prefix, suffix];
-    if parser
+    parser
         .set_included_ranges(&ranges[usize::from(prefix.end_byte == 0)..])
-        .is_err()
-    {
-        return fallback();
-    }
-    let Some(recovered) = parser.parse(current_source, None) else {
-        return fallback();
-    };
+        .ok()?;
+    let recovered = parser.parse(source, None)?;
     let new_root = recovered.root_node();
     if new_root.is_error()
         || new_root
             .named_children(&mut new_root.walk())
             .any(|n| n.start_byte() < suffix.start_byte && n.end_byte() > prefix.end_byte)
     {
-        return fallback();
+        return None;
     }
     let declaration_count = |parent: Node| {
         parent
@@ -686,9 +730,5 @@ pub(crate) fn recover(
             })
             .count()
     };
-    if declaration_count(new_root) > declaration_count(root) {
-        Some(recovered)
-    } else {
-        fallback()
-    }
+    (declaration_count(new_root) > declaration_count(root)).then_some(recovered)
 }

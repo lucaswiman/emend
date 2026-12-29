@@ -282,7 +282,7 @@ def _find_impact_via_fact_graph(
         all_edges.append(ImpactEdge(
             source=callee_sel,
             target=caller_sel,
-            kind=edge_kinds.get(ns, "calls"),
+            kind=edge_kinds[ns],
         ))
 
         if caller_sel not in seen_impacted and caller_sel not in changed_selectors:

@@ -23,12 +23,16 @@ def read_source(path: str | Path) -> str:
     return session.read(path) if session else Path(path).read_text()
 
 
-def write_source(path: str | Path, source: str, *, extension: str | None = None) -> None:
+def write_source(
+    path: str | Path, source: str, *, extension: str | None = None, validated: bool = False,
+) -> None:
     session = _active.get()
     if session:
         path = Path(path).resolve()
         session.read(path)
         session.staged[path] = (source, extension or path.suffix.lstrip("."))
+        if not validated:
+            session.needs_validation.add(path)
     else:
         Path(path).write_text(source)
 
@@ -39,6 +43,9 @@ class EditSession:
     def __init__(self):
         self.original: dict[Path, str] = {}
         self.staged: dict[Path, tuple[str, str]] = {}
+        # A mixed batch still needs whole-file validation if any operation
+        # lacked a more precise check of the edited declarations.
+        self.needs_validation: set[Path] = set()
 
     def __enter__(self):
         if _active.get() is not None:
@@ -61,7 +68,7 @@ class EditSession:
         changed = {path: (source, ext) for path, (source, ext) in self.staged.items()
                    if source != self.original[path]}
         for path, (source, ext) in changed.items():
-            if emend_core.edit_breaks_syntax(self.original[path], source, ext):
+            if path in self.needs_validation and not emend_core.validate_syntax(source, ext, fragment=False):
                 raise ValueError(f"Planned edit would produce invalid syntax: {path}")
         for path, original in self.original.items():
             if path.read_text() != original:

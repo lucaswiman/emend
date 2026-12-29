@@ -3,7 +3,7 @@
 [language]
 name = "typescript"
 tree_sitter_grammar = "tree-sitter-typescript"
-file_extensions = ["ts", "tsx", "js", "jsx"]
+file_extensions = ["ts", "tsx", "js", "jsx", "mjs", "cjs"]
 comment_prefix = "//"
 keywords = ["undefined", "null", "true", "false"]
 
@@ -120,9 +120,12 @@ decorated_node = ""
 definition_field = ""
 async_keyword = "async"
 name_field = "name"
-parameters_field = "formal_parameters"
-return_type_field = "type_annotation"
+parameters_field = "parameters"
+return_type_field = "return_type"
+return_type_prefix = ": "
+untyped_extensions = ["js", "jsx", "mjs", "cjs"]
 body_field = "body"
+body_delimiters = ["{", "}"]
 superclasses_field = "class_heritage"
 decorator_node = "decorator"
 expression_statement_node = "expression_statement"

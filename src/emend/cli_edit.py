@@ -34,12 +34,14 @@ from emend.cli_output import emit_json, format_proof_state
 
 def _verified_set(
     selector: str, value: str | None, apply: bool, json_output: bool,
-    timeout: float, *, remove: bool, has_filters: bool,
+    timeout: float, *, verify: bool, remove: bool, has_filters: bool,
 ) -> None:
     from dataclasses import asdict
     from emend.transform import verify_component_edit
 
     try:
+        if not verify:
+            raise ValueError("--verify-timeout requires --verify")
         if remove or not value or has_filters:
             raise ValueError("--verify needs one replacement without removal or type filters")
         target = parse_extended_selector(selector).with_language(target_language(selector))
@@ -125,20 +127,11 @@ def edit_set_cmd(
         emend edit '*.py::*\[returns]' 'str | None' --returns str --type-engine auto --apply
     """
     with cli_error_handler():
-        if verify:
+        if verify or verify_timeout is not None:
             return _verified_set(
                 selector, value, apply, json_output, 60 if verify_timeout is None else verify_timeout,
-                remove=rm, has_filters=bool(type_engine or returns),
+                verify=verify, remove=rm, has_filters=bool(type_engine or returns),
             )
-        if verify_timeout is not None:
-            error = ValueError("--verify-timeout requires --verify")
-            if json_output:
-                emit_json({
-                    "selector": selector, "verified": False, "applied": False, "diff": "", "details": {},
-                    "diagnostics": [{"severity": "error", "kind": "ValueError", "message": str(error)}],
-                }, ensure_ascii=False)
-                raise typer.Exit(2)
-            raise error
         # Create TypeOracle when --type-engine or --returns is specified
         oracle = None
         if type_engine is not None or returns:

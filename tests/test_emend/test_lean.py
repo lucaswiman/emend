@@ -298,7 +298,9 @@ def test_explicit_index_includes_compiler_references(tmp_path, monkeypatch):
     assert find_impact([target]).impacted_symbols == [f"{path}::g"]
 
 
-@pytest.mark.parametrize("replacement", ["(", "trivial\ndef extra := 1", "trivial\nwhere x := 1"])
+@pytest.mark.parametrize("replacement", [
+    "(", "trivial\ndef extra := 1", "trivial\nwhere x := 1", "by\n  exact by", "by -- missing",
+])
 def test_invalid_proof_edit_preserves_source(tmp_path, replacement):
     path = tmp_path / "Demo.lean"
     before = "theorem t : True := by trivial\n"
@@ -689,21 +691,24 @@ def test_multiline_delimiters_and_literals_at_column_zero_remain_searchable_and_
     before = (
         "theorem t : True := by\n  exact (\n    trivial\n)\n"
         "def f : Nat :=\n1 +\n2\n"
+        "def pair : Nat × Nat := ⟨1,\n2⟩\n"
     )
     path.write_text(before)
     assert [m.line for m in find_pattern("trivial", str(path))] == [3]
     assert get_component(selector(f"{path}::t[proof]")).endswith(")")
     assert get_component(selector(f"{path}::f[body]")) == "1 +\n2"
+    assert get_component(selector(f"{path}::pair[body]")) == "⟨1,\n2⟩"
     set_component(selector(f"{path}::f[body]"), "3", apply=True)
     assert "def f : Nat :=\n3\n" in path.read_text()
 
 
-def test_recovery_handles_bare_by_plus_broken_and_modifier_led_declarations(tmp_path):
+@pytest.mark.parametrize("prefix", ["private ", "@[simp]\n", "private\n", "@[simp] private\n"])
+def test_recovery_handles_bare_by_plus_broken_and_modifier_led_declarations(tmp_path, prefix):
     path = tmp_path / "RecoverAll.lean"
     before = (
         "namespace Ω\n"
         "theorem todo : True := by\n"
-        "private theorem broken : True := by\n  " + "(" * 32 + "\n"
+        f"{prefix}theorem broken : True := by\n  " + "(" * 32 + "\n"
         "end Ω\n"
         "theorem later : True := by rfl\n"
     )
@@ -719,15 +724,60 @@ def test_recovery_handles_bare_by_plus_broken_and_modifier_led_declarations(tmp_
     assert "theorem later : True := by trivial" in path.read_text()
 
 
-def test_set_simpa_using_succeeds_and_bare_by_at_eof_is_rejected(tmp_path):
+@pytest.mark.parametrize("filters", [[], ["--returns=p"]])
+def test_set_simpa_using_succeeds_and_bare_by_at_eof_is_rejected(tmp_path, filters):
     path = tmp_path / "Simpa.lean"
     before = "theorem t (p : Prop) (h : p) : p := by exact h\n"
     path.write_text(before)
-    set_component(selector(f"{path}::t[proof]"), "by simpa [id] using h", apply=True)
+    result = CliRunner().invoke(app, [
+        "edit", "set", f"{path}::t[proof]", "by simpa [id] using h", *filters, "--apply",
+    ])
+    assert result.exit_code == 0, result.output
     assert path.read_text() == "theorem t (p : Prop) (h : p) : p := by simpa [id] using h\n"
     with pytest.raises(ValueError, match="complete declaration component"):
         set_component(selector(f"{path}::t[proof]"), "by", apply=True)
     assert path.read_text() == "theorem t (p : Prop) (h : p) : p := by simpa [id] using h\n"
+
+
+def test_namespace_named_root_is_an_ordinary_segment():
+    # The _root_ escape applies to declaration names, not the namespace command.
+    source = (
+        "namespace A\nnamespace _root_.B\ndef f := 1\n"
+        "end _root_.B\ndef g := 2\nend A\n"
+    )
+    assert [s["path"] for s in emend_core.collect_symbols_from_str(source, ext="lean")] == [
+        ["A", "_root_", "B", "f"], ["A", "g"],
+    ]
+
+
+@pytest.mark.parametrize("proof", ["by trivial -- done", "/- ok -/ by trivial /- done -/"])
+def test_filtered_proof_comments_stay_inside_each_replacement(tmp_path, proof):
+    path = tmp_path / "Demo.lean"
+    source = "theorem α : True := by sorry\ntheorem β : True := by sorry\n"
+    path.write_text(source)
+    result = CliRunner().invoke(app, [
+        "edit", "set", f"{path}::*[proof]", proof, "--returns=True", "--apply",
+    ])
+    assert result.exit_code == 0, result.output
+    assert path.read_text() == source.replace("by sorry", proof)
+
+
+def test_syntax_edit_cannot_hide_another_command_in_a_comment(tmp_path):
+    path = tmp_path / "Demo.lean"
+    source = "theorem a : True := by sorry theorem b : True := trivial\n"
+    path.write_text(source)
+    with pytest.raises(ValueError):
+        set_component(selector(f"{path}::a[proof]"), "by trivial -- done", apply=True)
+    assert path.read_text() == source
+
+
+def test_lean_path_with_spaces_is_not_a_pattern(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "My File.lean"
+    path.write_text("def foo := 1\n")
+    for query in (str(path), f"{path}:1", f"{path}::foo"):
+        result = CliRunner().invoke(app, ["-L", "lean", "find", query])
+        assert result.exit_code == 0 and "foo" in result.stdout, result.output
 
 
 def test_module_imports_component_and_scoped_find_without_path(tmp_path, monkeypatch):
@@ -742,11 +792,48 @@ def test_module_imports_component_and_scoped_find_without_path(tmp_path, monkeyp
     assert res_sorry.stdout.strip() == "1"
 
 
-def test_unknown_within_constraint_is_rejected_for_lean(tmp_path):
+def test_import_commands_use_syntax_and_preserve_the_module_header(tmp_path):
+    path = tmp_path / "Header.lean"
+    header = "/- Ω\nimport Fake\n-/\nmodule\nprelude\n"
+    imports = "public import Foo\nimport all Bar"
+    tail = " -- (\ntheorem t : True := trivial\n"
+    source = header + imports + tail
+    path.write_text(source)
+    target = f"{path}::[imports]"
+    assert get_component(selector(target)).strip() == imports
+    runner = CliRunner()
+    result = runner.invoke(app, ["find", target, "-o", "json"])
+    assert json.loads(result.stdout) == [{"symbol": "", "value": imports}]
+    for at, expected in [
+        ([], source.replace("theorem", "import New\ntheorem")),
+        (["--at=0"], header + "import New\n" + imports + tail),
+    ]:
+        path.write_text(source)
+        result = runner.invoke(app, ["edit", "add", target, "import New", *at, "--apply"])
+        assert result.exit_code == 0, result.output
+        assert path.read_text() == expected
+
+    path.write_text(header + "def n := 1\n")
+    result = runner.invoke(app, ["edit", "add", target, "import New", "--apply"])
+    assert result.exit_code == 0
+    assert path.read_text() == header + "import New\ndef n := 1\n"
+
+
+@pytest.mark.parametrize("context", ["theorm", "namespace", "section"])
+def test_unknown_within_constraint_is_rejected_for_lean(tmp_path, context):
     path = tmp_path / "Demo.lean"
-    path.write_text("theorem t : True := by sorry\n")
+    path.write_text(
+        "namespace N\nsection S\ntheorem t : True := by sorry\n"
+        "end S\nend N\ntheorem u : True := by sorry\n"
+    )
     with pytest.raises(ValueError, match="Unknown inside/not_inside constraint"):
-        find_pattern("sorry", str(path), inside="theorm")
+        find_pattern("sorry", str(path), inside=context)
+    before = path.read_text()
+    result = CliRunner().invoke(app, [
+        "edit", "replace", "sorry", "trivial", str(path), "--not-within", context, "--apply",
+    ])
+    assert result.exit_code == 2
+    assert path.read_text() == before
 
 
 def test_lean_unsupported_operations_and_deadcode_skip(tmp_path):

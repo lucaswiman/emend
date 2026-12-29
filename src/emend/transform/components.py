@@ -7,7 +7,7 @@ from pathlib import Path
 import emend.emend_core as _rust
 
 from ..component_selector import ExtendedSelector
-from emend.edit_session import _generate_diff, read_source, write_source
+from emend.edit_session import _generate_diff, current_edit_session, read_source, write_source
 
 _LIST_COMPONENTS = frozenset({"params", "decorators", "bases", "imports"})
 _PARAMETER_KINDS = frozenset(
@@ -16,24 +16,27 @@ _PARAMETER_KINDS = frozenset(
 
 
 def _finish_transform(
-    selector: ExtendedSelector, original: str, updated: str | None, apply: bool,
+    selector: ExtendedSelector, original: str, updated: str | None, apply: bool, *, validated: bool = False,
 ) -> str:
     if updated is None:
         name = ".".join(selector.symbol_path)
         raise ValueError(f"Overlapping edits to {selector.file_path}::{name}[{selector.component}]")
+    if not validated and current_edit_session() is None:
+        if not _rust.validate_syntax(updated, selector.extension, fragment=False):
+            raise ValueError(f"The edit would leave {selector.file_path} unparseable; nothing written")
     if apply:
-        write_source(selector.file_path, updated, extension=selector.extension)
+        write_source(selector.file_path, updated, extension=selector.extension, validated=validated)
     return _generate_diff(selector.file_path, original, updated)
 
 
-def get_component(selector: ExtendedSelector) -> str:
+def get_component(selector: ExtendedSelector, *, source: str | None = None) -> str:
     """Return a selected component's source text."""
-    source_code = read_source(selector.file_path)
-
+    if source is None:
+        source = read_source(selector.file_path)
     if not selector.symbol_path and selector.component == "imports":
         from .project_iter import _get_imports
-        return _get_imports(source_code, language=selector.language)
-    return _rust.component_text(source_code, selector, selector.extension)
+        return _get_imports(source, language=selector.language)
+    return _rust.component_text(source, selector, selector.extension)
 
 
 def declaration_components(
@@ -48,6 +51,11 @@ def declaration_components(
 
     if selector.accessor is not None:
         raise ValueError("Declaration components do not support accessors")
+    if not selector.symbol_path:
+        if allowed is not None or matching:
+            raise ValueError("Symbol filters require a declaration selector")
+        yield "", get_component(selector, source=source).strip()
+        return
     data = source.encode()
     contains = _body_filter(matching, selector.file_path, source, selector.language) if matching else None
     for item in _rust.declaration_ranges(source, selector.component, selector.extension):
@@ -71,31 +79,10 @@ def set_component(selector: ExtendedSelector, value: str, apply: bool = False) -
 
 def set_components(selectors: list[ExtendedSelector], value: str, apply: bool) -> str:
     """Set the same field on one file's matching symbols."""
-    from emend.language_registry import load_config
-
     selector = selectors[0]
-    ext = selector.extension
-    source_code = read_source(selector.file_path)
-
-    if load_config(selector.language).get("symbols", {}).get("namespaces"):
-        new_code = _rust.set_declaration_components(source_code, selectors, value, ext)
-    else:
-        replacement = value
-        stripped = value.strip()
-        if selector.component == "returns" and stripped and not stripped.startswith("->"):
-            replacement = f" -> {stripped}"
-        elif (selector.component == "decorators" and stripped
-              and not stripped.startswith("@") and "\n" not in stripped):
-            replacement = f"@{stripped}"
-        elif selector.component == "body" and not value.startswith("\n"):
-            replacement = "\n    " + stripped.replace("\n", "\n    ")
-        transform = _rust.PyFileTransform(source_code)
-        for target in selectors:
-            start, end = _rust.require_component_range(source_code, target, ext)
-            transform.replace_range(start, end, replacement)
-        new_code = transform.apply()
-
-    return _finish_transform(selector, source_code, new_code, apply)
+    source = read_source(selector.file_path)
+    updated = _rust.set_components(source, selectors, value, selector.extension)
+    return _finish_transform(selector, source, updated, apply, validated=True)
 
 
 def _parameter_insertion(

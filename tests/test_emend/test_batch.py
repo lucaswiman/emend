@@ -45,6 +45,19 @@ def test_batch_composes_snapshot_before_publication(tmp_path, fail):
         assert preview.output.split("\n\nRun with")[0].rstrip() == applied.output.rstrip()
 
 
+def test_batch_rejects_invalid_edit_in_already_broken_file(tmp_path):
+    path = tmp_path / "bad.py"
+    source = "def f() -> int:\n    return 1\n\nincomplete =\n"
+    path.write_text(source)
+    ops = tmp_path / "ops.json"
+    ops.write_text(json.dumps({"operations": [
+        {"edit": {"selector": f"{path}::f[returns]", "value": ")"}},
+    ]}))
+    result = runner.invoke(app, ["edit", "batch", str(ops), "--apply"])
+    assert result.exit_code == 2, result.output
+    assert path.read_text() == source
+
+
 def test_edit_session_rejects_changed_snapshot(tmp_path):
     from emend.edit_session import EditSession, read_source, write_source
 

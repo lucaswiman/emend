@@ -61,6 +61,13 @@ def test_complete_module_validation(extension, source, valid):
     assert emend_core.validate_syntax(source, extension, fragment=False) is valid
 
 
+@pytest.mark.parametrize("extension", ["js", "mjs", "cjs"])
+def test_javascript_object_literal_fragment(extension):
+    from emend import emend_core
+
+    assert emend_core.validate_syntax("{x, y, a: 3}", extension)
+
+
 def test_generated_cache_directory_is_not_a_project_marker(tmp_path):
     from emend.transform import _find_project_root
 

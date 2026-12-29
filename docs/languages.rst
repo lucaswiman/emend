@@ -22,7 +22,7 @@ Language capabilities vary by command.
      - Full support: imports via AST, docstrings, patterns, scope resolution,
        type oracle integration, dead-code analysis.
    * - TypeScript / JavaScript
-     - ``.ts``, ``.tsx``, ``.js``, ``.jsx``
+     - ``.ts``, ``.tsx``, ``.js``, ``.jsx``, ``.mjs``, ``.cjs``
      - Symbols, patterns, scope resolution, JSDoc comment handling,
        import extraction, ``node_modules`` environment lookup.
    * - Rust
@@ -33,6 +33,10 @@ Language capabilities vary by command.
      - ``.lean``
      - Experimental declaration selectors, structural search and edits, lint
        rules, verified proof edits, compiler-backed references and impact analysis.
+
+The CLI infers the language from explicit file extensions. Directory searches
+and replacements default to Python. For files in different languages, run the
+command once per language. Use ``-L`` to choose a grammar explicitly.
 
 Lean 4
 ------
@@ -93,7 +97,10 @@ or more binders and ``by $...STEPS`` for a tactic sequence. An unadorned
 theorem pattern leaves surrounding attributes and modifiers intact.
 Restrict matches with ``--within`` or ``--not-within`` and an enclosing
 node kind such as ``theorem``, ``example``, ``def`` or ``by``, or a complete
-pattern. Preview an edit, then pass ``--apply`` to write it.
+pattern. A ``namespace`` or ``section`` command is a sibling of the declarations
+that follow it, so these commands cannot be used as enclosing filters.
+To select declarations by namespace, use a path such as
+``Demo.lean::Demo.*[proof]``. Preview an edit, then pass ``--apply`` to write it.
 
 .. code-block:: bash
 

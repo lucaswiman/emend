@@ -371,13 +371,6 @@ fn validate_syntax(code: &str, ext: &str, fragment: bool) -> PyResult<bool> {
     Ok(validate_syntax_rs(code, ext, fragment))
 }
 
-#[cfg(feature = "python")]
-#[pyfunction]
-#[pyo3(signature = (before, after, ext="py"))]
-fn edit_breaks_syntax(before: &str, after: &str, ext: &str) -> PyResult<bool> {
-    Ok(refactor::edit_breaks_syntax_rs(before, after, ext))
-}
-
 fn parses_clean(code: &str, ext: &str) -> bool {
     match pattern::parse_raw(code, ext) {
         Some(tree) => {
@@ -388,26 +381,27 @@ fn parses_clean(code: &str, ext: &str) -> bool {
 }
 
 fn wrap_as_expression(code: &str, ext: &str) -> Option<String> {
-    let prefix = &crate::scope::config_for_ext(ext).pattern_matching.expression_prefix;
+    let cfg = crate::scope::config_for_ext(ext);
+    let prefix = &cfg.pattern_matching.expression_prefix;
     if !prefix.is_empty() {
         return Some(format!("{prefix}{code}"));
     }
-    match ext {
-        "py" | "pyi" => Some(format!("_ = ({})", code)),
-        "rs" => Some(format!("fn __v() {{ let _ = ({}); }}", code)),
-        "ts" | "tsx" | "js" | "jsx" => Some(format!("const __v = ({});", code)),
+    match cfg.language.name.as_str() {
+        "python" => Some(format!("_ = ({})", code)),
+        "rust" => Some(format!("fn __v() {{ let _ = ({}); }}", code)),
+        "typescript" => Some(format!("const __v = ({});", code)),
         _ => None,
     }
 }
 
 fn wrap_as_statement(code: &str, ext: &str) -> Option<String> {
-    match ext {
-        "py" | "pyi" => {
+    match crate::scope::config_for_ext(ext).language.name.as_str() {
+        "python" => {
             let indented = code.replace('\n', "\n    ");
             Some(format!("def __v():\n    {}", indented))
         }
-        "rs" => Some(format!("fn __v() {{ {} }}", code)),
-        "ts" | "tsx" | "js" | "jsx" => Some(format!("function __v() {{ {} }}", code)),
+        "rust" => Some(format!("fn __v() {{ {} }}", code)),
+        "typescript" => Some(format!("function __v() {{ {} }}", code)),
         _ => None,
     }
 }
@@ -466,10 +460,10 @@ fn component_text(source: &str, selector: syntax::ParsedSelector, ext: &str) -> 
 
 #[cfg(feature = "python")]
 #[pyfunction]
-fn set_declaration_components(
+fn set_components(
     source: &str, selectors: Vec<syntax::ParsedSelector>, value: &str, ext: &str,
 ) -> PyResult<String> {
-    namespaces::set_components(source, &selectors, value, ext)
+    refactor::set_components_rs(source, &selectors, value, ext)
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
@@ -491,7 +485,7 @@ fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(namespaces::declaration_ranges, m)?)?;
     m.add_function(wrap_pyfunction!(require_component_range, m)?)?;
     m.add_function(wrap_pyfunction!(component_text, m)?)?;
-    m.add_function(wrap_pyfunction!(set_declaration_components, m)?)?;
+    m.add_function(wrap_pyfunction!(set_components, m)?)?;
     m.add_function(wrap_pyfunction!(symbols::get_symbol_component_range, m)?)?;
     m.add_function(wrap_pyfunction!(symbols::get_symbol_component_list_items, m)?)?;
     m.add_function(wrap_pyfunction!(symbols::get_statement_ranges, m)?)?;
@@ -500,7 +494,6 @@ fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(collect_comments, m)?)?;
     m.add_function(wrap_pyfunction!(parse_string_literal, m)?)?;
     m.add_function(wrap_pyfunction!(validate_syntax, m)?)?;
-    m.add_function(wrap_pyfunction!(edit_breaks_syntax, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_spans_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_multi_pattern_spans_in_files, m)?)?;

@@ -515,6 +515,17 @@ fn file_extension(file: &str) -> &str {
     Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or("py")
 }
 
+fn pattern_files(paths: &[String]) -> Result<Vec<String>, String> {
+    let files = resolve_input_files(paths, &default_extensions());
+    if let Some(first) = files.first() {
+        let expected = language_of(first);
+        if files.iter().any(|file| language_of(file) != expected) {
+            return Err("Mixed-language file arguments require separate commands".into());
+        }
+    }
+    Ok(files)
+}
+
 fn has_namespaces(file: &str) -> bool {
     crate::scope::config_for_ext(file_extension(file)).symbols.namespaces.is_some()
 }
@@ -617,6 +628,11 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
         _ => None,
     };
     let q = scoped.as_deref().unwrap_or(q);
+    // In JSON queries --depth filters the declaration depth. Namespace
+    // commands qualify names, but their declarations all have depth one.
+    let exclude_declarations = |file: &str| {
+        is_json && args.depth.is_some_and(|depth| depth != 1) && has_namespaces(file)
+    };
     if q.contains("::") && !expression {
         pattern_only("selector")?;
         let sel = parse_extended_selector_rs(q)?;
@@ -628,6 +644,10 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
         let content = std::fs::read_to_string(&sel.file_path)
             .map_err(|e| format!("failed to read {}: {e}", sel.file_path))?;
         let ext = file_extension(&sel.file_path);
+        if exclude_declarations(&sel.file_path) {
+            println!("[]");
+            return Ok(0);
+        }
         if let Some(ref comp) = sel.component {
             let text = component_text_rs(&content, &sel, ext)?;
             if is_json && has_namespaces(&sel.file_path) {
@@ -686,6 +706,9 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
         for file in &files {
             let content = std::fs::read_to_string(file)
                 .map_err(|e| format!("failed to read {file}: {e}"))?;
+            if exclude_declarations(file) {
+                continue;
+            }
             let syms = collect_symbols_from_source(&content, max_depth, &None, file_extension(file));
             if !is_json {
                 print_symbols_tree(file, &syms, 0, max_depth);
@@ -703,7 +726,7 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
 
     // 3. Pattern mode
     output_in("pattern", &["location", "code", "json", "count"])?;
-    let files = resolve_input_files(&args.paths, &default_extensions());
+    let files = pattern_files(&args.paths)?;
     let code = !is_json && matches!(output, None | Some("code"));
     let matches = crate::refactor::find_pattern_matches(
         q, &files, args.within.as_deref(), args.not_within.as_deref(), code,
@@ -732,7 +755,7 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
 }
 
 fn run_replace(args: ReplaceArgs) -> Result<i32, String> {
-    let files = resolve_input_files(&args.paths, &default_extensions());
+    let files = pattern_files(&args.paths)?;
     let diffs = replace_pattern_in_files_rs(
         &args.pattern,
         &args.replacement,
@@ -1308,11 +1331,7 @@ fn unsupported_config_error(command: &str, config: &Path, entries: &[String]) ->
 
 /// The language a file is analysed as (`[language] name` of its config).
 fn language_of(path: &str) -> &'static str {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    crate::scope::config_for_ext(ext).language.name.as_str()
+    crate::scope::config_for_ext(file_extension(path)).language.name.as_str()
 }
 
 /// Files a rule applies to: its `language:` and `files:` scope, minus `exclude` globs.

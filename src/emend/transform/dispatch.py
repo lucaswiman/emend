@@ -78,7 +78,7 @@ def _cmd_lookup_single_selector(  # noqa: C901
             contains = _body_filter(matching, selector.file_path, source, selector.language)
             if not contains(symbol.byte_range(selector.file_path)):
                 return ""
-            return get_component(selector)
+            return get_component(selector, source=source)
         value = get_component(selector) if selector.component else get_symbol_source(selector, dedent=dedent)
         if matching and not find_pattern(matching, selector.file_path, source_override=value, language=selector.language):
             return ""
@@ -89,6 +89,13 @@ def _cmd_lookup_single_selector(  # noqa: C901
     matches = expand_wildcard_path(symbols, selector.symbol_path)
     if not matches:
         raise SymbolNotFoundError(f"No symbols match pattern {'.'.join(selector.symbol_path)}")
+    if selector.component:
+        # A component lookup by path always resolves the first definition.
+        # Filter that definition, even when another overload also matches.
+        first = {}
+        for sym in matches:
+            first.setdefault(tuple(sym.path), sym)
+        matches = list(first.values())
     if matching:
         contains = _body_filter(matching, selector.file_path, source, selector.language)
         matches = [sym for sym in matches if contains(sym.byte_range(selector.file_path))]
@@ -99,7 +106,7 @@ def _cmd_lookup_single_selector(  # noqa: C901
     results = []
     for sym in matches:
         try:
-            value = get_component(replace(selector, symbol_path=sym.path))
+            value = get_component(replace(selector, symbol_path=sym.path), source=source)
         except ValueError:
             continue  # A wildcard can select symbols without this component.
         results.append({"symbol": '.'.join(sym.path), "value": value} if json_output else value)
@@ -144,14 +151,11 @@ def cmd_lookup(
     ).get("namespaces")
     target = parse_extended_selector(selector_str).with_language(language) if selector_str else None
     has_filters = any([kind, name, has_decorator, returns, in_class, depth, has_param])
-    if target and target.component and target.symbol_path:
-        query_declarations = bool(namespaced)
-    elif target and target.component:
-        query_declarations = False
-    else:
-        query_declarations = (json_output or count or paths_only) and bool(
-            namespaced or matching or (target and target.has_wildcards())
-        )
+    declaration_component = bool(namespaced and target and target.component)
+    structured = (json_output or count or paths_only) and not (target and target.component)
+    query_declarations = declaration_component or (structured and (
+        namespaced or matching or (target and target.has_wildcards())
+    ))
     if metadata or (target and target.line_start is not None):
         query_declarations = False
     if query_declarations or has_filters or (matching and target is None):
@@ -170,7 +174,7 @@ def cmd_lookup(
             depths=depth or [], params=has_param or [],
             case_insensitive=case_insensitive, smart_case=smart_case,
         )
-        if namespaced and target and target.component and target.symbol_path:
+        if declaration_component and target:
             from .components import declaration_components
 
             include_file = paths_only or target.has_file_glob() or Path(file_or_pattern).is_dir()
@@ -313,15 +317,19 @@ def _edit_targets(
         file_types = type_oracle.infer_file(path) if type_oracle is not None else None
         # Overloads and property accessors repeat a path, and a selector always
         # resolves to the first of them. Edit that definition once.
-        paths = dict.fromkeys(
-            symbol.path_parts for symbol in symbols
-            if matches_symbol_path(symbol.path_parts, selector.symbol_path, depth=symbol.depth)
-            and _filter_by_returns_with_oracle(
+        targets = []
+        seen = set()
+        for symbol in symbols:
+            parts = symbol.path_parts
+            if parts in seen or not matches_symbol_path(parts, selector.symbol_path, depth=symbol.depth):
+                continue
+            seen.add(parts)
+            if _filter_by_returns_with_oracle(
                 symbol, returns_filter, case_insensitive=False, file_types=file_types,
-            )
-        )
-        if paths:
-            yield [replace(concrete, symbol_path=list(p)) for p in paths]
+            ):
+                targets.append(replace(concrete, symbol_path=list(parts)))
+        if targets:
+            yield targets
 
 
 def _dispatch_with_returns_filter(

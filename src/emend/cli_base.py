@@ -222,13 +222,11 @@ def target_language(*targets: str) -> str:
 
     if override := _state["language"]:
         return override
-    if targets:
-        languages = {detect_language(path.partition("::")[0]) for path in targets}
-        if len(languages) == 1:
-            language = languages.pop()
-            if language:
-                return language
-    return "python"
+    paths = (target.partition("::")[0] for target in targets)
+    languages = {"python" if Path(path).is_dir() else detect_language(path) or "python" for path in paths}
+    if len(languages) > 1:
+        raise ValueError("Mixed-language file arguments require separate commands or an explicit --language")
+    return next(iter(languages), "python")
 
 
 @dataclass
@@ -244,7 +242,8 @@ class QueryShape:
 
 def detect_query_shape(query: str, path: str | None = None) -> QueryShape:
     """Detect whether a search query is a pattern, selector, or line selector."""
-    if path or _state["language"]:
+    is_line_selector = bool(_re_module.search(r":\d+(-\d+)?$", query))
+    if not is_line_selector and (path or (_state["language"] and not Path(query).exists())):
         import emend.emend_core as core
         from emend.language_registry import get_extensions
 
@@ -252,7 +251,6 @@ def detect_query_shape(query: str, path: str | None = None) -> QueryShape:
         if extensions and core.is_scoped_expression(query, extensions[0]):
             return QueryShape(query, path, True, False, False)
 
-    is_line_selector = bool(_re_module.search(r":\d+(-\d+)?$", query))
     is_pattern_mode = False
     has_selector = False
 

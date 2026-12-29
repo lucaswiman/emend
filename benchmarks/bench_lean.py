@@ -8,7 +8,6 @@ Only run with trusted projects and candidate code. Lean elaboration can run IO.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -66,8 +65,7 @@ def problems(root: Path, count: int) -> list[Problem]:
             continue
         raw = (root / path).read_bytes()
         ranges = _rust.declaration_ranges(raw.decode(), "proof", "lean")
-        counts = Counter(tuple(r["path"]) for r in ranges)
-        items = [r for r in ranges if r["kind"] == "theorem" and counts[tuple(r["path"])] == 1]
+        items = [r for r in ranges if r["kind"] == "theorem"]
         items.sort(key=lambda r: sha256(".".join(r["path"]).encode()).digest())
         groups.append((path, raw, items))
     selected = []
@@ -196,11 +194,8 @@ def export_prompts(tasks: list[Problem], args: argparse.Namespace, toolchain: st
         lines = [""] * len(tasks)
         for future in as_completed(futures):
             lines[futures[future]] = future.result()
-    except BaseException:
+    finally:
         pool.shutdown(wait=True, cancel_futures=True)
-        raise
-    else:
-        pool.shutdown(wait=True)
     with args.export.open("x", encoding="utf-8") as out:
         for line in lines:
             print(line, file=out)

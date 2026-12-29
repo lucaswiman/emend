@@ -260,11 +260,11 @@ fn extract_signature(
 
     let mut sig = format!("({})", parts.join(", "));
 
-    // Append return type if present.
-    if let Some(ret_node) = func_node.child_by_field_name(cfg.return_type_field()) {
-        let ret_text = node_text(ret_node, source);
-        let ret_clean = ret_text.trim_start_matches("->").trim();
-        sig.push_str(&format!(" -> {}", ret_clean));
+    if let Some(ret) = extract_return_type(func_node, source, cfg) {
+        // The symbol projection consumes a normalized signature. The source
+        // delimiter is only used when reading and writing the actual annotation.
+        sig.push_str(" -> ");
+        sig.push_str(&ret);
     }
 
     sig
@@ -280,7 +280,7 @@ fn extract_return_type(
         .child_by_field_name(cfg.return_type_field())
         .map(|ret_node| {
             let ret_text = node_text(ret_node, source);
-            ret_text.trim_start_matches("->").trim().to_string()
+            ret_text.trim_start_matches(cfg.return_type_prefix().trim()).trim().to_string()
         })
 }
 
@@ -537,7 +537,7 @@ pub fn get_symbol_component_range_rs(
                 let mut start = ret.start_byte();
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
-                    if child.kind() == "->" {
+                    if child.kind() == sym_cfg.return_type_prefix().trim() {
                         start = child.start_byte();
                         let mut i = start;
                         while i > 0 && (source_bytes[i - 1] == b' ' || source_bytes[i - 1] == b'\t')
@@ -677,6 +677,9 @@ pub fn get_symbol_component_range_rs(
         }
         "body" => {
             if let Some(body) = node.child_by_field_name(sym_cfg.body_field()) {
+                if sym_cfg.body_delimiters.is_some() {
+                    return Ok(Some((body.start_byte(), body.end_byte())));
+                }
                 let mut start = body.start_byte();
                 let mut cursor = body.walk();
                 if let Some(first_stmt) = body
@@ -1289,7 +1292,7 @@ def top_func(a, b=1):
         let cfg = crate::scope::config_for_ext("ts");
         assert_eq!(cfg.symbols.function_node(), "function_declaration");
         assert_eq!(cfg.symbols.class_node(), "class_declaration");
-        assert_eq!(cfg.symbols.parameters_field(), "formal_parameters");
+        assert_eq!(cfg.symbols.parameters_field(), "parameters");
         assert_eq!(cfg.symbols.body_field(), "body");
         assert!(cfg.symbols.method_node().is_some());
         assert_eq!(cfg.symbols.method_node().unwrap(), "method_definition");

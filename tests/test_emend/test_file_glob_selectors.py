@@ -219,6 +219,18 @@ class TestEditFileGlob:
         assert result.count("+def hello() -> int:") == 2
         assert (tmp_path / "c.py").read_text() == "def other() -> str:\n    pass\n"
 
+    def test_component_matching_does_not_select_a_different_overload(self, tmp_path):
+        path = tmp_path / "a.py"
+        path.write_text(
+            "@overload\ndef f(x: int) -> int: ...\n"
+            "@overload\ndef f(x: bytes) -> str: ...\n"
+        )
+        result = CliRunner().invoke(app, [
+            "find", f"{path}::*[returns]", "--matching", "bytes", "-o", "json",
+        ])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == []
+
     def test_returns_filter_edits_a_repeated_path_once(self, tmp_path):
         """Overloads share a path, which selects the first definition."""
         path = tmp_path / "a.py"
@@ -226,12 +238,16 @@ class TestEditFileGlob:
             "@overload\ndef f(x: int) -> str: ...\n"
             "@overload\ndef f(x: bytes) -> str: ...\n"
             "def g() -> str: ...\n"
+            "@overload\ndef h(x: int) -> bool: ...\n"
+            "@overload\ndef h(x: bytes) -> str: ...\n"
         )
         cmd_edit(f"{path}::*[returns]", "int", apply=True, returns_filter=["str"])
         assert path.read_text() == (
             "@overload\ndef f(x: int) -> int: ...\n"
             "@overload\ndef f(x: bytes) -> str: ...\n"
             "def g() -> int: ...\n"
+            "@overload\ndef h(x: int) -> bool: ...\n"
+            "@overload\ndef h(x: bytes) -> str: ...\n"
         )
 
     @pytest.mark.parametrize("returns_filter", [None, ["str"]])
@@ -282,6 +298,16 @@ class TestAddFileGlob:
 # ============================================================================
 # --matching flag
 # ============================================================================
+
+
+def test_typescript_return_annotation_and_parameters_are_distinct(tmp_path):
+    path = tmp_path / "test.ts"
+    path.write_text("function greet(name: string): string { return name; }\n")
+    out = CliRunner().invoke(app, ["find", str(path), "--kind=function", "--output=json"])
+    assert out.exit_code == 0, out.output
+    row, = json.loads(out.stdout)
+    assert row["returns"] == "string"
+    assert row["parameters"] == ["name: string"]
 
 
 class TestMatchingFlag:

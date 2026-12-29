@@ -22,12 +22,11 @@ pub fn is_scoped_expression(query: &str, ext: &str) -> bool {
         if left.is_empty() || left.contains('*') {
             return false;
         }
-        if left.chars().any(char::is_whitespace) {
-            return true;
-        }
         let path = std::path::Path::new(left);
-        return !path.extension().is_some_and(|e| cfg.language.file_extensions.iter().any(|s| e == s.as_str()))
-            && !path.exists();
+        return !path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+            let ext = ext.to_ascii_lowercase();
+            crate::scope::config_for_ext(&ext).language.file_extensions.contains(&ext)
+        }) && !path.exists();
     }
     query.contains('$') || query.contains(char::is_whitespace)
         || pm.literal_patterns.iter().any(|p| p == query)
@@ -467,13 +466,13 @@ impl<'a> SelectorCursor<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    /// Parse `PATH: /[^:\[\s]+/`.
+    /// Paths can have spaces, including in explicit selectors.
     fn parse_path(&mut self) -> Result<String, String> {
         self.skip_ws();
         let start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            if b == b':' || b == b'[' || b.is_ascii_whitespace() {
+            if b == b':' || b == b'[' || b.is_ascii_control() {
                 break;
             }
             self.pos += 1;
@@ -481,7 +480,7 @@ impl<'a> SelectorCursor<'a> {
         if self.pos == start {
             return Err(format!("Expected file path at byte {start} in {:?}", self.src));
         }
-        Ok(self.src[start..self.pos].to_string())
+        Ok(self.src[start..self.pos].trim_end().to_string())
     }
 
     /// Accept Unicode names and primes in declaration selectors.
