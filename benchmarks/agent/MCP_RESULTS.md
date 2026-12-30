@@ -61,6 +61,21 @@ Each infrastructure error superseded the entire pair. Normal failures and budget
 | direct-off | 4 | 3 | 814 → 815 | 450,577 | 8,556,865 → 6,933,741 | 18.97% |
 | low | 2 | 2 | 820 → 817 | 455,013 | 8,683,432 → 7,399,885 | 14.78% |
 
+### Offline replay audit
+
+We [replayed both sides](MCP_PROTOCOL.md#rebuild-and-replay-both-sides) of the eight complete comparisons and seven pilots. Each retained episode counts once in the first row. The second row checks a subset of the same actions on the [reviewed build](MCP_PROTOCOL.md#compare-the-project-fixes-with-the-sampled-version). It adds no model samples.
+
+| Runtime | Episodes | Direct match | Match with Pi checks | Interrupted | Feedback changed |
+|---|---:|---:|---:|---:|---:|
+| Recorded build of each archive | 14,342 | 14,292 | 46 | 2 | 2 |
+| `f410a29` on six arms | 5,130 | 5,112 | 15 | 1 | 2 |
+
+A direct match requires every recorded tool response, the submitted bytes and the reward to agree. For another 46 episodes, we reproduced 45 Pi argument rejections and three replies after the gym stopped. Two calls never reached the MCP because Pi's review service was unavailable. For those sessions we checked the preceding calls, submissions and zero rewards. In two [concurrent editing sessions](#concurrent-edits-in-two-sessions) ordered replay changed intermediate feedback but reproduced the final files and rewards.
+
+On `f410a29` we checked both sides of `release-control` and `release-effort` and the revised sides of `final-low` and `final-off`. The counts in each category agreed with the recorded builds for all six arms. Only the same two concurrent sessions had different feedback.
+
+The [independent grader](MCP_PROTOCOL.md#audit-an-archive) confirmed 14,336 submission grades and 13,177 rejected Lean proposals. Six programming sessions stopped at a budget limit. All six also [failed when graded separately](MCP_PROTOCOL.md#inspect-budget-stops). They remain failures in the reported results.
+
 ## Replication with the proof stop hook
 
 These comparisons use a fresh baseline on `3211595` and the revised harness on `3b1552f`. The latter stops Pi when the verifier accepts the proof or rejects the last proposal. File tasks still allow further edits. Only project search changed between these gym runs and the selected `0905cb3` runtime. The two replication runs reuse the curriculum, with independent sessions for each arm of each run.
@@ -193,7 +208,7 @@ The independent grader confirmed all 1,710 retained outcomes and 1,369 rejected 
 
 ### A deterministic check of the migration failures
 
-On `3b1552f`, `0905cb3` and the reviewed `fb6c7fb` a [control with the correct rewrite templates](MCP_PROTOCOL.md#check-whether-the-tools-can-express-the-migrations) produced the exact reference file and earned the hidden-test reward on all 111 SDK migrations. Each episode used a single `rewrite` followed by `finish`. Each language contributed 24 training tasks and 13 development or test tasks. This establishes that the tools can express the required changes, including reordered and repeated captures under arithmetic operators. Luna had to infer the templates itself.
+On `3b1552f`, `0905cb3`, `fb6c7fb` and `f410a29`, a [control with the correct rewrite templates](MCP_PROTOCOL.md#check-whether-the-tools-can-express-the-migrations) produced the exact reference file and earned the hidden-test reward on all 111 SDK migrations. Each episode used a single `rewrite` followed by `finish`. Each language contributed 24 training tasks and 13 development or test tasks. This establishes that the tools can express the required changes, including reordered and repeated captures under arithmetic operators. Luna had to infer the templates itself.
 
 ## What the specialized tools add
 
@@ -256,9 +271,9 @@ For Python we sent two initial edits and then the ten remaining distinct edits t
 
 ## Offline controls on the selected build
 
-The starting states were identical on all 855 tasks between `3b1552f` and `0905cb3`. The [reset check](MCP_PROTOCOL.md#isolate-the-reasoning-setting) produced the same `initial.jsonl` SHA-256 on each build, `c97284810068652cdf6832f97b11f49980645a9e75b3ec6dda70b4fed04a71f5`.
+The starting states were identical on all 855 tasks on `3b1552f`, `0905cb3` and `f410a29`. The [reset check](MCP_PROTOCOL.md#isolate-the-reasoning-setting) produced the same `initial.jsonl` SHA-256 on each build, `c97284810068652cdf6832f97b11f49980645a9e75b3ec6dda70b4fed04a71f5`.
 
-Within `0905cb3` the [active control check](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning) found identical observations on all 360 complete programs. The assisted policy gained `goals` on the 321 Lean tasks and `rewrite` on the 174 file edits. It also saw repeated-call hints on 112 files, including all 111 SDK migrations. These counts also held on `06766bf`. All 855 Pi system prompts agreed between these two builds. The standalone gym instructions changed to explain `finish`. The `observations.jsonl` hashes were `c782eb151d5a6ee446f3cac5b8c69a66c128daf23e12d03e7fca8c1d7c001858` on `0905cb3` and `4d4217a47de956f84051bd392f5858d21b967112c369ab584ac4ef0f0a542476` on `06766bf`.
+On `0905cb3` and `f410a29` the [active control check](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning) found identical observations on all 360 complete programs. The assisted policy gained `goals` on the 321 Lean tasks and `rewrite` on the 174 file edits. It also saw repeated-call hints on 112 files, including all 111 SDK migrations. The full `observations.jsonl` files matched byte for byte, with SHA-256 `c782eb151d5a6ee446f3cac5b8c69a66c128daf23e12d03e7fca8c1d7c001858`. The earlier `06766bf` had the same counts and all 855 Pi system prompts agreed. Its standalone gym instructions predate the guidance on `finish`, giving SHA-256 `4d4217a47de956f84051bd392f5858d21b967112c369ab584ac4ef0f0a542476`.
 
 On `0905cb3` the [fixture checks](REPRODUCE.md) covered all 855 tasks. They establish that each task has at least one accepted submission.
 
@@ -293,11 +308,11 @@ The termination pilot used a separate sample of 12 training tasks at reasoning o
 
 The offline [migration test](../../tests/test_emend/test_mcp_migrations.py) uses the same selective examples as the agent probes below. Run `make test-mcp` to repeat it without a provider. Each extension appears five times in a multilingual project, with LF, CRLF, CR, mixed endings and no final newline. The tests run real stdio clients for the `agent` and `core` profiles.
 
-On `0905cb3` the checker and directory search missed both Rust calls following a comment in the CR-only file. On `fb6c7fb` and `70b7e44` both profiles found all 190 intended matches across 95 files, using directory and glob scopes. Previews preserved the originals. Applying each rewrite produced the exact expected bytes, including the original line endings. A second application changed nothing. The unified `core` migration also produced those files in one pass. These are deterministic checks of the tools.
+On `0905cb3` the checker and directory search missed both Rust calls following a comment in the CR-only file. On `fb6c7fb`, `70b7e44` and `f410a29` both profiles found all 190 intended matches across 95 files, using directory and glob scopes. Previews preserved the originals. Applying each rewrite produced the exact expected bytes, including the original line endings. A second application changed nothing. The unified `core` migration also produced those files in one pass. These are deterministic checks of the tools.
 
-We then exercised symbol changes across two files in Python, Rust and TypeScript. A comment ending in a lone carriage return could hide a definition or caller during a rename. A file that could not be decoded as UTF-8 could also leave a partial reference index. The [regression tests](../../tests/test_emend/test_mcp_server.py) passed on the `70b7e44` wheel. Symbol search, reference lookup, component replacement and rename agreed on the original bytes, including a non-ASCII comment and mixed line endings. Reference lookup and rename stopped on an unreadable caller, even with a cached partial index. Repairing that file restored both actions. A broken CSS file in the same project did not block them.
+We then exercised symbol changes across two files in Python, Rust and TypeScript. A comment ending in a lone carriage return could hide a definition or caller during a rename. A file that could not be decoded as UTF-8 could also leave a partial reference index. The [regression tests](../../tests/test_emend/test_mcp_server.py) passed on `70b7e44` and `f410a29`. Symbol search, reference lookup, component replacement and rename agreed on the original bytes, including a non-ASCII comment and mixed line endings. Reference lookup and rename stopped on an unreadable caller, even with a cached partial index. Repairing that file restored both actions. A broken CSS file in the same project did not block them.
 
-We also renamed `models` to `entities` through the general MCP profile in three [executable projects](../../tests/test_emend/test_mcp_migrations.py) on `70b7e44`. In each project the preview listed the affected files and left them unchanged. After applying the rename, Python resolved a package export and a dynamic import, TypeScript compiled a re-export and a `.js` import for Node, and Rust compiled module declarations, grouped imports and aliases. All three programs printed the original string `models`.
+We also renamed `models` to `entities` through the general MCP profile in three [executable projects](../../tests/test_emend/test_mcp_migrations.py) on `70b7e44` and `f410a29`. In each project the preview listed the affected files and left them unchanged. After applying the rename, Python resolved a package export and a dynamic import, TypeScript compiled a re-export and a `.js` import for Node, and Rust compiled module declarations, grouped imports and aliases. All three programs printed the original string `models`.
 
 For each bundled extension we asked Luna to make a small two-site edit in a new project, once through the default project tools and once through `--file`. The independent check requires a successful run, the exact expected file contents, no other files and a successful Tree-sitter parse. All 19 extensions have tests for structural search, rewrite, literal edits, undo and lint checks. These probes cover editing behavior. They do not measure semantic correctness in every dialect.
 
@@ -390,6 +405,6 @@ We [repeated all seven checks on the frozen runtime](results/mcp/projects-3b1552
 
 On [the selected build](results/mcp/projects-0905cb3.jsonl) the same seven tasks passed with reasoning off. Luna made 32 calls, none marked as errors, and used 39,675 tokens. Offline replay reproduced all three sets of project checks, including exact file contents, program execution and independent proof verification. The SHA-256 of the selected archive is `5775dfea62e5612c5b5ec399956e31b75df64cafb3eaf9ca5fa998792842f9ca`.
 
-We also [ran those 32 actions against the reviewed runtime](MCP_PROTOCOL.md#compare-the-project-fixes-with-the-sampled-version) at `fb6c7fb` and `70b7e44`. All seven checks passed with the same resulting files, error flags and proof. This uses recorded actions and adds no model samples.
+We also [ran those 32 actions against the reviewed runtime](MCP_PROTOCOL.md#compare-the-project-fixes-with-the-sampled-version) at `fb6c7fb`, `70b7e44` and `f410a29`. All seven checks passed with the same resulting files, error flags and proof. This uses recorded actions and adds no model samples.
 
 For the [Pi quickstart](README.md#one-agent-with-pi), we also ran the proof wrapper directly on `TopologyByExample.MapFibres.finite_of_injective` with the existing proof masked at `0905cb3`. With reasoning off Luna submitted seven proposals in 11 calls and used 14,277 tokens. Independent compilation of the full module with the accepted answer gave only the three standard axioms. The original source digest stayed unchanged. This is a separate demonstration on a practice theorem, excluded from all study scores.
