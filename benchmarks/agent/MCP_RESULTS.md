@@ -61,9 +61,22 @@ The biggest savings came from complete programs. File editing lost six tasks and
 
 Four superseded pairs on three tasks used another 450,577 recorded tokens. Both sides of each affected pair were discarded and rerun. The retained sessions include two stops at the call limit and one at the output limit. Calls marked as errors fell from six to one, while rejected Lean proofs rose from 649 to 720.
 
+The independent grader confirmed all 1,710 retained outcomes and 1,369 rejected proof proposals. The gym reproduced 853 original sessions and 854 revised sessions directly. The three other sessions matched when replay included Pi's argument checks.
+
 ### A deterministic check of the migration failures
 
 At `3b1552f` and `0905cb3` a [control with the correct rewrite templates](MCP_PROTOCOL.md#check-whether-the-tools-can-express-the-migrations) produced the exact reference file and earned the hidden-test reward on all 111 SDK migrations. Each episode used a single `rewrite` followed by `finish`. Each language contributed 24 training tasks and 13 development or test tasks. This establishes that the tools can express the required changes, including reordered and repeated captures under arithmetic operators. Luna had to infer the templates itself.
+
+## Offline controls on the selected build
+
+On `0905cb3` the [fixture checks](REPRODUCE.md) covered all 855 tasks. They establish that each task has at least one accepted submission.
+
+* All 534 programming reference solutions passed. Every unchanged starter failed. We also checked old clients against their old SDK when supplied.
+* Lean checked all 176 public reference proofs, including 56 statements from Topology by Example. Re-extraction reproduced the three pinned project datasets and six signature catalogs byte for byte.
+* All four constructed books compiled. All 142 reference proofs passed separately in their individual exercises. The model-free planner solved all 40 test routes and all 44 test transfers. This is an important limitation on what Luna's success on these tasks implies.
+* The three remaining Lean development tasks have no packaged reference proof. We independently graded the three accepted `direct-low` assisted submissions instead.
+
+One historical solver result differed. On `paths_biconnected` the [earlier control](results/controls.json) records a miss for `exact?`. It succeeded in this run and in ten fresh checks each on `3211595` and `0905cb3`. Plain Lean suggested `BiconnectedSpace.totallyPathDisconnectedSpace`. The original cause is unknown. The historical record is unchanged. This auxiliary solver check is separate from replaying the agents' recorded proofs.
 
 ## Training experiments
 
