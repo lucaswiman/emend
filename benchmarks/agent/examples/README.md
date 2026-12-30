@@ -11,7 +11,7 @@ These eight `emend-rl-v1` traces contain public tool actions from `gpt-6-luna` o
 
 We sampled these calls on `0905cb3` using one worker slot per pair, seed 23, low reasoning and the long limits. The two arms had independent Pi and MCP sessions. We captured the calls with `rl capture`. Git revision `f74d04a` contains the original traces for the `0905cb3` runtime.
 
-These copies use the reviewed runtime at `fb6c7fb`. We reran every recorded action in fresh workers. Only `runtime.implementation` changed, from `54a9d847392891b98aec58e2d3b194e57ba45003a3c67bbe89a27c9dd82adec2` to `be47de4af439b7ddf1834aa4119aad1b3f4ff4cc76e4948654ddbdbe6b41ac89`. The observations, budgets, rewards and submission digests matched. All eight traces replayed on both a wheel and a clean editable install. For each example we also sent an invalid action to `rl serve`, then ran two complete rollouts with a fresh reset before each in the same process. Both produced the full recorded trace.
+These copies use the reviewed runtime at `70b7e44`. We reran every recorded action in fresh workers. Only `runtime.implementation` changed, from `54a9d847392891b98aec58e2d3b194e57ba45003a3c67bbe89a27c9dd82adec2` to `4c8501d8f9b910773a35bd2d71aec1af0aff78e84f70a5cb33b5579c1763985a`. The observations, budgets, rewards and submission digests matched. All eight traces replayed on both a wheel and a clean editable install. For each example we also sent an invalid action to `rl serve`, then ran two complete rollouts with a fresh reset before each in the same process. Both produced the full recorded trace.
 
 For example, to collect a new pair and save its assisted trace, choose a new directory under `$HOME` and run the following commands.
 

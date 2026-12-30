@@ -226,7 +226,15 @@ PY
 
 ## Rebuild and replay both sides
 
-Use Bash, a new output directory, the locked Python dependencies, and the compiler versions in [REPRODUCE.md](REPRODUCE.md). The editable build puts the native extension in each snapshot. Leave the comparison controller in the current checkout. The script below assumes these commits are present in your Git history.
+Use Bash, a new output directory, the locked Python dependencies, and the compiler versions in [REPRODUCE.md](REPRODUCE.md). The editable build puts the native extension in each snapshot. Leave the comparison controller in the current checkout. The snapshots require the individual commits in [PR #302](https://github.com/lucaswiman/emend/pull/302). If a fresh checkout lacks those commits, for example after a squash merge, fetch the PR history into a local ref first. This leaves the working tree and current branch untouched.
+
+```bash
+git fetch --no-tags https://github.com/lucaswiman/emend.git \
+    refs/pull/302/head:refs/benchmarks/emend/mcp-302
+git merge-base --is-ancestor 70b7e44 refs/benchmarks/emend/mcp-302
+```
+
+We checked this fetch in an empty repository and verified that all revisions in the table were reachable. Run the following from the checkout containing the replay controller.
 
 ```bash
 set -euo pipefail
@@ -261,7 +269,7 @@ The compact replay sends actions to a fresh `EmendEnv` and checks feedback, the 
 
 By default a different error string, an interrupted call or any action after termination fails replay. The optional `--pi-client` flag audits differences in client behavior and counts the affected sessions separately.
 
-* Pi can reject a missing or extra field before dispatch. The environment must also reject the action, and the schema and arguments must reproduce the exact Pi error hash. Subsequent actions and final grading are still checked.
+* Pi can reject a missing field, an extra field or an array exceeding the tool’s `maxItems` limit before dispatch. The environment must also reject the action, and the schema and arguments must reproduce the exact Pi error hash. Subsequent actions and final grading are still checked.
 * If the review service was unavailable on the final attempted call, the replay checks the preceding actions, submission and zero reward. It never sends the undelivered call. The summary lists such interrupted sessions separately and excludes them from both exact replay counts and fully reproduced client sessions.
 * Pi can continue talking to the MCP after the last permitted proof. In that case a second fresh MCP worker replays the entire sequence and checks every response. The proof server must refuse further submissions, the original file must remain unchanged, and the session must respect the call limit. The gym stops at its original terminal transition. Later calls still count toward provider usage and cannot earn a reward.
 
@@ -344,16 +352,29 @@ The script checks the implementation and record digests and sends each recorded 
 
 ### Compare the project fixes with the sampled version
 
-We froze sampling at `0905cb3`. A subsequent review changed project matching, rule evaluation, migrations, store cleanup and request ordering. To repeat our offline check of the same seven projects on `fb6c7fb`, use `build_mcp_snapshot` and the `controller` and `archive` paths above. The comparison requires the exact implementation fingerprint you name and prints both identities. Omitting `--compare-build` still requires the build that produced the archive.
+We froze sampling at `0905cb3`. A subsequent review changed project matching, rule evaluation, migrations, store cleanup and request ordering. It also preserved source bytes across mixed line endings and stopped renames and reference queries when a relevant source was unreadable. To repeat our offline check of the same seven projects on `70b7e44`, use `build_mcp_snapshot` and the `controller` and `archive` paths above. The comparison requires the exact implementation fingerprint you name and prints both identities. Omitting `--compare-build` still requires the build that produced the archive.
 
 ```bash
-build_mcp_snapshot fb6c7fb
-review_build=be47de4af439b7ddf1834aa4119aad1b3f4ff4cc76e4948654ddbdbe6b41ac89
+build_mcp_snapshot 70b7e44
+review_build=4c8501d8f9b910773a35bd2d71aec1af0aff78e84f70a5cb33b5579c1763985a
 (
-    cd "$base/fb6c7fb"
+    cd "$base/70b7e44"
     PYTHONPATH="$PWD" .venv-rl/bin/python "$controller" "$archive" --compare-build "$review_build"
 )
 ```
+
+For the gym, compare the same recorded policies against the reviewed build. Keep the controller in the current checkout. The first four comparisons cover the assisted sides of both replications and both studies on the selected revision. The fifth covers the low-reasoning side of `release-effort`.
+
+```bash
+for study in final-low final-off release-control release-effort; do
+    python -m benchmarks.replay_mcp "$d/$study.jsonl.gz" --arm after \
+        --checkout "$base/70b7e44" --compare-build "$review_build" --jobs 3 --pi-client
+done
+python -m benchmarks.replay_mcp "$d/release-effort.jsonl.gz" --arm before \
+    --checkout "$base/70b7e44" --compare-build "$review_build" --jobs 3 --pi-client
+```
+
+To check the raw arm, repeat the last command with `release-control.jsonl.gz`. Expect a nonzero exit for the two [concurrent edits](#concurrent-edits-in-the-original-server). Check the final submissions separately with the outcome check above. Comparing builds tests the recorded actions. A policy given different observations could choose different actions.
 
 ### Check whether the tools can express the migrations
 
