@@ -16,18 +16,23 @@ from emend.pi_sandbox import compiler_box, connection, python_command
 from emend.project_config import LAKEFILES
 
 
-PROOF_PROMPT = """Fill the selected proof using the available Lean tools.
-Inspect goals first. Prefer imported results to re-proving them. Use lookup to
-search imports by fragments of theorem names and constants in their types.
-Use have to establish intermediate typeclass instances.
-Check implicit arguments. Correct errors using the compiler feedback.
-Use ordinary proof terms only. No sorry, admit, native_decide, commands, IO or new axioms."""
+PROOF_PROMPT = """Fill just the selected Lean proof. If a direct proof is apparent, try it now.
+Otherwise use goals if available. Read definitions and work backward from the target.
+Use signatures to check several exact names at once. Use lookup for two concepts
+together, e.g. "IsCompact image". Check the hypotheses before applying a lemma.
+Build a partial proof with refine and ?_ to see what remains. Keep the steps that
+worked. Use have for intermediate facts. Repair the first error. If stuck, change
+strategy instead of guessing new spellings. Try simp_all or grind on small goals.
+For polynomial goals try ring, or nlinarith with sign facts such as sq_nonneg x.
+Use ordinary proofs only. No sorry, admit, native_decide, commands, IO or new axioms."""
 
 
 def proof_instructions(max_calls: int, attempts: int, prompt: str | None = None) -> str:
+    calls = "call" if max_calls == 1 else "calls"
+    proofs = "submission" if attempts == 1 else "submissions"
     return (prompt or PROOF_PROMPT) + (
         "\nUse prove with the entire proof beginning with by. Stop on VERIFIED. "
-        f"Budget is {max_calls} calls including up to {attempts} submissions.")
+        f"Budget is {max_calls} tool {calls} including up to {attempts} {proofs}.")
 
 
 @dataclass(frozen=True)

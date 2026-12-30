@@ -44,6 +44,28 @@ After the first complete `low` run, we planned one more prompt comparison. Many 
 
 For uncertainty estimates, resample whole `(suite, family)` clusters, retaining translations, variants and both sides of each pair. Each of 10,000 draws samples as many clusters as in the original set with replacement. Report the 2.5th and 97.5th percentiles of total percentage savings and task-weighted pass-rate differences. Compute common-success savings only for draws with common successes. Intervals describe variability over these task families. They cannot capture future provider drift or establish equivalence of two policies.
 
+### Improving completion at low reasoning
+
+Use the reviewed assisted build `f410a29` as the control. Freeze each candidate before
+sampling. Use fresh sessions and `--thinking low --jobs 5 --retries 2` throughout.
+Completion takes priority here. Keep the same verification, limits and token accounting.
+
+* The exploratory `rewrite-pilot` on `4b32b26` changes the file prompt.
+  It covers `--split all --suites editing migration --seed 916773` and used
+  known test tasks as well as training tasks. Its result was available before
+  planning the following comparisons.
+* For `proof-pilot` use `--split train --suites practice workbook --per-suite 24 --seed 916981`.
+  This tests compiler explanations, imported lemma suggestions, lookup and a
+  proof prompt together. Advance the combination if it at least matches total
+  training solves and neither suite loses more than one solve. Otherwise inspect
+  training failures before freezing another candidate. Keep all pilot results.
+* Run `completion-low` with `--split all --seed 921437` once on the selected
+  configuration. Count verified tasks across all 855 pairs, then compare tokens
+  and the outcomes on editing, practice, standalone, checkpoints and workbook.
+  Report even a null or negative result. This tests reproducibility on a
+  previously studied distribution. Independent sessions do not make these
+  exercises unseen.
+
 ### Final replication
 
 The RL environment ends a Lean episode as soon as the compiler accepts a proof or the last attempt fails. Older Pi runs could spend another full context on an acknowledgment. For `stop-train` and the final runtime, the new Pi policy stops at this same boundary. It leaves the task statement, tools, proof attempts, checks and reward unchanged. Programming agents can keep editing even after their public tests pass.

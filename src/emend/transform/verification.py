@@ -17,6 +17,7 @@ def verify_component_edit(
     *,
     apply: bool = False,
     timeout: float = 60,
+    explain: bool = False,
 ) -> VerificationResult:
     """Check one exact replacement. Only publish a successful, unchanged snapshot.
 
@@ -46,7 +47,7 @@ def verify_component_edit(
     # may accept custom proof syntax outside the static grammar.
     replacement = encode_like(before, value)
     proposed = before[:start] + replacement + before[end:]
-    candidate = EditCandidate(path, selector, proposed, start, start + len(replacement))
+    candidate = EditCandidate(path, selector, proposed, start, start + len(replacement), explain=explain)
     report = verifier(candidate, timeout)
     publish = apply and report.verified and proposed != before
     if publish:
@@ -59,7 +60,7 @@ def verify_component_edit(
     return replace(report, diff=diff, applied=publish)
 
 
-def initial_proof_state(selector: ExtendedSelector, *, timeout: float = 60) -> dict:
+def initial_proof_state(selector: ExtendedSelector, *, timeout: float = 60, explain: bool = False) -> dict:
     """Elaborate the declaration with the selected proof masked in memory."""
     from emend.language_registry import load_config
 
@@ -68,7 +69,8 @@ def initial_proof_state(selector: ExtendedSelector, *, timeout: float = 60) -> d
     placeholder = load_config(selector.language)["language"].get("proof_placeholder")
     if not placeholder:
         raise ValueError(f"Proof states are unsupported for {selector.language}")
-    result = verify_component_edit(replace(selector, component="proof"), placeholder, timeout=timeout)
+    result = verify_component_edit(replace(selector, component="proof"), placeholder,
+                                   timeout=timeout, explain=explain)
     state = result.details.get("proof_state")
     if state and state["phase"] == "initial":
         return state

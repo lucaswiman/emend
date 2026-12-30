@@ -1,9 +1,10 @@
 """Retrieve signatures from the local Lean environment, without any proof text."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from heapq import nsmallest
 import json
+from math import log, sqrt
 from pathlib import Path
 import subprocess
 
@@ -34,6 +35,38 @@ def library_index(source: Path) -> dict[str, str]:
     return index
 
 
+def related_names(index: dict[str, str], focus: dict, limit: int) -> list[str]:
+    """Suggest theorems whose types share distinctive constants with this goal.
+
+    Match on the compiler's qualified names, never the text of a proof. Weight
+    by inverse document frequency so that shared logical connectives carry
+    little weight. Prefer target overlap and short signatures.
+    """
+    target = {name.casefold() for name in focus["target"]}
+    keys = target | {name.casefold() for name in focus["context"]}
+    counts: Counter[str] = Counter()
+    matches = []
+    for name, text in index.items():
+        # The first word is the declaration's own name.
+        constants = text.split()[1:]
+        shared = keys.intersection(constants)
+        if shared:
+            counts.update(shared)
+            matches.append((name, sorted(shared), len(constants)))
+
+    # A ubiquitous constant such as Eq should never qualify a theorem by
+    # itself. Allow singletons even in a very small import closure.
+    weights = {k: (1 + log(len(index) / count)) ** 2 * (2 if k in target else 1)
+               for k, count in counts.items() if count <= max(1, len(index) // 20)}
+
+    def rank(row):
+        name, shared, size = row
+        return (-sum(weights.get(k, 0) for k in shared) / sqrt(1 + size), len(name), name)
+
+    candidates = (row for row in matches if not weights.keys().isdisjoint(row[1]))
+    return [name for name, _, _ in nsmallest(limit, candidates, key=rank)]
+
+
 def search_library(index: dict[str, str], words: tuple[str, ...], limit=6) -> tuple[list[str], int]:
     """Best-covered terms first, then prefer whole name segments to substrings.
 
@@ -45,10 +78,19 @@ def search_library(index: dict[str, str], words: tuple[str, ...], limit=6) -> tu
 
     phrase = compact("".join(words))
     alternative = len(words) == 1 and phrase and phrase != words[0]
-    best = min(len(words), max(2, (len(words) + 1) // 2))
+    best = (len(words) + 1) // 2
+    # "preimage" alone is not a match for both "image" and "preimage".
+    nested = {word: [other for other in words if word != other and word in other]
+              for word in words}
+
+    def matches(word, text):
+        for other in nested[word]:
+            text = text.replace(other, " ")
+        return word in text
+
     hits = []
     for name, text in index.items():
-        score = sum(word in text for word in words)
+        score = sum(matches(word, text) for word in words)
         if alternative and score == 0 and phrase in compact(name.casefold()):
             score = 1
         if score < best:
@@ -62,7 +104,7 @@ def search_library(index: dict[str, str], words: tuple[str, ...], limit=6) -> tu
         folded = name.casefold()
         segments = folded.replace(".", "_").split("_")
         return (compact(folded) != phrase, -sum(word in segments for word in words),
-                -sum(word in folded for word in words), len(index[name]), len(name), name)
+                -sum(matches(word, folded) for word in words), len(index[name]), len(name), name)
 
     return nsmallest(limit, hits, key=rank), best if hits else 0
 

@@ -535,7 +535,7 @@ def test_rewrite_prompt_preserves_previous_studies_and_whole_program_guidance():
         assert system(program, LONG) == system(program, LONG, presentation="direct")
 
 
-def test_default_proof_prompt_keeps_the_guidance_and_replays_the_brief_pilot():
+def test_proof_guidance_is_shared_by_pi_and_the_gym_without_changing_old_prompts():
     from benchmarks.agent.curriculum import select
     from benchmarks.agent.run import LONG, system
     from emend.pi_lean import proof_instructions
@@ -544,14 +544,25 @@ def test_default_proof_prompt_keeps_the_guidance_and_replays_the_brief_pilot():
     original = system(example, LONG, presentation="direct")
     prompt = system(example, LONG, presentation="brief")
     assert "If a direct proof is apparent" in original
-    assert system(example, LONG) == original
-    assert "Inspect goals first" in proof_instructions(40, 16)
+    assert system(example, LONG, presentation="repair") == original
+    for text in [system(example, LONG), system(example, LONG, gym=True), proof_instructions(40, 16)]:
+        for phrase in ("goals", "signatures", "refine", "lookup", "entire proof", "VERIFIED",
+                       "sorry", "native_decide", "40", "16"):
+            assert phrase in text
+    for suite in ("checkpoints", "standalone"):
+        hard = select(suite=suite, split="test")[0]
+        assert system(hard, LONG) == system(example, LONG)
+    algebra = select(suite="workbook", split="train")[0]
+    assert "nlinarith" in system(algebra, LONG)
+    assert system(algebra, LONG, presentation="repair") == system(algebra, LONG, presentation="direct")
     assert len(prompt) < len(original)
     for phrase in ("40 tool calls", "16 proof submissions", "prove", "VERIFIED", "sorry", "native_decide"):
         assert phrase in prompt
     custom = proof_instructions(11, 3, "Use only exact.")
     assert custom.startswith("Use only exact.")
-    assert "11 calls" in custom and "3 submissions" in custom and "lookup" not in custom
+    assert "11 tool calls" in custom and "3 submissions" in custom and "lookup" not in custom
+    assert "1 tool call including up to 1 submission." in proof_instructions(1, 1)
     for suite, split in [("rlvr", "train"), ("routes", "test")]:
         task = select(suite=suite, split=split)[0]
         assert system(task, LONG, presentation="brief") == system(task, LONG, presentation="direct")
+        assert system(task, LONG) == system(task, LONG, presentation="repair")

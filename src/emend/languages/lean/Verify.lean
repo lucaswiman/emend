@@ -8,9 +8,49 @@ import Lean.Widget.InteractiveGoal
 
 open Lean Elab
 
+-- A predicate's type alone often just says "Prop". Give one layer of its
+-- definition, or its structure fields. Never inspect theorem proof terms.
+private def predicateInfo? (name : Name) : MetaM (Option String) := do
+  let env ← getEnv
+  let some c := env.find? name | return none
+  if c.isTheorem || name == ``And || name == ``Iff || name == ``Not then return none
+  Meta.withLCtx {} #[] <| Meta.forallTelescope c.type fun xs result => do
+    unless result.isProp do return none
+    if isStructure env name then
+      let fields := (getStructureFields env name).toList.map Name.toString
+      if fields.isEmpty then return none
+      return some s!"{name} fields: {String.intercalate ", " fields}"
+    let .defnInfo d := c | return none
+    for x in xs do
+      let binder ← x.fvarId!.getDecl
+      if binder.binderInfo == .default && binder.userName.isAnonymous then return none
+    let lhs ← Meta.ppExpr (mkAppN (mkConst name (c.levelParams.map Level.param)) xs)
+    let rhs ← Meta.ppExpr (d.value.beta xs)
+    let text := s!"{lhs} := {rhs}"
+    return if text.length ≤ 260 then some text else none
+
+private def goalFocus (id : MVarId) (type : Expr) : MetaM Json := id.withContext do
+  let env ← getEnv
+  let publicNames := fun (e : Expr) => e.getUsedConstants.filter fun n =>
+    !n.isInternal && !n.isInternalDetail && !isPrivateName n && !Meta.isInstanceCore env n &&
+      !(env.getProjectionFnInfo? n).any (·.fromClass)
+  let target := publicNames type
+  let mut names := #[]
+  for decl in ← getLCtx do
+    if !decl.isImplementationDetail && (← Meta.isProp decl.type) then
+      names := names ++ publicNames decl.type
+  let context := names.toList.eraseDups
+  let mut definitions := #[]
+  for n in (target.toList ++ context).eraseDups do
+    if definitions.size ≥ 5 then break
+    if let some text ← predicateInfo? n then definitions := definitions.push text
+  return Json.mkObj [("target", toJson (target.map Name.toString)),
+                     ("context", toJson (context.map Name.toString)),
+                     ("definitions", toJson definitions)]
+
 -- Use Lean's own name sanitization and pretty printer. This keeps shadowed
 -- locals distinct and handles notation, instances and multiline types.
-private def goalJson (id : MVarId) : MetaM Json := do
+private def goalJson (id : MVarId) (explain : Bool) : MetaM Json := do
   let g ← Widget.goalToInteractive id
   -- Arrays preserve binder order across Lean's key-sorted JSON objects.
   let locals := g.hyps.toList.flatMap fun h =>
@@ -21,6 +61,12 @@ private def goalJson (id : MVarId) : MetaM Json := do
   -- Preview only a top-level And. Let Lean print each side with the same
   -- sanitized binders as the original goal, without recompiling the file.
   let type := (← instantiateMVars (← id.getType)).consumeMData
+  if explain then
+    -- Context hints must not turn a recoverable elaboration error into a
+    -- failed compiler request (e.g. an unresolved local metavariable).
+    try
+      fields := ("focus", ← goalFocus id type) :: fields
+    catch _ => pure ()
   if type.isAppOfArity ``And 2 then
     let parts ← id.withContext do
       type.getAppArgs.mapM fun arg => do
@@ -108,7 +154,7 @@ private def isTrivia (input : String) (start stop : String.Pos.Raw) (env : Envir
   !state.hasError && state.pos == text.rawEndPos
 
 private def proofState? (cmd : SelectedCommand) (fm : FileMap)
-    (start stop : String.Pos.Raw) (dependsOnSorry : Bool) : IO (Option Json) := do
+    (start stop : String.Pos.Raw) (dependsOnSorry explain : Bool) : IO (Option Json) := do
   let (parsed, tree) := cmd
   let (atPos, phase) ← do
     if let some err := proofError? (Language.toSnapshotTree parsed.elabSnap) fm start stop then
@@ -130,7 +176,7 @@ private def proofState? (cmd : SelectedCommand) (fm : FileMap)
     let gs := if after then ti.goalsAfter else ti.goalsBefore
     if gs.isEmpty then continue
     let ci := { g.ctxInfo with mctx := if after then ti.mctxAfter else ti.mctxBefore }
-    let goals ← ci.runMetaM {} (gs.mapM goalJson)
+    let goals ← ci.runMetaM {} (gs.mapIdxM fun i goal => goalJson goal (explain && i == 0))
     return some (stateJson phase (fm.toPosition r.start) goals)
   -- A term proof need not have a tactic block. Expose its expected type.
   let some (ci, .ofTermInfo ti) := tree.smallestInfo? (fun i =>
@@ -139,7 +185,7 @@ private def proofState? (cmd : SelectedCommand) (fm : FileMap)
     | return none
   let some expected := ti.expectedType? | return none
   let goal ← ci.runMetaM ti.lctx do
-    goalJson (← Meta.mkFreshExprMVar expected).mvarId!
+    goalJson (← Meta.mkFreshExprMVar expected).mvarId! explain
   return some (stateJson phase (fm.toPosition atPos) [goal])
 
 
@@ -149,6 +195,8 @@ private def report (status : String) (fields : List (String × Json) := []) : IO
      ("status", toJson status)] ++ fields).compress
 
 unsafe def main (args : List String) : IO UInt32 := do
+  let explain := args.head? == some "--explain"
+  let args := if explain then args.drop 1 else args
   let startArg :: stopArg :: filename :: path := args | return 2
   let some start := startArg.toNat? | return 2
   let some stop := stopArg.toNat? | return 2
@@ -167,7 +215,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   let selected := commandAt? snap ⟨start⟩
   let stateFields (dependsOnSorry : Bool) : IO (List (String × Json)) := do
     let some cmd := selected | return []
-    let some state ← proofState? cmd ctx.fileMap ⟨start⟩ ⟨stop⟩ dependsOnSorry | return []
+    let some state ← proofState? cmd ctx.fileMap ⟨start⟩ ⟨stop⟩ dependsOnSorry explain | return []
     return [("proof_state", state)]
   if hasErrors then
     report "rejected" (← stateFields false)

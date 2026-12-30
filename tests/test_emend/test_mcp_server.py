@@ -1286,7 +1286,7 @@ def test_paired_goal_retrieval_uses_lean_and_shares_common_premises(monkeypatch)
                     goals=[dict(goal=g, hypotheses=context) for g in goals])
     original = state("B X ∧ C X")
     original["goals"][0]["conjuncts"] = ["B X", "C X"]
-    monkeypatch.setattr(proof, "initial_proof_state", lambda sel: original)
+    monkeypatch.setattr(proof, "initial_proof_state", lambda sel, **kw: original)
     monkeypatch.setattr(proof, "verify_component_edit", lambda *a: pytest.fail("extra compiler call"))
     split = proof.opening_state(None)
     assert [g["case"] for g in split["goals"]] == ["left", "right"]
@@ -1361,6 +1361,65 @@ def test_lean_lookup_spelling_ranking_and_labelled_fallback(monkeypatch):
     assert lookup("Continuous IsCompact image projection projection") == result
     assert "No matching" in lookup("Fake.Name Missing")
     assert "short" in lookup("x" * 201)
+
+
+def test_lookup_distinguishes_overlapping_concepts_and_offers_partial_hits(monkeypatch):
+    from emend.mcp import proof
+
+    library = {"first": "first set.preimage", "second": "second set.image set.preimage",
+               "third": "third unusual"}
+    monkeypatch.setattr(proof, "library_index", lambda p: library)
+    monkeypatch.setattr(proof, "check_names", lambda p, names: " ".join(names))
+    app = proof.proof_server("Task.lean::trial[proof]", [], inspect=True)
+    lookup = app._tool_manager.get_tool("lookup").fn
+    assert lookup("image preimage") == lookup("preimage image") == "second"
+    partial = lookup("unusual absent")
+    assert "1/2" in partial and "third" in partial and "signatures" in partial
+
+
+def test_explained_goals_show_predicates_and_reuse_the_import_index(monkeypatch):
+    from emend.mcp import proof
+
+    focus = dict(target=["T.Closed", "T.Special"], context=["T.Open"],
+                 definitions=["Special s := Open s ∧ Closed s", "Open fields: witness"])
+    goal = dict(goal="Special s", hypotheses={"h": "Open s"}, focus=focus)
+    state = dict(phase="initial", goals=[goal])
+    def inspect_goal(selector, *, explain):
+        assert explain
+        return state
+
+    monkeypatch.setattr(proof, "initial_proof_state", inspect_goal)
+    library = {"unrelated": "unrelated t.specialcase", "direct": "direct t.open t.special",
+               "other": "other t.closed"}
+    index = Mock(return_value=library)
+    monkeypatch.setattr(proof, "library_index", index)
+    monkeypatch.setattr(proof, "check_names", lambda p, names: " ".join(names))
+    app = proof.proof_server("Task.lean::trial[proof]", [], inspect=True)
+    tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    text = tools["goals"]()
+    assert "Special s := Open s ∧ Closed s" in text and "Open fields: witness" in text
+    assert "direct" in text and "unrelated" not in text
+    assert tools["goals"]() == text
+    assert tools["lookup"]("direct") == "direct"
+    index.assert_called_once()
+
+    monkeypatch.setattr(proof, "library_index", Mock(side_effect=subprocess.TimeoutExpired("lean", 40)))
+    app = proof.proof_server("Task.lean::trial[proof]", [], inspect=True)
+    assert "Special s := Open" in app._tool_manager.get_tool("goals").fn()
+
+
+def test_goal_names_also_cover_non_predicate_constants(monkeypatch):
+    from emend.mcp import proof
+
+    focus = dict(target=["Eq", "T.map"], context=[], definitions=[])
+    goal = dict(goal="T.map s = s", hypotheses={}, focus=focus)
+    monkeypatch.setattr(proof, "initial_proof_state", lambda *a, **kw: dict(phase="initial", goals=[goal]))
+    library = {f"eq_{i}": f"eq_{i} eq" for i in range(128)}
+    library["map_id"] = "map_id eq t.map"
+    monkeypatch.setattr(proof, "library_index", lambda path: library)
+    app = proof.proof_server("Task.lean::trial[proof]", [], inspect=True)
+    text = app._tool_manager.get_tool("goals").fn()
+    assert "map_id" in text and "eq_0" not in text and "Definitions" not in text
 
 
 def test_rejected_proof_keeps_full_context_on_demand(tmp_path, monkeypatch):

@@ -563,7 +563,7 @@ def test_example_audit_rejects_duplicate_or_incomplete_sessions():
         audit([dict(rows[0], calls=[["read", False]], mixed_edits=1), *rows[1:]])
 
 
-@pytest.mark.parametrize("presentation", ["direct", "repair"])
+@pytest.mark.parametrize("presentation", ["direct", "repair", "guided"])
 def test_control_export_checks_the_unassisted_prompt(tmp_path, presentation):
     import json
     from benchmarks.agent.curriculum import select, release

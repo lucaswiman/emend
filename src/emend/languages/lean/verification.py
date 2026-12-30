@@ -14,11 +14,18 @@ from emend.project_config import LAKEFILES, PROJECT_MARKERS, find_project_root
 from emend.language_plugins import EditCandidate, VerificationError, VerificationResult
 
 
+class _Focus(msgspec.Struct):
+    target: list[str]
+    context: list[str]
+    definitions: list[str]
+
+
 class _Goal(msgspec.Struct):
     goal: str
     locals: list[tuple[str, str, str | None]]
     case: str | None
     conjuncts: tuple[str, str] | None = None
+    focus: _Focus | None = None
 
 
 class _State(msgspec.Struct):
@@ -62,6 +69,8 @@ def _proof_state(state: _State) -> dict:
         if len(hyps) != len(g.locals) or not g.goal:
             raise VerificationError("Invalid Lean goal or duplicate hypothesis")
         goal: dict = {"hypotheses": hyps, "goal": g.goal}
+        if g.focus is not None:
+            goal["focus"] = msgspec.to_builtins(g.focus)
         if g.conjuncts:
             goal["conjuncts"] = list(g.conjuncts)
         if g.case:
@@ -162,8 +171,10 @@ def verify_proof(candidate: EditCandidate, timeout: float) -> VerificationResult
     # Lean positions and the static syntax tree both use UTF-8 byte offsets.
     start = len(prefix) + len(value) - len(value.lstrip())
     end = len(prefix) + len(value.rstrip())
-    command.extend(["--run", str(Path(__file__).with_name("Verify.lean")),
-                    str(start), str(end), str(candidate.path.relative_to(root)), *parts])
+    command.extend(["--run", str(Path(__file__).with_name("Verify.lean"))])
+    if candidate.explain:
+        command.append("--explain")
+    command.extend([str(start), str(end), str(candidate.path.relative_to(root)), *parts])
     report, diagnostics = _result(*_run(command, root, source, timeout), selector.file_path)
 
     origin = {"line": prefix.count(b"\n") + 1, "column": len(prefix.rsplit(b"\n", 1)[-1].decode())}

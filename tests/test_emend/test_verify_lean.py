@@ -304,6 +304,29 @@ def test_verifier_failure_shows_compiler_output_despite_toolchain_warning():
         _result(1, b"compile failure", b"unrelated warning", "Task.lean")
 
 
+def test_explained_goal_uses_declaration_types_and_keeps_proofs_masked(demo, lean):
+    from emend.transform import initial_proof_state, verify_component_edit
+
+    demo.write_text("""def Unchanged (n : Nat) : Prop := n + 0 = n
+structure Accepted (n : Nat) : Prop where
+  ok : Unchanged n
+theorem trial (n : Nat) (h : Accepted n) : Unchanged n := by exact h.ok
+""")
+    target = parse_extended_selector(f"{demo}::trial[proof]")
+    plain = initial_proof_state(target)
+    assert "focus" not in plain["goals"][0]
+    explained = initial_proof_state(target, explain=True)
+    focus = explained["goals"][0].pop("focus")
+    assert plain == explained
+    assert "Unchanged" in focus["target"] and "Accepted" in focus["context"]
+    assert any("n + 0 = n" in item for item in focus["definitions"])
+    assert any("Accepted" in item and "ok" in item for item in focus["definitions"])
+    assert "h.ok" not in str(focus)
+    attempt = verify_component_edit(target, "by skip", explain=True)
+    assert not attempt.verified
+    assert attempt.details["proof_state"]["goals"][0]["focus"] == focus
+
+
 def test_initial_state_exposes_only_outer_conjuncts_in_the_local_context(demo, lean):
     from emend.transform import initial_proof_state
     selector = parse_extended_selector(f"{demo}::t[proof]")
