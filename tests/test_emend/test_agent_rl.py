@@ -410,6 +410,25 @@ def test_core_task_lock_and_trace_validation(simulated):
         replay(record)
 
 
+def test_comparison_replay_checks_each_observation_and_the_submission(simulated):
+    from benchmarks.agent.curriculum import digest, select
+    from benchmarks.agent.run import LONG
+    from benchmarks.replay_mcp import play
+
+    task = select(language="python", suite="migration")[0]
+    row = dict(verified=True, submission="answer", actions=[
+        dict(name="write", arguments={"source": "answer"}, error=False, feedback=digest("answer")),
+    ])
+    play(task, row, 5, LONG, {"example": "pinned"})
+    with pytest.raises(ValueError, match="runtime"):
+        play(task, row, 5, LONG, {})
+    with pytest.raises(ValueError, match="submission"):
+        play(task, dict(row, submission="incorrect"), 5, LONG, {"example": "pinned"})
+    row["actions"][0]["feedback"] = digest("altered")
+    with pytest.raises(ValueError, match="feedback at call 1"):
+        play(task, row, 5, LONG, {"example": "pinned"})
+
+
 @pytest.mark.parametrize("lang", ["rust", "typescript", "python"])
 def test_first_observation_contains_only_public_editable_source_and_optional_hints(simulated, lang):
     from benchmarks.agent.curriculum import select

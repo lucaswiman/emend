@@ -24,6 +24,17 @@ sys.exit(run.main())
 """
 
 
+def choose(splits, seed, languages=None, per_suite=None):
+    """Optionally sample a fixed number per split, language and suite before pairing."""
+    groups = defaultdict(list)
+    for split in splits:
+        for task in select(split=split):
+            if not languages or task.language in languages:
+                groups[split, task.language, task.suite].append(task)
+    return [t for values in groups.values()
+            for t in sorted(values, key=lambda t: digest([seed, "sample", t.id]))[:per_suite]]
+
+
 def schedule(tasks, seed):
     """Balanced order in each stratum, stable across input order and Python versions."""
     groups = defaultdict(list)
@@ -89,6 +100,8 @@ def main():
         parser.add_argument("--" + arm, type=Path, required=True, help="Checkout with built extension in src/emend")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--split", choices=["train", "dev", "test", "all"], default="dev")
+    parser.add_argument("--languages", nargs="+", choices=["lean", "python", "rust", "typescript"])
+    parser.add_argument("--per-suite", type=int, help="Sample this many tasks per split, language and suite")
     parser.add_argument("--thinking", default="low", choices=["low", "off", "minimal", "medium", "high"])
     parser.add_argument("--model", default="gpt-6-luna")
     parser.add_argument("--jobs", type=int, default=2)
@@ -97,16 +110,18 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--limit", type=int, help="Run only this prefix of the fixed schedule")
     args = parser.parse_args()
-    if args.jobs < 1 or args.retries < 0 or (args.limit is not None and args.limit < 1):
-        parser.error("Jobs and limit must be positive, retries nonnegative")
+    if args.retries < 0 or any(n is not None and n < 1 for n in (args.jobs, args.limit, args.per_suite)):
+        parser.error("Jobs and sample sizes must be positive, retries nonnegative")
     versions = {a: getattr(args, a).resolve(strict=True) for a in ARMS}
     observer = versions["after"] / "src/emend/pi.py"
     splits = ("train", "dev", "test") if args.split == "all" else (args.split,)
-    plan = schedule([t for split in splits for t in select(split=split)], args.seed)
+    plan = schedule(choose(splits, args.seed, args.languages, args.per_suite), args.seed)
     protocol = dict(schedule=plan, seed=args.seed, model=args.model, thinking=args.thinking,
                     jobs=args.jobs, release=release(), budget=LONG,
                     observer=sha256(observer.read_bytes()).hexdigest(),
                     implementations={a: identity(p) for a, p in versions.items()})
+    if args.languages or args.per_suite:
+        protocol["selection"] = dict(languages=args.languages, per_suite=args.per_suite)
     root = args.out.resolve()
     manifest = root / "protocol.json"
     if args.resume:

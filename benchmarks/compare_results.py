@@ -9,10 +9,10 @@ from pathlib import Path
 import random
 from statistics import median
 
-from benchmarks.agent.curriculum import digest, index_for, release, select
+from benchmarks.agent.curriculum import digest, index_for, release
 from benchmarks.agent.public_data import canonical
 from benchmarks.agent.run import LONG, sha, system, task_prompt
-from benchmarks.compare_mcp import ARMS, schedule
+from benchmarks.compare_mcp import ARMS, choose, schedule
 
 TOKENS = ("input", "cache_read", "cache_write", "output")
 METRICS = (*TOKENS, "reasoning", "total_tokens", "turns", "reported_turns", "provider_levels",
@@ -137,6 +137,9 @@ def read_trial(path, task, arm, header):
                   model=header["model"], thinking=header["thinking"])
     if "prompt_hash" in row:
         fields["prompt_hash"] = sha(task_prompt(task, "emend"))
+    presentation = "inline" if "prompt_hash" in row else "read"
+    if header.setdefault("presentation", {}).setdefault(arm, presentation) != presentation:
+        raise ValueError(f"Changed starter presentation in {arm}")
     if any(row.get(k) != v for k, v in fields.items()):
         raise ValueError(f"Task, model or prompt changed for {task.id} {arm}")
 
@@ -175,7 +178,7 @@ def read_trial(path, task, arm, header):
 def _inputs(header):
     if release() != header["release"] or header["budget"] != LONG:
         raise ValueError("Different curriculum or budget")
-    tasks = {t.id: t for split in header["splits"] for t in select(split=split)}
+    tasks = {t.id: t for t in choose(header["splits"], header["seed"], **header.get("selection", {}))}
     plan = schedule(tasks.values(), header["seed"])
     if digest(plan) != header["schedule_hash"]:
         raise ValueError("Different task assignment")

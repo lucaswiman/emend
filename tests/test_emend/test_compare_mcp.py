@@ -28,6 +28,18 @@ def test_order_is_balanced_per_split_language_and_suite():
         schedule([tasks[0], tasks[0]], 9)
 
 
+def test_starter_pilot_samples_before_balancing_and_never_crosses_splits():
+    from benchmarks.compare_mcp import choose
+
+    kwargs = dict(splits=["train"], languages=["python", "rust", "typescript"], per_suite=3)
+    first = choose(seed=38, **kwargs)
+    assert first == choose(seed=38, **kwargs)
+    assert first != choose(seed=39, **kwargs)
+    assert all(t.split == "train" and t.language != "lean" for t in first)
+    counts = Counter((t.language, t.suite) for t in first)
+    assert len(counts) == 11 and set(counts.values()) == {3}
+
+
 def test_retry_only_whole_infrastructure_pairs(tmp_path):
     from benchmarks.compare_mcp import run_pair
     order = ["after", "before"]
