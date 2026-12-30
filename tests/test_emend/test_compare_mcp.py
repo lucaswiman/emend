@@ -272,3 +272,42 @@ def test_client_preflight_never_skips_later_feedback_or_grading(monkeypatch):
     later["feedback"] = digest("Different")
     with pytest.raises(ValueError, match="call 2"):
         replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
+
+
+def test_live_examples_cover_every_extension_and_require_actual_edits():
+    from emend.language_registry import get_all_languages, get_extensions
+    from emend.emend_core import validate_syntax
+    from benchmarks.mcp_examples import cases, passed
+
+    cases_by_id = list(cases())
+    expected = {(scope, "sample." + ext) for scope in ("file", "project")
+                for lang in get_all_languages() for ext in get_extensions(lang)}
+    assert {(c.scope, c.name) for c in cases_by_id} == expected
+    assert len(cases_by_id) == len(expected)
+    for case in cases_by_id:
+        assert case.source != case.expected
+        assert case.name in case.prompt
+        ext = case.name.split(".")[-1]
+        assert validate_syntax(case.source, ext, fragment=False)
+        result = dict(status="ok", source=case.expected, files=[case.name])
+        assert passed(case, result)
+        assert not passed(case, dict(result, source=case.source))
+        assert not passed(case, dict(result, source=case.expected.rstrip()))
+        assert not passed(case, dict(result, files=[case.name, "extra.py"]))
+        assert not passed(case, dict(result, status="timeout"))
+
+
+def test_example_audit_rejects_duplicate_or_incomplete_sessions():
+    from benchmarks.mcp_examples import cases, audit
+
+    rows = [dict(_observed(str(i), 120, True), scope=c.scope, name=c.name, source=c.expected, files=[c.name])
+            for i, c in enumerate(cases())]
+    assert audit(rows)
+    with pytest.raises(ValueError):
+        audit(rows[:-1])
+    with pytest.raises(ValueError):
+        audit([dict(rows[0], session=rows[1]["session"]), *rows[1:]])
+    with pytest.raises(ValueError):
+        audit([dict(rows[0], reported_turns=0), *rows[1:]])
+    with pytest.raises(ValueError, match="session"):
+        audit([dict(rows[0], session=""), *rows[1:]])
