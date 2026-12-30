@@ -261,6 +261,10 @@ def report(header, tasks, rows, excluded):
         for name in (task.language, task.split, f"{task.language}/{task.suite}",
                      f"{task.split}/{task.language}", f"{task.split}/{task.language}/{task.suite}"):
             groups[name].append(pair)
+        if task.language != "lean":
+            groups["programs"].append(pair)
+            whole_program = json.loads(task.files["public.json"]).get("kind") == "stdio"
+            groups["stdio" if whole_program else "file"].append(pair)
     summaries = {k: summarize(v) for k, v in sorted(groups.items())}
     for name, pairs in groups.items():
         if "/" not in name:

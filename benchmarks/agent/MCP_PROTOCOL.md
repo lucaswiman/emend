@@ -39,6 +39,12 @@ After the first complete `low` run, we planned one more prompt comparison. Many 
 
 For uncertainty estimates, resample whole `(suite, family)` clusters, retaining translations, variants and both sides of each pair. Each of 10,000 draws samples as many clusters as in the original set with replacement. Report the 2.5th and 97.5th percentiles of total percentage savings and task-weighted pass-rate differences. Compute common-success savings only for draws with common successes. Intervals describe variability over these task families. They cannot capture future provider drift or establish equivalence of two policies.
 
+### Final replication
+
+Run `final-off` once on all 855 tasks with `3211595` at low reasoning against the finished runtime with reasoning off. Use `--seed 622901 --split all --thinking low --after-thinking off --jobs 5 --retries 2`. Choose the prompt by the training rule above, freeze the implementation and record its Git revision before sampling. Keep this run separate from `direct-off`. The primary measures remain total tokens across all pairs and verified count, with common successes as a sensitivity check. This is a replication on a known task set. The first complete result and portions of the direct runs were available when planning it.
+
+The report also separates programming tasks (`programs`) by public fixture type. `stdio` is whole-program submission and `file` is the remaining file editing tasks. Inspect both when comparing raw and assisted agents, since only the latter group of programming tasks exposes different tools in that comparison.
+
 ## Audit an archive
 
 From the repository root, use the [pinned build and toolchain](REPRODUCE.md). Summary, metering and session checks run without model access. Regrading needs the pinned compilers. Never run untrusted checkout code on the host.

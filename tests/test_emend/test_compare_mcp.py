@@ -126,12 +126,18 @@ def test_reports_keep_retry_costs_and_check_session_isolation_across_studies():
     from benchmarks.compare_results import report, session_count
 
     header = dict(model="m", thinking="low", release="r")
-    tasks = {"i": SimpleNamespace(id="i", suite="migration", language="rust", family="f", split="test")}
+    tasks = {"i": SimpleNamespace(id="i", suite="migration", language="rust", family="f",
+                                  split="test", files={"public.json": "{}"})}
     active = dict(id="i", before=_observed("a", 40, True), after=_observed("b", 30, True))
     retry = dict(id="i", before=_observed("x", 11, False, "error"), after=_observed("y", 28, False))
     study = header, tasks, [active], [retry]
     result = report(*study)
     assert result["groups"]["test/rust"]["savings_pct"] == 25
+    assert result["groups"]["programs"] == result["groups"]["file"] == result["groups"]["rust"]
+    tasks["i"].files["public.json"] = '{"kind":"stdio"}'
+    second = report(*study)
+    assert "file" not in second["groups"]
+    assert second["groups"]["stdio"] == result["groups"]["programs"]
     assert result["groups"]["rust"]["ci95"]["common_savings_pct"] == [25, 25]
     assert result["discarded_tokens"] == {"before": 11, "after": 28}
     assert session_count([study]) == 4
