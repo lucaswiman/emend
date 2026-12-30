@@ -1,0 +1,400 @@
+# Original small exercises based on Multi-SWE-RL training issues. The digest
+# identifies the upstream JSON line excluding the newline. Only bodies are
+# editable. Each first pair of test cases gives interactive feedback.
+BurntSushi__ripgrep-2151:
+  sha256: 594f7ab995756c9dad8340f8242c1da817bfbdf57bcf0a08c2a2d0ced08632b4
+  language: rust
+  level: 3
+  prompt: >-
+    The caller supplied a larger buffer than the match range. Input is lo,hi:text
+    with valid byte offsets into nonempty ASCII text. Replace every non-overlapping
+    occurrence of ab wholly inside [lo, hi) by X. Return the entire resulting text.
+  starter: |
+    let (_, text) = input.split_once(':').unwrap();
+    text.replace("ab", "X")
+  solution: |
+    let (range, text) = input.split_once(':').unwrap();
+    let (lo, hi) = range.split_once(',').unwrap();
+    let lo: usize = lo.parse().unwrap();
+    let hi: usize = hi.parse().unwrap();
+    format!("{}{}{}", &text[..lo], text[lo..hi].replace("ab", "X"), &text[hi..])
+  cases:
+    - ["0,2:abab", "Xab"]
+    - ["2,6:abxaby", "abxXy"]
+    - ["1,3:abab", "abab"]
+    - ["0,0:ab", "ab"]
+    - ["0,6:ababab", "XXX"]
+    - ["0,3:aab", "aX"]
+    - ["0,2:aab", "aab"]
+    - ["2,4:ababab", "abXab"]
+    - ["1,6:xababa", "xXXa"]
+    - ["2,7:x:ab:ab", "x:X:X"]
+    - ["4,4:xxxx", "xxxx"]
+
+BurntSushi__ripgrep-818:
+  sha256: ec1574887a80c014d656b64c550fdf91b418e8b06801030c6bcb1d8551fec676
+  language: rust
+  level: 3
+  prompt: >-
+    Report the first ! match as line:column:offset. Line and column start at
+    one. Offset starts at zero. Measure both column and offset in UTF-8 bytes.
+    Only LF begins a new line. Return none if there is no match.
+  starter: |
+    let Some(i) = input.find('!') else { return "none".into() };
+    format!("1:{}:{}", i + 1, i)
+  solution: |
+    let Some(i) = input.find('!') else { return "none".into() };
+    let before = &input[..i];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap().len() + 1;
+    format!("{line}:{column}:{i}")
+  cases:
+    - ["abc!", "1:4:3"]
+    - ["å\nhi!", "2:3:5"]
+    - ["!", "1:1:0"]
+    - ["", "none"]
+    - ["a\n\n!", "3:1:3"]
+    - ["🚀!", "1:5:4"]
+    - ["\r\n界!", "2:4:5"]
+    - ["a!b!c", "1:2:1"]
+    - ["\n!\n!", "2:1:1"]
+    - ["a\rb!", "1:4:3"]
+    - ["no match\n", "none"]
+
+sharkdp__bat-2782:
+  sha256: d98d59563d80a71da1bbbc8a00bda704453afc865c768204dd5be25f91ac70ca
+  language: rust
+  level: 2
+  prompt: >-
+    Normalize a single hex color to lowercase #rrggbb before rendering.
+    Accept #rgb by doubling each digit. Accept exactly three or six ASCII
+    hex digits after a single #. Return invalid for any other input.
+  starter: |
+    if input.starts_with('#') && input.len() == 7 {
+        input.to_lowercase()
+    } else {
+        "invalid".into()
+    }
+  solution: |
+    let Some(rgb) = input.strip_prefix('#') else { return "invalid".into() };
+    if !rgb.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return "invalid".into();
+    }
+    let rgb = rgb.to_ascii_lowercase();
+    match rgb.len() {
+        3 => format!("#{}", rgb.chars().flat_map(|c| [c, c]).collect::<String>()),
+        6 => format!("#{rgb}"),
+        _ => "invalid".into(),
+    }
+  cases:
+    - ["#3aF", "#33aaff"]
+    - ["#CAFEB0", "#cafeb0"]
+    - ["123", "invalid"]
+    - ["#xyz123", "invalid"]
+    - ["#000", "#000000"]
+    - ["#fffF", "invalid"]
+    - ["#fffffff", "invalid"]
+    - ["#éa", "invalid"]
+    - ["", "invalid"]
+    - ["##abcde", "invalid"]
+    - ["#101a12", "#101a12"]
+
+sharkdp__bat-2660:
+  sha256: 523ac8f743b096b0498991c7832aa081d222ff1d6e08c4f72d1d052b024e961f
+  language: rust
+  level: 2
+  prompt: >-
+    Flags from the config and the command line are concatenated with whitespace.
+    Return the last applicable paging mode, default auto. -P or -pp sets never.
+    --paging=auto, --paging=always and --paging=never set their respective mode.
+    Ignore all other tokens.
+  starter: |
+    if input.contains("-pp") { return "never".into() }
+    input.split_whitespace().find_map(|s| s.strip_prefix("--paging="))
+        .unwrap_or("auto").into()
+  solution: |
+    input.split_whitespace().rev().find_map(|s| match s {
+        "-P" | "-pp" | "--paging=never" => Some("never"),
+        "--paging=always" => Some("always"),
+        "--paging=auto" => Some("auto"),
+        _ => None,
+    }).unwrap_or("auto").into()
+  cases:
+    - ["-pp --paging=always", "always"]
+    - ["--paging=always -P", "never"]
+    - ["-p", "auto"]
+    - ["", "auto"]
+    - ["--paging=always --paging=never", "never"]
+    - ["--paging=x", "auto"]
+    - ["-P\t--paging=auto", "auto"]
+    - ["a-pp", "auto"]
+    - ["--paging=always -pp --other", "never"]
+    - ["--paging=never --paging=auto --paging=always -p", "always"]
+
+rust-lang__mdBook-589:
+  sha256: 0f30b2bb4ba566b292ca90aa37bd993372e8b1da93fc620db8a27cd835fa1259
+  language: rust
+  level: 3
+  prompt: >-
+    Render relative Markdown links. Replace an exact lowercase .md suffix on
+    the path with .html. Preserve the query and fragment verbatim. The path ends
+    at the first ? or # and is relative if it neither starts with / nor contains
+    a colon. All inputs are nonempty. Return every other link unchanged.
+  starter: |
+    input.replace(".md", ".html")
+  solution: |
+    let split = input.find(['?', '#']).unwrap_or(input.len());
+    let (path, suffix) = input.split_at(split);
+    if !path.starts_with('/') && !path.contains(':') {
+        if let Some(stem) = path.strip_suffix(".md") {
+            return format!("{stem}.html{suffix}");
+        }
+    }
+    input.into()
+  cases:
+    - ["../intro.md#one", "../intro.html#one"]
+    - ["https://example.org/a.md", "https://example.org/a.md"]
+    - ["/chapter.md", "/chapter.md"]
+    - ["a.md?x=.md#b", "a.html?x=.md#b"]
+    - ["//host/a.md", "//host/a.md"]
+    - ["dir.md/a.md", "dir.md/a.html"]
+    - ["a.MD", "a.MD"]
+    - ["a.mdx", "a.mdx"]
+    - ["#path.md", "#path.md"]
+    - ["a.md#z?u.md", "a.html#z?u.md"]
+    - ["x.md?key=a:b", "x.html?key=a:b"]
+
+tokio-rs__bytes-469:
+  sha256: 99fb56a14bbfde105fdc5e46ec3ee2cabc9d17f87aaaf892c2f5835ebe9d58c3
+  language: rust
+  level: 1
+  prompt: >-
+    Split a buffer without panicking for a large index. Input is a nonnegative
+    usize followed by a colon and an ASCII string. Return left|right, where
+    left contains at most the requested number of bytes and right contains
+    the rest. The input string may contain colons.
+  starter: |
+    let (n, text) = input.split_once(':').unwrap();
+    let (a, b) = text.split_at(n.parse().unwrap());
+    format!("{a}|{b}")
+  solution: |
+    let (n, text) = input.split_once(':').unwrap();
+    let (a, b) = text.split_at(n.parse::<usize>().unwrap().min(text.len()));
+    format!("{a}|{b}")
+  cases:
+    - ["3:abcd", "abc|d"]
+    - ["5:abc", "abc|"]
+    - ["0:abc", "|abc"]
+    - ["1:", "|"]
+    - ["0:", "|"]
+    - ["3:abc", "abc|"]
+    - ["7:a:b:c", "a:b:c|"]
+    - ["2:a:b", "a:|b"]
+    - ["100000:Z", "Z|"]
+    - ["1:1234", "1|234"]
+
+colinhacks__zod-3178:
+  sha256: 835283f66908678e42518d44e6632e69107a10968ddcde0857f1f18b3e1d54aa
+  language: typescript
+  level: 1
+  prompt: >-
+    Parse a JSON object. The message and fallback fields are strings,
+    null or absent. Return the JSON-encoded string for the first non-null
+    value of message, fallback and "invalid", in that order. Keep empty strings.
+  starter: |
+    const {message, fallback} = JSON.parse(input);
+    return JSON.stringify(message || fallback || "invalid");
+  solution: |
+    const {message, fallback} = JSON.parse(input);
+    return JSON.stringify(message ?? fallback ?? "invalid");
+  cases:
+    - ['{"message":"","fallback":"oops"}', '""']
+    - ['{"fallback":"bad"}', '"bad"']
+    - ['{}', '"invalid"']
+    - ['{"message":"error"}', '"error"']
+    - ['{"message":null,"fallback":""}', '""']
+    - ['{"fallback":null}', '"invalid"']
+    - ['{"message":"0"}', '"0"']
+    - ['{"message":" ","fallback":null}', '" "']
+    - ['{"message":null,"fallback":"0"}', '"0"']
+    - ['{"message":"x","fallback":"y"}', '"x"']
+
+colinhacks__zod-2989:
+  sha256: ebad1fcb1b5b334c194d7b48b3b04dc08c1bb628d676ca006efd4a17ab2bdf3e
+  language: typescript
+  level: 1
+  prompt: >-
+    Convert an input string to true, false or invalid (all strings).
+    Only 1, t, T, TRUE, true, True map to true. Only 0, f, F, FALSE,
+    false, False map to false. Reject all other spellings and whitespace.
+  starter: |
+    return String(Boolean(input));
+  solution: |
+    if (["1", "t", "T", "TRUE", "true", "True"].includes(input)) return "true";
+    if (["0", "f", "F", "FALSE", "false", "False"].includes(input)) return "false";
+    return "invalid";
+  cases:
+    - ["false", "false"]
+    - ["T", "true"]
+    - ["FALSE", "false"]
+    - ["TRUE", "true"]
+    - ["1", "true"]
+    - ["0", "false"]
+    - ["", "invalid"]
+    - ["False", "false"]
+    - ["True", "true"]
+    - ["t", "true"]
+    - ["f", "false"]
+    - ["F", "false"]
+    - ["true", "true"]
+    - ["fAlse", "invalid"]
+    - [" t", "invalid"]
+    - ["no", "invalid"]
+
+reduxjs__redux-1818:
+  sha256: 69ef7a93ebec5e1988b90c12c512714c97931a572536cb705cb682a394edbae5
+  language: typescript
+  level: 2
+  prompt: >-
+    The JSON input is [known, history]. Known is a list of reducer names.
+    History is a list of lists of state keys, one list per update. Each
+    unknown key should cause a warning only the first time it appears.
+    Return a compact JSON array of warned keys in order of first appearance.
+    Reset the warning history for each call to run.
+  starter: |
+    const [known, history]: [string[], string[][]] = JSON.parse(input);
+    return JSON.stringify(history.flat().filter(k => !known.includes(k)));
+  solution: |
+    const [known, history]: [string[], string[][]] = JSON.parse(input);
+    const seen = new Set(known);
+    const result: string[] = [];
+    for (const keys of history) for (const key of keys) {
+        if (!seen.has(key)) result.push(key);
+        seen.add(key);
+    }
+    return JSON.stringify(result);
+  cases:
+    - ['[["id"],[["id","x"],["x","y"]]]', '["x","y"]']
+    - ['[[],[]]', '[]']
+    - ['[["k"],[["k","k"]]]', '[]']
+    - ['[[],[["x"],[],["x"]]]', '["x"]']
+    - ['[[],[["__proto__","constructor","constructor"]]]', '["__proto__","constructor"]']
+    - ['[["t"],[["T","t","T","a"]]]', '["T","a"]']
+    - ['[["x"],[["y","z","x"],["z","w"]]]', '["y","z","w"]']
+    - ['[[],[["",""]]]', '[""]']
+    - ['[["q","z"],[[],["q"],["z","r"]]]', '["r"]']
+    - ['[[],[["9","2","0","9"]]]', '["9","2","0"]']
+
+remix-run__react-router-10612:
+  sha256: 3259f24c759d1bf80f5027e7931f73fd252c0d4dec956cbb9f49c28d10df1042
+  language: typescript
+  level: 2
+  prompt: >-
+    Input is JSON [path, params]. Replace whole path segments starting
+    with : by the matching parameter. Every named parameter exists
+    and is a string or number. Keep zero, empty segments, literal
+    segments and slash positions. Return the path without URL encoding.
+  starter: |
+    const [path, params]: [string, Record<string, string | number>] = JSON.parse(input);
+    return path.split("/").map(part =>
+        part.startsWith(":") ? params[part.slice(1)] || "" : part
+    ).join("/");
+  solution: |
+    const [path, params]: [string, Record<string, string | number>] = JSON.parse(input);
+    return path.split("/").map(part =>
+        part.startsWith(":") ? String(params[part.slice(1)]) : part
+    ).join("/");
+  cases:
+    - ['["/course/:n",{"n":0}]', "/course/0"]
+    - ['["/a/:id/",{"id":"b"}]', "/a/b/"]
+    - ['["/x/:v/:n",{"n":0,"v":3}]', "/x/3/0"]
+    - ['["/:a/:a",{"a":0}]', "/0/0"]
+    - ['["/u/:x",{"x":-8}]', "/u/-8"]
+    - ['["/a/:id/:next",{"id":"","next":"0"}]', "/a//0"]
+    - ['["//:my-id",{"my-id":0}]', "//0"]
+    - ['["/",{}]', "/"]
+    - ['["/literal:a",{"a":0}]', "/literal:a"]
+    - ['["/:a/:ab",{"a":"x","ab":"y"}]', "/x/y"]
+
+remix-run__react-router-7953:
+  sha256: e0585b7e3a7134e39b12aee5a663765fbcfeae93f54057969f79744e1597e24c
+  language: typescript
+  level: 2
+  prompt: >-
+    Parse a JSON triple [pathname, search, hash] of strings. Keep the
+    nonempty pathname unchanged. Append search with a leading ? and hash
+    with a leading #, adding a marker only if absent. Omit each component
+    when it is empty or consists of its marker alone. Preserve other content.
+  starter: |
+    const [path, query, fragment] = JSON.parse(input);
+    return path + query + fragment;
+  solution: |
+    const [path, query, fragment]: string[] = JSON.parse(input);
+    const part = (s: string, prefix: string) =>
+        s === "" || s === prefix ? "" : s.startsWith(prefix) ? s : prefix + s;
+    return path + part(query, "?") + part(fragment, "#");
+  cases:
+    - ['["/a","x=1","n"]', "/a?x=1#n"]
+    - ['["/a","?x=1","#n"]', "/a?x=1#n"]
+    - ['["/","?","#"]', "/"]
+    - ['["/b/","","f"]', "/b/#f"]
+    - ['["/b","s",""]', "/b?s"]
+    - ['["/c","?q","#"]', "/c?q"]
+    - ['["/d","",""]', "/d"]
+    - ['["/e","??k","##foo"]', "/e??k##foo"]
+    - ['["/f","?","?x"]', "/f#?x"]
+    - ['["/g","n=0&b=3","frag?q"]', "/g?n=0&b=3#frag?q"]
+
+darkreader__darkreader-8929:
+  sha256: b4ad701cc9393013e3968d318856ef26e80c43fc23c0249279f95bb8e8915702
+  language: typescript
+  level: 5
+  prompt: >-
+    Compute a simplified CSS calc expression. Input is a valid expression
+    of nonnegative integer literals, binary operators + - * and parentheses.
+    Tokens are separated by single spaces. Respect precedence, parentheses
+    and left associativity. All results are safe integers. Return the
+    decimal answer. Use a parser, with no dynamic code evaluation.
+  starter: |
+    const tokens = input.split(" ");
+    let value = Number(tokens.shift());
+    while (tokens.length) {
+        const op = tokens.shift();
+        const b = Number(tokens.shift());
+        value = op === "*" ? value * b : op === "+" ? value + b : value - b;
+    }
+    return String(value);
+  solution: |
+    const tokens = input.split(" ");
+    let pos = 0;
+    function atom(): number {
+        if (tokens[pos++] !== "(") return Number(tokens[pos - 1]);
+        const n = sum();
+        pos++;
+        return n;
+    }
+    function product(): number {
+        let n = atom();
+        while (tokens[pos] === "*") { pos++; n *= atom(); }
+        return n;
+    }
+    function sum(): number {
+        let n = product();
+        while (tokens[pos] === "+" || tokens[pos] === "-") {
+            n += (tokens[pos++] === "+" ? 1 : -1) * product();
+        }
+        return n;
+    }
+    return String(sum());
+  cases:
+    - ["2 + 3 * 4", "14"]
+    - ["( 2 + 3 ) * 4", "20"]
+    - ["4", "4"]
+    - ["9 - 4 - 1", "4"]
+    - ["1 - 2 * 5", "-9"]
+    - ["3 * ( 4 - 7 )", "-9"]
+    - ["( 2 + ( 3 * 4 ) ) * 3", "42"]
+    - ["4 - ( 6 - 2 )", "0"]
+    - ["9 * 0 + 1", "1"]
+    - ["12 + 13 * 4 - 20", "44"]
+    - ["( 5 )", "5"]

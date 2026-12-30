@@ -57,7 +57,10 @@ def test_program_training_suites_keep_private_tests_out_of_the_workspace(lang):
 
     tasks = list(code_training(lang))
     assert len({t.id for t in tasks}) == len(tasks)
-    assert Counter(t.suite for t in tasks) == {"exercism": 12, "rlvr": 120, "migration": 24}
+    counts = {"exercism": 12, "rlvr": 120, "migration": 24}
+    if lang in {"rust", "typescript"}:
+        counts["multiswe"] = 6
+    assert Counter(t.suite for t in tasks) == counts
     for t in tasks:
         assert t.split == "train" and 1 <= t.level <= 5
         public = json.loads(t.files["public.json"])
@@ -74,6 +77,29 @@ def test_program_training_suites_keep_private_tests_out_of_the_workspace(lang):
             assert ("Python 3" in t.prompt) == (lang == "python")
         if t.suite == "migration":
             assert tests["count"] in {2, 4, 8, 10}
+
+
+def test_issue_repairs_are_pinned_typed_and_individually_gradable():
+    from benchmarks.agent.controls import solution_for
+    from benchmarks.agent.program_worker import driver_for, outside_bodies
+    from benchmarks.agent.curriculum import select
+    from benchmarks.agent.public_data import issue_rows
+
+    rows = issue_rows()
+    tasks = select(suite="multiswe")
+    assert len(tasks) == len(rows) == len({t.name for t in tasks}) == 12
+    for task in tasks:
+        row = rows[task.name]
+        assert len(bytes.fromhex(row["sha256"])) == 32
+        data = json.loads(task.tests)
+        path = Path(data["file"])
+        assert data["fixed"] == outside_bodies(path, solution_for(task), data)
+        assert len(data["cases"]) == len({x for x, y in data["cases"]}) >= 10
+        assert all(isinstance(x, str) and isinstance(y, str) and y.strip() == y and y
+                   for x, y in data["cases"])
+        assert row["solution"].strip() not in task.files[path.name]
+        assert task.name not in task.prompt and task.name not in str(task.files)
+    assert 'run("å")' in driver_for(".rs", [["å", "ok"]])
 
 
 def test_exercism_cases_are_traceable_across_ports():

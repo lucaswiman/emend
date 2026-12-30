@@ -39,7 +39,7 @@ def driver_for(lang, tests):
     """Append calls for a function exercise. Never embed the expected answers."""
     calls = []
     for arg, _ in tests:
-        value = json.dumps(arg)
+        value = json.dumps(arg, ensure_ascii=False)
         if lang == ".rs" and isinstance(arg, list):
             value = "&" + value
         if lang == ".rs":

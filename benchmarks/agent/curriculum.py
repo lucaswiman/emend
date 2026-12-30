@@ -67,7 +67,7 @@ def manifest():
         "counts": dict(sorted(counts.items())),
         "tasks_sha256": digest([asdict(t) for t in rows]),
         "data": {str(p.relative_to(DATA)): sha256(p.read_bytes()).hexdigest()
-                 for p in sorted(DATA.rglob("*")) if p.suffix in {".jsonl", ".ids"}},
+                 for p in sorted(DATA.rglob("*")) if p.suffix in {".jsonl", ".ids", ".yaml"}},
     }
 
 

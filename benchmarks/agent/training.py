@@ -1,9 +1,10 @@
 """Training tasks. All translations of a problem share a group and a split."""
 from dataclasses import replace
 import json
+from textwrap import indent
 
 from .programs import SUFFIX, array_function, case, function
-from .public_data import read_rows
+from .public_data import issue_rows, read_rows
 from .tasks import Task
 
 
@@ -171,8 +172,27 @@ def migrations(lang):
             yield replace(t, family=old, split="train", suite="migration", level=level)
 
 
+def issue_repairs(lang):
+    """Small native-language reproductions of individual Multi-SWE-RL behaviors."""
+    if lang not in {"rust", "typescript"}:
+        return
+    signature = ("fn run(input: &str) -> String" if lang == "rust" else
+                 "function run(input: string): string")
+
+    def source(body):
+        return signature + " {\n" + indent(body.rstrip(), "    ") + "\n}\n"
+
+    for key, row in issue_rows().items():
+        if row["language"] != lang:
+            continue
+        prompt = f"Fix run(input) in {lang}. Change only the body. " + row["prompt"]
+        task = case(lang, key, prompt, source(row["starter"]), source(row["solution"]), row["cases"])
+        yield replace(task, split="train", suite="multiswe", family=key.rsplit("-", 1)[0], level=row["level"])
+
+
 def code_training(lang):
     yield from migrations(lang)
+    yield from issue_repairs(lang)
     for row in read_rows("exercism"):
         yield exercise(lang, row)
     for row in read_rows("oellm"):

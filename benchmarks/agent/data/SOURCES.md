@@ -32,6 +32,16 @@ for grading. Public tasks can be in a model's pretraining data.
   public exercise data. We adapt 73 integer cases from eight exercises
   to a common function interface. Cases retain their UUIDs. Booleans
   become 0 or 1. Additional tests and task descriptions are local.
+* [ByteDance Seed Multi-SWE-RL](https://huggingface.co/datasets/ByteDance-Seed/Multi-SWE-RL/tree/9777648932daa214ba18c70c81e85821b5836f32/data_20240601_20250331)
+  provides the issue identities and motivating behaviors for `multiswe.yaml`.
+  The [dataset notice](https://huggingface.co/datasets/ByteDance-Seed/Multi-SWE-RL#license)
+  specifies CC0 for ByteDance's rights and preserves the licenses of
+  upstream projects. Each key records the original organization, repository
+  and pull request number. Each digest identifies the exact training row.
+  These twelve single-function reproductions have locally written prompts,
+  code and test vectors. No repository files, upstream patches, test suites
+  or container images are bundled. Results apply to the narrower behaviors
+  specified in each prompt. They cannot be compared with repository scores.
 * The signatures directory contains Lean-generated metadata from the above
   Topology by Example revision and
   [Mathlib](https://github.com/leanprover-community/mathlib4/tree/d747d5237e0ed5c590edf2e8a9bf17702373c0a4)

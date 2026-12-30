@@ -42,6 +42,27 @@ def read_rows(name):
     return [json.loads(line) for line in (DATA / (name + ".jsonl")).read_bytes().split(b"\n") if line]
 
 
+def issue_rows():
+    import yaml
+    return yaml.safe_load((DATA / "multiswe.yaml").read_bytes())
+
+
+def verify_issues(directory):
+    """Check every adapted task against its exact upstream training record."""
+    sources = defaultdict(dict)
+    for key, row in issue_rows().items():
+        repo, _ = key.rsplit("-", 1)
+        lang = {"rust": "rust", "typescript": "ts"}[row["language"]]
+        sources[lang, repo][key] = row["sha256"]
+    for (lang, repo), expected in sorted(sources.items()):
+        file = directory / lang / f"{repo}_dataset.jsonl"
+        actual = {json.loads(line)["instance_id"]: hashlib.sha256(line).hexdigest()
+                  for line in file.read_bytes().split(b"\n") if line}
+        if not expected.items() <= actual.items():
+            raise ValueError(f"Changed Multi-SWE-RL issues for {repo}")
+        print(repo, len(expected), "issues checked", flush=True)
+
+
 def check(path, digest):
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError(f"Unexpected upstream data: {path}")
@@ -314,13 +335,15 @@ def main():
     from concurrent.futures import ThreadPoolExecutor
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", choices=("oellm", "exercism", "workbook", "tbe", "indices", "verify"))
+    parser.add_argument("dataset", choices=("oellm", "exercism", "multiswe", "workbook", "tbe", "indices", "verify"))
     parser.add_argument("directory", type=Path, nargs="?", default=Path.cwd())
     parser.add_argument("--out", type=Path, help="Also write byte-identical copies to a fresh destination")
     parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
     if args.dataset == "indices":
         build_indices(args.out)
+    elif args.dataset == "multiswe":
+        verify_issues(args.directory)
     elif args.dataset == "verify":
         rows = [row for name in ("workbook", "tbe", "practice", "standalone") for row in read_rows(name)]
         with ThreadPoolExecutor(args.jobs) as pool:

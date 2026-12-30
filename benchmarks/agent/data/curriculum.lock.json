@@ -22,13 +22,16 @@
     "train/python/rlvr": 120,
     "train/rust/exercism": 12,
     "train/rust/migration": 24,
+    "train/rust/multiswe": 6,
     "train/rust/rlvr": 120,
     "train/typescript/exercism": 12,
     "train/typescript/migration": 24,
+    "train/typescript/multiswe": 6,
     "train/typescript/rlvr": 120
   },
   "data": {
     "exercism.jsonl": "8f720ce6c7fece633ab857d4758cfc24808499a1c126fa8da091ac36cc61d563",
+    "multiswe.yaml": "b7528ce3887ef34f4759ae93127baaa30638374d9ee544cc97ef9f0ec1e154e0",
     "oellm.jsonl": "d9c125b8814bb0b67f6c4cdfb71414b82b74f549084720a8cc017d6ba8b59bc6",
     "practice.jsonl": "d6db7ba3d1d49393ae20c0a09060c64083d61a25fe09913057ec6573dbcfafb5",
     "signatures/bridges.jsonl": "7b372f2640992355d3e6c37d21836e34f044424131ddcb462d2c1c86cf9d49a7",
@@ -42,6 +45,6 @@
     "workbook.ids": "9aaa681d2339fb91c554f9cb1bf65817aed0626ca4e1c3f1a772bf666826c6a6",
     "workbook.jsonl": "6d7e61d55e1c824b6a0acf0994e96953b890c468c282afaf54296d940b4e58d0"
   },
-  "tasks_sha256": "314e093b619c79646ec5dbfdf050d5c22d77ed951586687a9f01bce39f91102c",
+  "tasks_sha256": "c941d875b999f9e575e09aac3b5337789e6fa445d6769ac3bcb9d6f60a480d72",
   "version": 1
 }
