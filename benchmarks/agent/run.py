@@ -58,13 +58,21 @@ Use prove with your entire proof beginning with by. Stop on VERIFIED."""
 READ_STDIO = """Use read to inspect the starter and write to submit the whole program.
 No third-party libraries or external state. Follow the input and output formats exactly.
 Edits run the two public tests. Think through edge cases before you finish."""
-CODE = """The editable source is below. For repeated calls try rewrite first if available.
+INLINE_CODE = """The editable source is below. For repeated calls try rewrite first if available.
 Preserve arguments and signatures. Parenthesize a capture if applying a new operator to it.
 Otherwise use edit for exact text or write for the full file. Edits run two public checks.
 Check edge cases before finishing."""
-STDIO = """Use write to submit the complete program. The starter is below.
+INLINE_STDIO = """Use write to submit the complete program. The starter is below.
 Follow the I/O format exactly. No external state or third-party libraries.
 Edits run two public tests. Consider edge cases before finishing."""
+CODE = """Start with an edit. The full file is below. Use read only after a change.
+For repeated calls use rewrite if available. Keep arguments verbatim and parenthesize
+captures under a new operator. Otherwise edit unique text or write the whole file.
+Keep signatures unchanged. Edits run two public tests. Consider edge cases."""
+STDIO = """Submit the entire program with write. Follow the I/O format exactly.
+Use only the standard library. Check edge cases. If either public test fails, send
+the full corrected program with write."""
+PRESENTATION = "direct"
 
 
 def sha(data):
@@ -117,12 +125,12 @@ def task_prompt(task, arm):
     return with_source(task.prompt, Path(target), task.files[target], assist=arm == "emend")
 
 
-def system(task, budget, *, inline=True):
+def system(task, budget, *, presentation=PRESENTATION):
     if task.language != "lean":
-        if task.suite == "rlvr":
-            language = STDIO if inline else READ_STDIO
-        else:
-            language = CODE if inline else READ_FIRST
+        code, stdio = {"read": (READ_FIRST, READ_STDIO),
+                       "inline": (INLINE_CODE, INLINE_STDIO),
+                       "direct": (CODE, STDIO)}[presentation]
+        language = stdio if json.loads(task.files["public.json"]).get("kind") == "stdio" else code
         return (BASE + "\n" + language).format(**budget)
     language = LEAN
     if task.suite in ("routes", "transfers"):
@@ -150,7 +158,8 @@ def episode(task, arm, out, index, model, thinking, budget):
     result = {"task": task.name, "arm": arm, "family": task.family, "split": task.split,
               "language": task.language, "budget": budget, "model": model, "thinking": thinking,
               "started": datetime.now(timezone.utc).isoformat(), "start": sha(task.files),
-              "system": prompt, "task_hash": sha([task.prompt, task.tests]), "prompt_hash": sha(request),
+              "system": prompt, "presentation": PRESENTATION,
+              "task_hash": sha([task.prompt, task.tests]), "prompt_hash": sha(request),
               "status": "error", "verified": False}
     try:
         with tempfile.TemporaryDirectory(prefix="emend-trial-") as tmp:

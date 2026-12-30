@@ -22,7 +22,8 @@ then the returned file.py::name for references or rename. Preview changes, then
 repeat with apply=true if authorized. Stay in scope and report what you verified."""
 CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
-FILE_PROMPT = """Use the supplied source, or call read if absent. For repeated calls try rewrite.
+FILE_PROMPT = """If given the complete source, start with an edit. Use read only after a change
+or if the source is missing. For repeated calls try rewrite.
 Preserve arguments verbatim. Add parentheses only when applying a new operator to a capture.
 For local edits replace unique text. Check feedback and correct errors. Report what changed."""
 

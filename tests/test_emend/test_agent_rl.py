@@ -485,3 +485,18 @@ def test_live_capture_reexecutes_every_public_action_and_checks_matching_environ
     (tmp_path / "manifest.json").write_text(json.dumps(dict(manifest, runtime={})))
     with pytest.raises(ValueError, match="runtime"):
         capture(path)
+
+
+def test_direct_submission_prompt_matches_the_public_checker():
+    from benchmarks.agent.curriculum import select
+    from benchmarks.agent.run import LONG, system
+
+    program = select(language="python", suite="rlvr")[0]
+    prompt = system(program, LONG)
+    assert "write" in prompt and "read" not in prompt and "edit" not in prompt
+    repair = select(language="rust", suite="multiswe")[0]
+    prompt = system(repair, LONG)
+    assert "read only after" in prompt and "edit" in prompt
+    assert system(program, LONG, presentation="read").startswith("You are")
+    assert "Use read to inspect" in system(program, LONG, presentation="read")
+    assert "The starter is below" in system(program, LONG, presentation="inline")

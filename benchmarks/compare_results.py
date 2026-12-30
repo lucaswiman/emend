@@ -131,13 +131,13 @@ def read_trial(path, task, arm, header):
     key = "lean-project" if task.language == "lean" and not task.mathlib_only else task.language
     if runtime != header["runtimes"].setdefault(key, runtime):
         raise ValueError(f"Different runtime for {key}")
+    presentation = row.get("presentation", "inline" if "prompt_hash" in row else "read")
     fields = dict(language=task.language, split=task.split, task=task.name, family=task.family,
                   arm="emend", start=sha(task.files), task_hash=sha([task.prompt, task.tests]),
-                  system=system(task, header["budget"], inline="prompt_hash" in row), budget=header["budget"],
+                  system=system(task, header["budget"], presentation=presentation), budget=header["budget"],
                   model=header["model"], thinking=header["thinking"])
-    if "prompt_hash" in row:
+    if presentation != "read":
         fields["prompt_hash"] = sha(task_prompt(task, "emend"))
-    presentation = "inline" if "prompt_hash" in row else "read"
     if header.setdefault("presentation", {}).setdefault(arm, presentation) != presentation:
         raise ValueError(f"Changed starter presentation in {arm}")
     if any(row.get(k) != v for k, v in fields.items()):

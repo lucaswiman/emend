@@ -1237,3 +1237,17 @@ class TestMapReadWriteTools:
 
         results = json.loads(map_read(kind="mapping", query="Foo"))
         assert len(results) == 0
+
+
+def test_complete_program_interface_checks_each_new_submission(tmp_path):
+    from emend.mcp.file import file_server
+
+    target = tmp_path / "main.py"
+    target.write_text("# starter\n")
+    app = file_server(target, lambda: "checked " + target.read_text(), max_bytes=10, whole_program=True)
+    tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    assert set(tools) == {"write"}
+    assert "checked print(1)" in tools["write"]("print(1)")
+    assert "limit" in tools["write"]("too long for the file")
+    assert target.read_text() == "print(1)"
+    assert "checked print(2)" in tools["write"]("print(2)")

@@ -12,15 +12,11 @@ from emend.mcp.dispatch import EmendServer
 from emend.transform import replace_pattern
 
 
-def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes: int | None = None):
-    """Bind the path once. The caller supplies a checker appropriate for this task."""
+def file_server(path: Path, check: Callable[[], str], *, assist=True,
+                max_bytes: int | None = None, whole_program: bool = False):
+    """Bind a checked editor, or just write for tasks accepting complete programs."""
     app = EmendServer("emend")
     history: list[tuple[bytes, bytes]] = []
-
-    @app.action(read_only=True)
-    def read() -> str:
-        """Read the current editable source."""
-        return file_view(path, path.read_text(), assist=assist)
 
     def change(before: bytes, source: str, details: str):
         after = encode_like(before, source)
@@ -29,8 +25,22 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
         if after == before:
             return "No change."
         publish_verified_source(path, before, after)
-        history.append((before, after))
+        if not whole_program:
+            history.append((before, after))
         return f"{details}\n{check()}"
+
+    @app.action()
+    def write(source: str) -> str:
+        """Submit the complete file and run the check."""
+        return change(path.read_bytes(), source, "File updated.")
+
+    if whole_program:
+        return app
+
+    @app.action(read_only=True)
+    def read() -> str:
+        """Fetch missing source or refresh after editing."""
+        return file_view(path, path.read_text(), assist=assist)
 
     @app.action()
     def edit(old: str, new: str, all_matches: StrictBool = False) -> str:
@@ -41,11 +51,6 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
         except ValueError as error:
             return str(error)
         return change(before, source, f"Edited {count} site{'s' if count != 1 else ''}.")
-
-    @app.action()
-    def write(source: str) -> str:
-        """Replace the editable file with this complete source and run the check."""
-        return change(path.read_bytes(), source, "File updated.")
 
     @app.action()
     def undo() -> str:

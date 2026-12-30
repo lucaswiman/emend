@@ -143,7 +143,8 @@ if __name__ == "__main__":
         def smoke():
             return check(target, public) or "Public checks passed."
 
-        file_server(target, smoke, assist=arm == "emend", max_bytes=MAX_TRIAL_BYTES).run()
+        file_server(target, smoke, assist=arm == "emend", max_bytes=MAX_TRIAL_BYTES,
+                    whole_program=public.get("kind") == "stdio").run()
     elif mode == "grade":
         data = json.load(sys.stdin)
         failure = check(target, data)
