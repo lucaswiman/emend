@@ -76,7 +76,7 @@ def check_names(path: Path, names: list[str]) -> str:
     return "\n".join(answers)
 
 
-def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=4, inspect=False):
+def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False):
     """All proposals are in-memory. The controller decides what to publish."""
     selector = parse_extended_selector(target)
     app = MCPServer("emend")

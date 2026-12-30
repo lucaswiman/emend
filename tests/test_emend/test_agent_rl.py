@@ -10,6 +10,36 @@ def repo(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
 
 
+def test_lake_targets_are_the_union_of_workbook_imports():
+    from benchmarks.agent.public_data import project_modules
+    from benchmarks.agent.tasks import header
+
+    modules = project_modules()
+    assert len(set(modules)) == len(modules) == 52
+    assert modules == sorted(modules)
+    assert set(modules) == {line.removeprefix("import ") for book in ("Topology", "Routes", "Transfers")
+                            for line in header(book).splitlines() if line.startswith("import ")}
+
+
+def test_lean_paths_hide_project_and_reject_checkout_mounts(tmp_path, monkeypatch):
+    import os
+    from benchmarks.agent.isolate import _lean_paths
+
+    mathlib = tmp_path / "deps" / "lib" / "lean"
+    tbe = tmp_path / "tbe" / "lib" / "lean"
+    (mathlib / "Mathlib").mkdir(parents=True)
+    (tbe / "TopologyByExample").mkdir(parents=True)
+    monkeypatch.setenv("LEAN_PATH", os.pathsep.join(map(str, (tbe, mathlib))))
+    assert _lean_paths(False) == [mathlib]
+    assert _lean_paths(True) == [tbe, mathlib]
+    monkeypatch.setenv("LEAN_PATH", str(mathlib))
+    with pytest.raises(ValueError, match="Topology by Example"):
+        _lean_paths(True)
+    monkeypatch.setenv("LEAN_PATH", os.pathsep.join((str(mathlib), ".")))
+    with pytest.raises(ValueError, match="lib/lean"):
+        _lean_paths(False)
+
+
 def test_public_lean_converter_rejects_unexpected_declaration_or_suffix():
     from benchmarks.agent.public_data import lean_entry
 
@@ -378,3 +408,38 @@ def test_core_task_lock_and_trace_validation(simulated):
     record["release"] = "wrong"
     with pytest.raises(ValueError, match="curriculum"):
         replay(record)
+
+
+def test_live_capture_reexecutes_every_public_action_and_checks_matching_environment(simulated, tmp_path):
+    from benchmarks.agent.curriculum import release, select
+    from benchmarks.agent.rl import capture, replay
+    from benchmarks.agent.run import LONG, sha, system
+
+    task = select(language="python", suite="migration")[0]
+    manifest = dict(suite=task.suite, release=release(), budget=LONG, seed=11,
+                    schedule=[[task.name, "raw"]], runtime={"example": "pinned"}, index_sha256=None)
+    run = tmp_path / "trial"
+    run.mkdir()
+    path = run / "result.json"
+    last = {**task.files, "client.py": "answer"}
+    result = dict(status="ok", task=task.name, language="python", arm="raw", split="train",
+                  start=sha(task.files), task_hash=sha([task.prompt, task.tests]), end=sha(last),
+                  files=last, system=system(task, LONG), budget=LONG, verified=True,
+                  text="extra model response",
+                  calls=[dict(tool="mcp__emend__write", args={"source": "answer"},
+                              result="answer", error=False)])
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    path.write_text(json.dumps(result))
+    record = capture(path)
+    assert [step["action"]["name"] for step in record["steps"]] == ["write", "finish"]
+    assert "extra model response" not in str(record)
+    assert replay(record) == record
+    for field, change in [("status", "error"), ("verified", False), ("system", "other prompt"),
+                          ("calls", [dict(result["calls"][0], result="changed feedback")])]:
+        path.write_text(json.dumps({**result, field: change}))
+        with pytest.raises(ValueError):
+            capture(path)
+    path.write_text(json.dumps(result))
+    (tmp_path / "manifest.json").write_text(json.dumps(dict(manifest, runtime={})))
+    with pytest.raises(ValueError, match="runtime"):
+        capture(path)

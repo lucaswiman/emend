@@ -309,6 +309,19 @@ def compare_snapshot(name, rows, output):
     print(name, hashlib.sha256(data).hexdigest(), flush=True)
 
 
+def project_modules():
+    """Direct project imports for Lake. Mathlib-only suites need none of these."""
+    from emend import emend_core
+    from .tasks import header
+
+    resolver = emend_core.PyScopeResolver(".", "lean")
+    return sorted({
+        name for book in ("Topology", "Routes", "Transfers")
+        for row in resolver.collect_structured_imports_from_source(header(book), "lean")
+        for name, _ in row["names"] if name.startswith("TopologyByExample.")
+    })
+
+
 def build_indices(output):
     from emend.languages.lean import premises
     from .tasks import header
@@ -335,12 +348,15 @@ def main():
     from concurrent.futures import ThreadPoolExecutor
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", choices=("oellm", "exercism", "multiswe", "workbook", "tbe", "indices", "verify"))
+    parser.add_argument("dataset", choices=("oellm", "exercism", "multiswe", "workbook", "tbe",
+                                             "modules", "indices", "verify"))
     parser.add_argument("directory", type=Path, nargs="?", default=Path.cwd())
     parser.add_argument("--out", type=Path, help="Also write byte-identical copies to a fresh destination")
     parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
-    if args.dataset == "indices":
+    if args.dataset == "modules":
+        print(*project_modules(), sep="\n")
+    elif args.dataset == "indices":
         build_indices(args.out)
     elif args.dataset == "multiswe":
         verify_issues(args.directory)

@@ -1,6 +1,7 @@
 """Model-independent, synchronous RL environment over the real emend MCP tools."""
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from .curriculum import digest, index_for, release, schedule, select
 from .isolate import read_sources, runtime, write_sources
 from .public_data import canonical
-from .run import grade, LONG, system, worker
+from .run import grade, LONG, sha, system, worker
 
 FORMAT = "emend-rl-v1"
 FINISH = {"name": "finish", "description": "End the episode and grade the current submission.",
@@ -218,6 +219,44 @@ def replay(record):
         return env.trace()
 
 
+def capture(path):
+    """Transcribe a completed paired-runner session by rerunning its calls in a fresh environment."""
+    row = json.loads(path.read_bytes())
+    manifest = json.loads((path.parent.parent / "manifest.json").read_bytes())
+    if (row["status"] != "ok" or [row["task"], row["arm"]] not in manifest["schedule"]
+            or manifest.get("release") != release() or manifest["budget"] != row["budget"]):
+        raise ValueError("Expected a completed run from this curriculum with matching budgets")
+    budget = row["budget"]
+    with EmendEnv(split=row["split"], language=row["language"], suite=manifest["suite"],
+                  seed=manifest["seed"], arm=row["arm"], max_calls=budget["max_calls"],
+                  attempts=budget["attempts"]) as env:
+        env.reset(options={"id": "/".join((row["language"], manifest["suite"], row["task"]))})
+        task = env._task
+        index_hash = sha256(env._index.read_bytes()).hexdigest() if env._index else None
+        if manifest["runtime"] != env._record["runtime"] or manifest["index_sha256"] != index_hash:
+            raise ValueError("Pi runtime or catalog changed")
+        if (row["start"] != sha(task.files) or row["task_hash"] != sha([task.prompt, task.tests])
+                or row["system"] != system(task, budget)):
+            raise ValueError("Pi task or prompt changed")
+        done = cut = False
+        for i, call in enumerate(row["calls"], 1):
+            if done or cut or not call["tool"].startswith("mcp__emend__"):
+                raise ValueError(f"Unexpected Pi call {i}")
+            action = {"name": call["tool"].removeprefix("mcp__emend__"), "arguments": call["args"]}
+            obs, reward, done, cut, _ = env.step(action)
+            if obs["result"] != call["result"] or obs["error"] != call["error"]:
+                raise ValueError(f"Pi feedback changed at call {i}")
+        if not (done or cut):
+            # Pi ends with a text message. An RL agent submits explicitly.
+            _, reward, *_ = env.step({"name": "finish"})
+        trace = env.trace()
+        final = task.files if task.language == "lean" else row["files"]
+        if (row["end"] != sha(final) or trace["submission"] != digest([final, row.get("proof")])
+                or reward != float(row["verified"])):
+            raise ValueError("Pi submission or grade changed")
+        return trace
+
+
 def interact(env, requests, replies):
     """One JSON object per line. EOF closes the worker. Abort on infrastructure errors."""
     for line in requests:
@@ -246,6 +285,9 @@ def main():
     commands.add_parser("manifest", help="Verify the release lock and print counts and hashes")
     playback = commands.add_parser("replay", help="Check all recorded transitions in fresh workers")
     playback.add_argument("files", nargs="+", type=Path)
+    convert = commands.add_parser("capture", help="Check a completed paired Pi result and save its RL trace")
+    convert.add_argument("result", type=Path)
+    convert.add_argument("--out", required=True, type=Path)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--seed", type=int, default=0)
     common.add_argument("--split", choices=("train", "dev", "test"), default="train")
@@ -271,6 +313,11 @@ def main():
         del config["command"]
         with EmendEnv(**config) as env:
             interact(env, sys.stdin, sys.stdout)
+    elif args.command == "capture":
+        record = capture(args.result)
+        with args.out.open("x") as dest:
+            print(canonical(record), file=dest)
+        print(digest(record))
     elif args.command == "replay":
         for path in args.files:
             record = replay(json.loads(path.read_bytes()))

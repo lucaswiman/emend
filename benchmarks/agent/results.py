@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 from pathlib import Path
 from statistics import median
@@ -16,13 +17,14 @@ RESULTS = Path(__file__).with_name("results")
 
 
 def export(root, output):
-    """Reduce the original logs to tool counts, resource use and final submissions only."""
+    """Keep counts, resource use and submitted code, including proof attempts on unsolved tasks."""
     studies = [
         ("lean-main", "topology", "958404b", []),
         ("lean-long", "topology", "a8e025a", []),
         ("routes-main", "routes", "f922044", []),
         ("checkpoints-main", "checkpoints", "559f2fa", ["checkpoints-frontier-pair"]),
         ("transfers-main", "transfers", "8fc3125", []),
+        ("standalone-main", "standalone", "f4e6c2b", []),
         ("code-main-python", "editing", "7282c6e", []),
         ("code-main-rust", "editing", "7282c6e", []),
         ("code-main-typescript", "editing", "7282c6e", ["ts-origin-pair"]),
@@ -32,14 +34,23 @@ def export(root, output):
         dirs = [root / location for location in [name, *replacements]]
         active, excluded = load_block(dirs)
         manifests = [json.loads((directory / "manifest.json").read_bytes()) for directory in dirs]
-        metadata = {k: manifests[0][k] for k in ("budget", "seed", "model", "thinking", "index_sha256")}
+        manifest = manifests[0]
+        metadata = {k: manifest[k] for k in ("budget", "seed", "model", "thinking", "index_sha256")}
         metadata["budget"].setdefault("attempts", 4)
         metadata.update(suite=suite, revision=revision, language=active[0]["language"],
-                        jobs=[m["jobs"] for m in manifests], code=digest(manifests[0]["code"]))
+                        jobs=[m["jobs"] for m in manifests])
+        if "runtime" in manifest:
+            metadata.update(runtime=manifest["runtime"], release=manifest["release"])
+        else:
+            metadata["code"] = digest(manifest["code"])
         tasks = {t.name: t for t in select(split="test", language=metadata["language"], suite=suite)}
         index = index_for(next(iter(tasks.values())))
-        if index and sha(index.read_text()) != metadata["index_sha256"]:
-            raise ValueError(f"Unexpected signature catalog for {name}")
+        if index:
+            # The early protocols hashed the JSON string of the catalog.
+            fingerprint = (sha256(index.read_bytes()).hexdigest() if "runtime" in manifest
+                           else sha(index.read_text()))
+            if fingerprint != metadata["index_sha256"]:
+                raise ValueError(f"Unexpected signature catalog for {name}")
         records = []
         for group, rows in (("scored", active), ("excluded", excluded)):
             for r in rows:
@@ -61,6 +72,12 @@ def export(root, output):
                 record.update(session=digest(r["session"]), tools=dict(tally),
                               first_success=r.get("first_success"), submission=submission,
                               warnings=len(r.get("warnings", [])), group=group)
+                if task.language == "lean" and group == "scored" and not r["verified"]:
+                    record["rejected"] = [
+                        c["args"]["proof"] for c in r["calls"]
+                        if c["tool"] == "mcp__emend__prove" and c.get("error") is False
+                        and c["result"].startswith("Rejected")
+                    ]
                 records.append(record)
         metadata.update(rows_sha256=digest(records))
         with (output / (name + ".jsonl")).open("x") as f:
@@ -83,9 +100,12 @@ def blocks(directory=RESULTS):
             seen.add(row["session"])
             if row["group"] == "excluded":
                 continue
+            if row["group"] != "scored":
+                raise ValueError("Unknown record group")
             task = tasks[row["task"]]
             active.append(dict(row, budget=header["budget"], family=task.family, language=task.language))
-        if {r["task"] for r in active} != set(tasks):
+        expected = Counter((task, arm) for task in tasks for arm in ("raw", "emend"))
+        if Counter((r["task"], r["arm"]) for r in active) != expected:
             raise ValueError(f"Incomplete coverage for {path.name}")
         yield path.stem, header, tasks, active
 
@@ -100,6 +120,7 @@ def summary(rows):
         result["paired_token_saving"] = median(tokens["raw"][k] - tokens["emend"][k] for k in both)
     if lean:
         result["saved"] = efficiency(rows)
+        result["rejected_on_unsolved"] = sum(len(r.get("rejected", [])) for r in rows)
         if rows[0]["budget"]["max_calls"] == 9:
             result["pilot"] = prefix(rows, 4)
     for arm in ("raw", "emend"):
@@ -110,6 +131,9 @@ def summary(rows):
                            voluntary_failures=sum(r["status"] == "ok" and not r["verified"] for r in data),
                            warned=sum(r["warnings"] > 0 for r in data),
                            assisted=sum(bool(r["tools"].get("goals" if lean else "rewrite")) for r in data))
+        if lean:
+            result[arm]["lookups"] = sum(r["tools"].get("lookup", 0) for r in data)
+            result[arm]["used_lookup"] = sum(bool(r["tools"].get("lookup")) for r in data)
     return result
 
 
@@ -122,6 +146,10 @@ def regrade(task, row):
     audit = grade(task, row["arm"], files, proof, index_for(task), row["budget"])
     if audit["verified"] != row["verified"]:
         raise ValueError(f"Grade changed for {task.id} {row['arm']}: {audit}")
+    for i, candidate in enumerate(row.get("rejected", []), 1):
+        audit = grade(task, row["arm"], files, candidate, index_for(task), row["budget"])
+        if audit["verified"]:
+            raise ValueError(f"Plain Lean accepted rejected proof {i} for {task.id} {row['arm']}")
 
 
 def main():

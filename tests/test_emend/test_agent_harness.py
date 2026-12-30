@@ -129,6 +129,24 @@ def test_no_reusing_workspace_or_traversal(tmp_path):
     assert not (tmp_path / "escape").exists()
 
 
+def test_regrade_also_checks_rejected_proposals_on_unsolved_tasks(monkeypatch):
+    from benchmarks.agent import results
+    from benchmarks.agent.tasks import DEV
+
+    tested = []
+
+    def grade(task, arm, files, proof, index, budget):
+        tested.append(proof)
+        return {"verified": proof == "by assumption"}
+
+    monkeypatch.setattr(results, "grade", grade)
+    row = dict(arm="emend", submission=None, verified=False, budget={},
+               rejected=["by sorry", "by assumption"])
+    with pytest.raises(ValueError, match="rejected proof 2"):
+        results.regrade(DEV[0], row)
+    assert tested == [None, "by sorry", "by assumption"]
+
+
 def test_score_pairs_tasks_not_retries():
     from benchmarks.agent.score import paired
     rows = [
