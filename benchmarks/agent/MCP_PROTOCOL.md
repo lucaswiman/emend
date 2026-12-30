@@ -286,13 +286,13 @@ The script checks the implementation and record digests and sends each recorded 
 
 ### Compare the project fixes with the sampled version
 
-We froze sampling at `0905cb3`. A subsequent review changed project matching, rule evaluation, migrations and store cleanup. To repeat our offline check of the same seven projects on `05c94c1`, use `build_mcp_snapshot` and the `controller` and `archive` paths above. The comparison requires the exact implementation fingerprint you name and prints both identities. Omitting `--compare-build` still requires the build that produced the archive.
+We froze sampling at `0905cb3`. A subsequent review changed project matching, rule evaluation, migrations, store cleanup and request ordering. To repeat our offline check of the same seven projects on `fb6c7fb`, use `build_mcp_snapshot` and the `controller` and `archive` paths above. The comparison requires the exact implementation fingerprint you name and prints both identities. Omitting `--compare-build` still requires the build that produced the archive.
 
 ```bash
-build_mcp_snapshot 05c94c1
-review_build=5406ae9524eaa1e17ba6aa6f8ef2efd8fb83395f1272704d9e7d5e7b90a24105
+build_mcp_snapshot fb6c7fb
+review_build=be47de4af439b7ddf1834aa4119aad1b3f4ff4cc76e4948654ddbdbe6b41ac89
 (
-    cd "$base/05c94c1"
+    cd "$base/fb6c7fb"
     PYTHONPATH="$PWD" .venv-rl/bin/python "$controller" "$archive" --compare-build "$review_build"
 )
 ```

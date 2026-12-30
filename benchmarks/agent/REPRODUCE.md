@@ -26,7 +26,7 @@ The wheel and an independent editable build produced identical native extensions
 
 | Use | Revision | Native extension SHA-256 |
 |---|---|---|
-| Reviewed runtime | `05c94c1` | `cd3297e3889c0d23cdc568e6cea2a65e7e757ad19609ba865c755041ab653dc7` |
+| Reviewed runtime | `fb6c7fb` | `cd3297e3889c0d23cdc568e6cea2a65e7e757ad19609ba865c755041ab653dc7` |
 | Selected sampling build | `0905cb3` | `cdae8823f2d005e245306385449d3ccc76681190504dcd47ae6fb44106abbfd2` |
 | Original baseline | `3211595` | `a5096011b07344d7c89bdf0016fb6407f231c453db58756fa544e9dc15480aef` |
 
