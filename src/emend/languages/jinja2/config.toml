@@ -119,6 +119,7 @@ names = [
 # Pattern matching
 # ---------------------------------------------------------------------------
 [pattern_matching]
+concrete_syntax = true
 function_def = "statement"
 class_def = ""
 decorated_def = ""

@@ -968,7 +968,7 @@ def replace_pattern(
             continue
 
         # Apply replacement to the transform
-        transform.replace_range(start_offset, end_offset, replacement_code)
+        transform.replace_match(start_offset, end_offset, replacement_code, file.suffix.lstrip("."))
         accepted_ranges.append((start_offset, end_offset))
         replacement_count += 1
 

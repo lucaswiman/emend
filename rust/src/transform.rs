@@ -29,6 +29,21 @@ impl FileTransform {
         });
     }
 
+    /// Retain an existing statement delimiter when it lies outside the
+    /// matched node. In particular a complete SQL replacement may include
+    /// its own semicolon even though the matched statement excludes it.
+    pub fn replace_match(&mut self, start: usize, end: usize, mut replacement: String, ext: &str) {
+        let delimiter = &crate::scope::config_for_ext(ext).pattern_matching.external_terminator;
+        if !delimiter.is_empty()
+            && self.source.get(end..).is_some_and(|s| s.trim_start().starts_with(delimiter))
+        {
+            if let Some(body) = replacement.trim_end().strip_suffix(delimiter) {
+                replacement.truncate(body.len());
+            }
+        }
+        self.replace_range(start, end, replacement);
+    }
+
     /// Insert text before a position.
     pub fn insert_before(&mut self, pos: usize, text: String) {
         self.replace_range(pos, pos, text);

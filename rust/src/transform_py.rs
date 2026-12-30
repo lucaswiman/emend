@@ -19,6 +19,10 @@ impl PyFileTransform {
         self.inner.replace_range(start, end, replacement);
     }
 
+    pub fn replace_match(&mut self, start: usize, end: usize, replacement: String, ext: &str) {
+        self.inner.replace_match(start, end, replacement, ext);
+    }
+
     pub fn insert_before(&mut self, pos: usize, text: String) {
         self.inner.insert_before(pos, text);
     }

@@ -120,6 +120,7 @@ names = []
 # Pattern matching
 # ---------------------------------------------------------------------------
 [pattern_matching]
+concrete_syntax = true
 function_def = "rule_set"
 class_def = "rule_set"
 decorated_def = ""

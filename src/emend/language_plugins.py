@@ -664,9 +664,10 @@ class TreeSitterPatternCompiler(PatternCompiler):
             value = ir["value"]
             return {**ir, "value": str(int(value, 0) if ir["type"] == "integer" else float(value))}
 
-        # If it's a name node, check if it's a placeholder
-        if ir.get("type") == "name":
-            val = ir.get("value")
+        # Concrete grammars can put a placeholder in a text or value leaf
+        # instead of an identifier, e.g. inside an HTML element.
+        if ir.get("type") in ("name", "syntax"):
+            val = ir.get("text") if ir["type"] == "syntax" else ir.get("value")
             if val == "__EMEND_SPREAD__":
                 return {"type": "ellipsis"}
             if isinstance(val, str) and val in metavar_map:

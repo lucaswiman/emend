@@ -57,6 +57,50 @@ def _py(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.mark.parametrize("file,source,pattern", [
+    ("style.css", "main { color: red; }\n", "color: $X;"),
+    ("page.html", "<main><p>Hello</p></main>\n", "<p>$X</p>"),
+    ("template.j2", "{% if user %}{{ username }}{% endif %}\n", "{{ $X }}"),
+    ("users.sql", "SELECT name FROM users;\n", "SELECT $X FROM users;"),
+    ("facts.dl", ".decl old(n:number)\nold(1).\n", "old($X)."),
+])
+def test_concrete_language_pattern_matches_python_cli(tmp_path, file, source, pattern):
+    (tmp_path / file).write_text(source)
+    args = ["find", pattern, file, "--output=count"]
+    actual, expected = _run(args, tmp_path), _py(args, tmp_path)
+    assert actual.returncode == expected.returncode == 0, (actual.stderr, expected.stderr)
+    assert actual.stdout.strip() == expected.stdout.strip() == "1"
+
+
+@pytest.mark.parametrize("file,source,pattern,replacement,expected", [
+    ("facts.dl", "old(1).\nold(2).\n", "old($X).", "fresh($X).", "fresh(1).\nfresh(2).\n"),
+    ("a.sql", "SELECT name FROM users;\nSELECT age FROM users ;\n", "SELECT $X FROM users;",
+     "SELECT $X FROM members;", "SELECT name FROM members;\nSELECT age FROM members ;\n"),
+    ("a.sql", "SELECT age FROM users;\n", "SELECT $X FROM users",
+     "SELECT $X FROM members", "SELECT age FROM members;\n"),
+])
+def test_concrete_language_pattern_edits(tmp_path, file, source, pattern, replacement, expected):
+    args = ["edit", "replace", pattern, replacement, file, "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {file: source}, args)
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for root in (rust_root, py_root):
+        assert (root / file).read_text() == expected
+
+
+@pytest.mark.parametrize("file,source,pattern,replacement", [
+    ("a.sql", "SELECT x FROM old;\n", "SELECT $X FROM old; SELECT $X FROM other;", "SELECT $X FROM fresh"),
+    ("a.py", "f(1)\n", "f($X)\ng($X)", "fresh($X)"),
+    ("a.ts", "f(1);\n", "f($X); g($X);", "fresh($X)"),
+    ("a.rs", "fn test(){ f(1); }\n", "f($X); g($X);", "fresh($X)"),
+])
+def test_concrete_language_pattern_rejects_multiple_roots(tmp_path, file, source, pattern, replacement):
+    args = ["edit", "replace", pattern, replacement, file, "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {file: source}, args)
+    assert rust.returncode == py.returncode == 2
+    for root in (rust_root, py_root):
+        assert (root / file).read_text() == source
+
+
 def _project(root: Path, files: dict[str, str]) -> Path:
     """Create a project with a real project marker (pyproject.toml) and `files`."""
     root.mkdir(parents=True, exist_ok=True)

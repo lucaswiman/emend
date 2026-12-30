@@ -109,6 +109,9 @@ fn ts_to_pattern(
 ) -> PatternNode {
     let kind = node.kind();
     let pm = &cfg.pattern_matching;
+    if pm.concrete_syntax {
+        return syntax_pattern(node, src, cfg, mvs);
+    }
 
     // Unwrap expression_statement / parenthesized_expression
     if kind == "expression_statement" || kind == "parenthesized_expression" {
@@ -685,13 +688,26 @@ fn ts_to_pattern(
         };
     }
 
-    // Generic CST syntax fallback (handles Rust `Vec::new()`, turbofish, TS syntax, etc.)
-    // Syntax patterns compare every non-extra child, including punctuation
-    // and operators, just like the Python binding's node_to_ir.
+    syntax_pattern(node, src, cfg, mvs)
+}
+
+// Compare every non-extra child, including punctuation and operators, as
+// in the Python binding's syntax_to_ir.
+fn syntax_pattern(
+    node: Node,
+    src: &[u8],
+    cfg: &LanguageConfig,
+    mvs: &FxHashMap<String, ParsedMetaVar>,
+) -> PatternNode {
+    let kind = node.kind();
     if node.child_count() == 0 {
+        let text = node_str(node, src);
+        if mvs.contains_key(text) {
+            return resolve_placeholder_ident(text, mvs);
+        }
         PatternNode::Syntax {
             kind: kind.to_string(),
-            text: Some(node_str(node, src).to_string()),
+            text: Some(text.to_string()),
             children: Vec::new(),
         }
     } else {
@@ -792,22 +808,7 @@ pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, S
         return Err(format!("Invalid pattern syntax: {pattern_str:?}"));
     }
 
-    let mut pattern_node = None;
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        if cfg
-            .pattern_matching
-            .statement_nodes
-            .iter()
-            .any(|s| s == child.kind())
-        {
-            pattern_node = Some(child);
-            break;
-        }
-    }
-    let node = pattern_node
-        .or_else(|| root.named_child(0))
-        .ok_or_else(|| format!("No named nodes found in pattern {pattern_str:?}"))?;
+    let node = crate::matcher::pattern_root(root)?;
 
     let mut ir = ts_to_pattern(node, source.as_bytes(), cfg, &mvs);
     if let Some(g) = glob_name {
@@ -1178,6 +1179,7 @@ pub fn replace_pattern_in_files_rs(
 
         let old_text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
         let mut ft = FileTransform::new(old_text.clone());
+        let ext = Path::new(&file).extension().and_then(|e| e.to_str()).unwrap_or("py");
         let mut last_end = 0usize;
         let mut count = 0usize;
         for h in hits {
@@ -1185,7 +1187,7 @@ pub fn replace_pattern_in_files_rs(
                 continue; // skip nested/overlapping match
             }
             let repl = interpolate_replacement(replacement, &h.captures);
-            ft.replace_range(h.start_byte, h.end_byte, repl);
+            ft.replace_match(h.start_byte, h.end_byte, repl, ext);
             last_end = h.end_byte;
             count += 1;
         }
@@ -1198,10 +1200,6 @@ pub fn replace_pattern_in_files_rs(
         if new_text == old_text {
             continue;
         }
-        let ext = Path::new(&file)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("py");
         if !crate::validate_syntax_rs(&new_text, ext, false) {
             return Err(format!(
                 "The replacement would leave {file} unparseable; nothing written"

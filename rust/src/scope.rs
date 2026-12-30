@@ -378,6 +378,13 @@ pub struct TraceConfigSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PatternMatchingSection {
+    /// Match the concrete tree, including punctuation, in grammars whose
+    /// declarations and expressions do not use the shared code IR fields.
+    #[serde(default)]
+    pub concrete_syntax: bool,
+    /// Statement delimiter parsed as a sibling of the statement.
+    #[serde(default)]
+    pub external_terminator: String,
     /// Optional command context for grammars that reject bare expressions.
     #[serde(default)]
     pub expression_prefix: String,
@@ -4410,6 +4417,8 @@ impl LanguageConfig {
             },
             symbols: SymbolsSection::python_default(),
             pattern_matching: PatternMatchingSection {
+                concrete_syntax: false,
+                external_terminator: String::new(),
                 expression_prefix: String::new(),
                 expression_field: String::new(),
                 literal_patterns: Vec::new(),

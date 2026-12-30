@@ -2663,6 +2663,14 @@ fn matches_node<'a>(
         }
 
         PatternNode::Syntax { kind, text, children } => {
+            // A grammar can wrap a bare placeholder in a variable node
+            // where a concrete argument would be a constant or expression.
+            // Keep all enclosing punctuation and sibling constraints.
+            if config.pattern_matching.concrete_syntax {
+                if let [capture @ (PatternNode::Metavar(_) | PatternNode::AnyExpr)] = &children[..] {
+                    return matches_node(node, source, capture, captures, config);
+                }
+            }
             if node.kind() != kind.as_str() {
                 return None;
             }
@@ -3771,6 +3779,17 @@ fn collect_params(params_node: Node) -> Vec<Node> {
 // Pattern compilation from tree-sitter
 // ---------------------------------------------------------------------------
 
+/// Never silently apply a multi-statement pattern to only its first node.
+pub(crate) fn pattern_root(root: Node<'_>) -> Result<Node<'_>, &'static str> {
+    let mut cursor = root.walk();
+    let mut children = root.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let first = children.next().or_else(|| root.named_child(0)).ok_or("No named nodes found in pattern")?;
+    if children.next().is_some() {
+        return Err("Use one top-level statement or expression per pattern");
+    }
+    Ok(first)
+}
+
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (source, extension, project_root=None))]
@@ -3840,29 +3859,8 @@ pub fn compile_pattern_treesitter(
             "Invalid exception pattern",
         ));
     }
-    // Usually patterns are single expressions or statements.
-    // We want to find the first meaningful node.
-    let mut pattern_node = None;
-    for i in 0..root_node.named_child_count() {
-        let child = root_node.named_child(i).unwrap();
-        if config
-            .pattern_matching
-            .statement_nodes
-            .iter()
-            .any(|s| s == child.kind())
-        {
-            pattern_node = Some(child);
-            break;
-        }
-    }
-
-    if pattern_node.is_none() {
-        pattern_node = root_node.named_child(0);
-    }
-
-    let pattern_node = pattern_node.ok_or_else(|| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>("No named nodes found in pattern")
-    })?;
+    let pattern_node = pattern_root(root_node)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     Ok(node_to_ir(py, pattern_node, source.as_bytes(), &config).into())
 }
@@ -3986,6 +3984,9 @@ fn node_to_ir<'a>(
     source: &[u8],
     config: &LanguageConfig,
 ) -> Bound<'a, PyDict> {
+    if config.pattern_matching.concrete_syntax {
+        return syntax_to_ir(py, node, source, config);
+    }
     let dict = PyDict::new(py);
     let kind = node.kind();
     let pm = &config.pattern_matching;
@@ -4874,8 +4875,19 @@ fn node_to_ir<'a>(
         }
     }
 
+    syntax_to_ir(py, node, source, config)
+}
+
+#[cfg(feature = "python")]
+fn syntax_to_ir<'a>(
+    py: Python<'a>,
+    node: Node,
+    source: &[u8],
+    config: &LanguageConfig,
+) -> Bound<'a, PyDict> {
+    let dict = PyDict::new(py);
     dict.set_item("type", "syntax").unwrap();
-    dict.set_item("kind", kind).unwrap();
+    dict.set_item("kind", node.kind()).unwrap();
     let children: Vec<_> = node
         .children(&mut node.walk())
         .filter(|n| !n.is_extra())
@@ -4885,7 +4897,7 @@ fn node_to_ir<'a>(
     } else {
         let patterns = PyList::empty(py);
         for child in children {
-            patterns.append(ir(child)).unwrap();
+            patterns.append(node_to_ir(py, child, source, config)).unwrap();
         }
         dict.set_item("children", patterns).unwrap();
     }
