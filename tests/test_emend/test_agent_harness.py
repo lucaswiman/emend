@@ -107,6 +107,15 @@ def test_script_handles_map_arguments_and_shared_subgoals():
     assert scripted_proof(goals + [dict(hypotheses={}, goal="Unknown X")], catalog) == (None, 0)
 
 
+def test_negative_control_can_use_a_contradiction_on_another_space():
+    from benchmarks.agent.lean_controls import scripted_proof
+
+    data = [dict(name="P.implies", head="B", needs=["A"], type="demo", unary=True, explicit=0)]
+    goals = [dict(goal="¬ C X", hypotheses={"p": "A Y", "n": "¬ B Y"})]
+    proof, _ = scripted_proof(goals, data)
+    assert proof == "by\n  intro step\n  exact ‹¬ B Y› (P.implies)"
+
+
 def test_no_reusing_workspace_or_traversal(tmp_path):
     from benchmarks.agent.isolate import write_sources
     folder = tmp_path / "case"

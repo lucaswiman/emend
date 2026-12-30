@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,11 @@ import tempfile
 from emend.component_selector import parse_extended_selector
 from emend.emend_core import require_component_range
 from emend.transform import find_pattern
+from emend.pi_sandbox import MAX_TRIAL_BYTES
+
+# /tmp is a private tmpfs in every worker. A candidate can print its
+# filename, so a random directory would make diagnostic feedback drift.
+BUILD = Path("/tmp/emend-build")
 
 
 def outside_bodies(path, source, suite):
@@ -75,8 +81,9 @@ def compile_and_run(path, suite):
     tests = suite["cases"]
     stdio = suite.get("kind") == "stdio"
     driver = "" if stdio else driver_for(lang, tests)
-    with tempfile.TemporaryDirectory() as tmp:
-        main = Path(tmp) / ("main" + lang)
+    BUILD.mkdir()
+    try:
+        main = BUILD / ("main" + lang)
         main.write_text(suite["prelude"] + "\n" + path.read_text() + "\n" + driver + "\n")
         commands = {
             ".rs": [["rustc", "--edition=2021", "-Awarnings", "-C", "linker=gcc", "main.rs"], ["./main"]],
@@ -85,18 +92,18 @@ def compile_and_run(path, suite):
             ".py": [["/usr/bin/python3", "-P", "-B", "-S", "main.py"]],
         }[lang]
         for cmd in commands[:-1]:
-            _, failure = execute(cmd, tmp, compiling=True)
+            _, failure = execute(cmd, BUILD, compiling=True)
             if failure:
                 return failure
         if stdio:
             for stdin, expected in tests:
-                text, failure = execute(commands[-1], tmp, stdin)
+                text, failure = execute(commands[-1], BUILD, stdin)
                 if failure:
                     return failure
                 if text != expected.strip():
                     return f"Input {stdin[:200]!r} returned {text[:150]!r}, expected {expected.strip()[:150]!r}."
             return ""
-        text, failure = execute(commands[-1], tmp)
+        text, failure = execute(commands[-1], BUILD)
         if failure:
             return failure
         values = text.splitlines()
@@ -105,7 +112,9 @@ def compile_and_run(path, suite):
         for value, (arg, expected) in zip(values, tests):
             if value != str(expected):
                 return f"run({arg}) returned {value[:100]}, expected {expected}."
-    return ""
+        return ""
+    finally:
+        shutil.rmtree(BUILD)
 
 
 def check(path, suite):
@@ -134,7 +143,7 @@ if __name__ == "__main__":
         def smoke():
             return check(target, public) or "Public checks passed."
 
-        file_server(target, smoke, assist=arm == "emend").run()
+        file_server(target, smoke, assist=arm == "emend", max_bytes=MAX_TRIAL_BYTES).run()
     elif mode == "grade":
         data = json.load(sys.stdin)
         failure = check(target, data)

@@ -104,6 +104,46 @@ def test_closed_session_at_budget(cap, field, event):
     assert len(r["calls"]) == 1
 
 
+@pytest.mark.parametrize("turns,limit,status", [
+    ([("luna", "length", 8)], 30, "output_limit"),
+    ([("luna", "stop", 8)], 7, "output_limit"),
+    ([("luna", "stop", 8)], 8, "ok"),
+    ([("other", "toolUse", 2), ("luna", "stop", 5)], 10, "error"),
+])
+def test_completed_stream_cannot_bypass_budget_or_change_model(monkeypatch, turns, limit, status):
+    import io
+    import json
+    import subprocess
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    events = [{"type": "session", "id": "done"}]
+    for model, reason, count in turns:
+        events.append({"type": "message_end", "message": {
+            "role": "assistant", "model": model, "stopReason": reason, "usage": {"output": count}}})
+    events.append({"type": "agent_settled", "aborted": False})
+    proc = SimpleNamespace(stdout=io.StringIO("".join(json.dumps(e) + "\n" for e in events)),
+                           wait=lambda **kw: 0, poll=lambda: 0)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: nullcontext(proc))
+    assert run_agent(["pi"], timeout=10, max_output=limit)["status"] == status
+
+
+def test_nested_proof_uses_project_module_path_without_running_lakefile(tmp_path):
+    from emend.pi_lean import Target
+    from emend.project_config import PROJECT_MARKERS, find_project_root
+
+    root = tmp_path / "source"
+    (root / "Pkg").mkdir(parents=True)
+    (root / "lakefile.lean").write_text("import Lake")
+    (root / "Pkg" / "Main.lean").write_text("theorem ok : True := by trivial\n")
+    target = Target.read(root, "Pkg/Main.lean::ok[proof]")
+    staged = tmp_path / "work"
+    path = target.stage(staged)
+    assert path.read_bytes() == target.masked
+    assert not (staged / "lakefile.lean").exists()
+    assert find_project_root(path, markers=PROJECT_MARKERS["lean"]) == staged
+
+
 @pytest.mark.parametrize("apply", [False, True])
 def test_focused_editor_stages_and_validates_a_copy(tmp_path, monkeypatch, apply):
     from argparse import Namespace

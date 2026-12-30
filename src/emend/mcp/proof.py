@@ -35,8 +35,8 @@ def recommendations(state, catalog):
     if not path and len(goals) > 1:
         path = plan(catalog, goals[0])
     if path:
-        includes_map = any(item.get("maps") for item in path)
-        if includes_map:
+        if any(item.get("maps") for item in path) or any(
+                " → " in ty for ty in goals[0]["hypotheses"].values()):
             def step(item):
                 maps = " using " + ", ".join(item["maps"]) if item.get("maps") else ""
                 return f"{item['head']} {item['carrier']}{maps} via {format_signatures([item])}"

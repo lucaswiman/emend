@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import Counter
-import json
 from pathlib import Path
 from string import ascii_uppercase
 from typing import Callable
@@ -10,9 +9,8 @@ from typing import Callable
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
-from emend.mcp.edit import transform
-from emend.mcp.find import search
-from emend.transform import find_pattern
+from emend.edit_session import EditSession, publish_verified_source
+from emend.transform import find_pattern, replace_pattern
 
 
 def call_patterns(path: Path) -> list[str]:
@@ -27,10 +25,10 @@ def call_patterns(path: Path) -> list[str]:
     return [f"{n} × {pattern}" for pattern, n in counts.most_common(6) if n > 1]
 
 
-def file_server(path: Path, check: Callable[[], str], *, assist=True):
+def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes: int | None = None):
     """Bind the path once. The caller supplies a checker appropriate for this task."""
     app = MCPServer("emend")
-    history: list[tuple[str, str]] = []
+    history: list[tuple[bytes, bytes]] = []
     readonly = ToolAnnotations(readOnlyHint=True)
 
     @app.tool(annotations=readonly)
@@ -48,64 +46,69 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True):
         """Check the current source. Edits already run this check automatically."""
         return check()
 
-    def change(action):
-        before = path.read_text()
-        try:
-            details = action()
-        except (ValueError, OSError) as error:
-            return f"Edit failed: {error}"
-        after = path.read_text()
+    def change(before: bytes, source: str, details: str):
+        after = source.encode()
+        if max_bytes is not None and len(after) > max_bytes:
+            return f"Edit exceeds the {max_bytes} byte limit."
         if after == before:
-            return "No change. " + (details or "")
+            return "No change."
+        publish_verified_source(path, before, after)
         history.append((before, after))
         return f"{details}\n{test()}"
-
-    def replace_content(contents: str, message: str):
-        path.write_text(contents)
-        return message
 
     @app.tool()
     def edit(old: str, new: str, all_matches: bool = False) -> str:
         """Replace exact literal text. Set all_matches for every occurrence. Applies and tests."""
-        source = path.read_text()
+        before = path.read_bytes()
+        source = before.decode().replace("\r\n", "\n")
         count = source.count(old)
         if not old or not count or (count != 1 and not all_matches):
             return f"No change. Found {count} occurrences. Use a unique nonempty fragment or all_matches."
-        return change(lambda: replace_content(source.replace(old, new), f"Edited {count} sites."))
+        if max_bytes and len(source.encode()) + count * (len(new.encode()) - len(old.encode())) > max_bytes:
+            return f"Edit exceeds the {max_bytes} byte limit."
+        return change(before, source.replace(old, new), f"Edited {count} sites.")
 
     @app.tool()
     def write(source: str) -> str:
         """Replace the editable file with this complete source and run the check."""
-        return change(lambda: replace_content(source, "File updated."))
+        return change(path.read_bytes(), source, "File updated.")
 
     @app.tool()
     def undo() -> str:
         """Undo the last change to this file."""
-        if not history or path.read_text() != history[-1][1]:
+        if not history or path.read_bytes() != history[-1][1]:
             return "No matching edit to undo."
-        before, _ = history.pop()
-        return replace_content(before, "Reverted the last change.")
+        before, after = history[-1]
+        publish_verified_source(path, after, before)
+        history.pop()
+        return "Reverted the last change."
 
     if assist:
         @app.tool(annotations=readonly)
         def matches(pattern: str) -> str:
             """Find structural matches. Example: old($X, $Y) captures nested argument expressions."""
             try:
-                data = json.loads(search(mode="code", query=pattern, files=[str(path)], output="json"))
-                return f'{data["count"]} matches\n' + "\n".join(
-                    f'{m["line"]} {m["code"]}' for m in data["matches"][:16])
+                found = find_pattern(pattern, str(path))
+                return f"{len(found)} matches\n" + "\n".join(
+                    f"{m.line} {m.matched_text or m.node_text}" for m in found[:16])
             except ValueError as error:
                 return f"Invalid pattern: {error}"
 
         @app.tool()
         def rewrite(pattern: str, replacement: str) -> str:
             """Apply a structural rewrite everywhere and test. Example: old($X, $Y) to new($Y, ($X) * 2)."""
-            def do():
-                diff = transform(operation="replace", path=str(path), pattern=pattern,
-                                 replacement=replacement, apply=True)
-                return diff if len(diff) <= 1200 else diff[:1070] + "\n…\n" + diff[-100:]
-
-            return change(do)
+            before = path.read_bytes()
+            try:
+                with EditSession() as edits:
+                    diff, count = replace_pattern(pattern, replacement, str(path), apply=True)
+                    updated = edits.read(path)
+            except ValueError as error:
+                return f"Edit failed: {error}"
+            if not count:
+                return "No matches found."
+            if len(diff) > 1150:
+                diff = diff[:1050] + "\n…\n" + diff[-100:]
+            return change(before, updated, f"{diff}\n{count} replacement(s) applied.")
 
     return app
 

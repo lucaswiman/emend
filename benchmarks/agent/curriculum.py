@@ -27,7 +27,7 @@ def index_for(task):
 
 @lru_cache(maxsize=1)
 def _all():
-    records = [*TASKS, *workbook("Routes"), *workbook("Transfers")]
+    records = [*TASKS, *workbook("Routes"), *workbook("Transfers"), *workbook("Bridges")]
     for dataset, suite in (("tbe", "checkpoints"), ("workbook", "workbook")):
         records.extend(public_lean(row, suite) for row in read_rows(dataset))
     for language in SUFFIX:
@@ -65,7 +65,7 @@ def manifest():
         "counts": dict(sorted(counts.items())),
         "tasks_sha256": digest([asdict(t) for t in rows]),
         "data": {str(p.relative_to(DATA)): sha256(p.read_bytes()).hexdigest()
-                 for p in sorted(DATA.rglob("*.jsonl"))},
+                 for p in sorted(DATA.rglob("*")) if p.suffix in {".jsonl", ".ids"}},
     }
 
 

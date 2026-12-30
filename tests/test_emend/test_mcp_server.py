@@ -283,16 +283,33 @@ def test_focused_structural_edits_and_undo(tmp_path, filename, source):
     assert target.read_text() == source
     tools["edit"]("old", "other")
     assert "other" not in target.read_text()
-    assert tools["write"](source) and target.read_text() == source
+    updated = source.replace("old", "newer")
+    assert "ok" in tools["write"](updated) and target.read_text() == updated
+    assert checks == [1, 1]
     assert "rewrite" not in {t.name for t in file_server(target, lambda: "", assist=False)._tool_manager.list_tools()}
 
 
-def test_edit_without_component_returns_actionable_error(tmp_path):
+def test_focused_edits_respect_the_workspace_limit_before_publication(tmp_path):
+    from emend.mcp.file import file_server
+    target = tmp_path / "file.py"
+    source = "old(0)\nold(0)\n"
+    target.write_text(source)
+    app = file_server(target, lambda: pytest.fail("oversize edit was applied"), max_bytes=20)
+    tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    assert "limit" in tools["write"]("α" * 11)
+    assert "limit" in tools["edit"]("old", "a_very_long_name", True)
+    assert "limit" in tools["rewrite"]("old($X)", "a_very_long_name($X)")
+    assert target.read_text() == source
+    assert "No matching edit" in tools["undo"]()
+
+
+@pytest.mark.parametrize("value", ["def greet(name): return 10", ""])
+def test_edit_without_component_returns_actionable_error(tmp_path, value):
     path = tmp_path / "sample.py"
     original = "def greet(name): return name\n"
     path.write_text(original)
     reply = transform(operation="edit", selector=f"{path}::greet",
-                      value="def greet(name): return 10", apply=True)
+                      value=value, apply=True)
     assert "[body]" in json.loads(reply)["error"]
     assert path.read_text() == original
 

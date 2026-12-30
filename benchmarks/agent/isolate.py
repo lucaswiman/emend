@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from emend.pi_sandbox import compiler_box
+from emend.pi_sandbox import MAX_TRIAL_BYTES, compiler_box
 
 
 def write_sources(directory, files):
@@ -20,7 +20,7 @@ def read_sources(directory, names):
     result = {}
     for name in names:
         path = directory / name
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 100_000:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_TRIAL_BYTES:
             raise ValueError(f"Invalid trial file: {name}")
         result[name] = path.read_text(encoding="utf-8")
     return result

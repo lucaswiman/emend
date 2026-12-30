@@ -84,31 +84,15 @@ def exercism_rows(directory):
                        uuids=[uid for uid, _, _ in group])
 
 
-def workbook_rows(directory, jobs=3):
-    """Screen in source order, independently of parallel completion order."""
-    from concurrent.futures import ThreadPoolExecutor
-    from tempfile import TemporaryDirectory
-
-    candidates = list(lean_candidates(directory))
-    with TemporaryDirectory() as tmp, ThreadPoolExecutor(jobs) as pool:
-        index = Path(tmp) / "empty"
-        index.touch()
-        for level in (1, 2, 3):
-            rows = [r for r in candidates if r["level"] == level]
-            count = 0
-            for i in range(0, len(rows), jobs):
-                batch = rows[i:i+jobs]
-                valid = pool.map(lambda row: validate_lean(row, index), batch)
-                for row, success in zip(batch, valid):
-                    if success:
-                        yield row
-                        count += 1
-                        if count == 40:
-                            break
-                if count == 40:
-                    break
-            if count != 40:
-                raise ValueError(f"Only {count} verified proofs available for level {level}")
+def workbook_rows(directory):
+    """Use the exact indices that passed screening, regardless of local compiler behavior."""
+    source = json.loads(check(directory / "lean_workbook.json", LEAN_SHA).read_bytes())
+    ids = (DATA / "workbook.ids").read_text().splitlines()
+    for i in map(int, ids):
+        row = lean_entry(i, source[i])
+        if not row:
+            raise ValueError(f"Invalid workbook selection at {i}")
+        yield row
 
 
 def lean_entry(i, row):
@@ -135,19 +119,6 @@ def lean_entry(i, row):
                 level=1 + (len(proof) > 60) + (len(proof) > 120))
 
 
-def lean_candidates(directory):
-    rows = json.loads(check(directory / "lean_workbook.json", LEAN_SHA).read_bytes())
-    seen = set()
-    for i, row in enumerate(rows):
-        if not row["tags"] or {"number_theory", "modular_arithmetic", "trigonometry"}.intersection(row["tags"]):
-            continue
-        item = lean_entry(i, row)
-        if (item and len(item["proof"]) < 420 and len(item["statement"]) < 310
-                and item["statement"] not in seen):
-            seen.add(item["statement"])
-            yield item
-
-
 def code_rows(directory):
     import duckdb
 
@@ -155,7 +126,7 @@ def code_rows(directory):
     with duckdb.connect() as db:
         rows = db.execute("""
             SELECT id, split, generator_family, difficulty, problem, public_tests,
-                   verification_info.test_cases, reference_solution, semantic_group_id
+                   verification_info.test_cases, reference_solution, semantic_group_id, parameters_json
             FROM read_parquet(?) WHERE split = 'train'
             QUALIFY row_number() OVER (
                 PARTITION BY generator_family, difficulty ORDER BY id
@@ -164,7 +135,7 @@ def code_rows(directory):
         """, [str(path)]).fetchall()
     counts = defaultdict(int)
     groups = set()
-    for uid, split, family, level, problem, public, hidden, reference, group in rows:
+    for uid, split, family, level, problem, public, hidden, reference, group, params in rows:
         key = (family, level)
         if group in groups or counts[key] >= 2:
             continue
@@ -176,7 +147,7 @@ def code_rows(directory):
         groups.add(group)
         counts[key] += 1
         yield dict(id=uid, split=split, family=family, difficulty=level, group=group,
-                   problem=problem, reference=reference,
+                   problem=problem, reference=reference, parameters=json.loads(params),
                    public=[[r["input"], r["output"]] for r in public],
                    hidden=[[r["input"], r["output"]] for r in hidden])
     if len(counts) != 60 or set(counts.values()) != {2}:
@@ -241,3 +212,67 @@ def validate_lean(row, index):
         if result.returncode:
             raise ValueError(f"Control failed on {row['id']}: {result.stderr[-500:]}")
         return json.loads(result.stdout)["verified"]
+
+
+def compare_snapshot(name, rows, output):
+    """Materialize into a separate directory only after a byte-for-byte comparison."""
+    expected = DATA / (name + ".jsonl")
+    data = "".join(canonical(r) + "\n" for r in rows).encode()
+    if data != expected.read_bytes():
+        raise ValueError(f"Snapshot drift for {name}")
+    if output is not None:
+        path = output / (name + ".jsonl")
+        path.parent.mkdir(exist_ok=True, parents=True)
+        with path.open("xb") as dest:
+            dest.write(data)
+    print(name, hashlib.sha256(data).hexdigest(), flush=True)
+
+
+def build_indices(output):
+    from emend.languages.lean import premises
+    from .tasks import header
+
+    tool = Path(premises.__file__).with_name("Premises.lean")
+    headers = {s: header(s.capitalize()) for s in ("topology", "routes", "transfers", "bridges")}
+    headers.update(workbook=LEAN_HEADER, checkpoints=read_rows("tbe")[0]["header"])
+    for name, source in headers.items():
+        data = subprocess.check_output(["lean", "--run", str(tool), "--stdin"],
+                                       input=source.encode(), timeout=180)
+        rows = [json.loads(line) for line in data.split(b"\n") if line]
+        if name not in {"transfers", "bridges"}:
+            # These catalogs were frozen before directional metadata.
+            for row in rows:
+                row.pop("transfer", None)
+        compare_snapshot("signatures/" + name, rows, output)
+
+
+def main():
+    import argparse
+    from concurrent.futures import ThreadPoolExecutor
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset", choices=("oellm", "exercism", "workbook", "tbe", "indices", "verify"))
+    parser.add_argument("directory", type=Path, nargs="?", default=Path.cwd())
+    parser.add_argument("--out", type=Path, help="Also write byte-identical copies to a fresh destination")
+    parser.add_argument("--jobs", type=int, default=2)
+    args = parser.parse_args()
+    if args.dataset == "indices":
+        build_indices(args.out)
+    elif args.dataset == "verify":
+        rows = read_rows("workbook") + read_rows("tbe")
+        with ThreadPoolExecutor(args.jobs) as pool:
+            def verify(row):
+                index = "checkpoints" if "header" in row else "workbook"
+                if not validate_lean(row, DATA / "signatures" / (index + ".jsonl")):
+                    raise ValueError(f"Invalid Lean reference for {row['id']}")
+                return row["id"]
+            for uid in pool.map(verify, rows):
+                print(uid, "ok", flush=True)
+    else:
+        sources = {"oellm": code_rows, "exercism": exercism_rows, "workbook": workbook_rows,
+                   "tbe": checkpoints}
+        compare_snapshot(args.dataset, sources[args.dataset](args.directory), args.out)
+
+
+if __name__ == "__main__":
+    main()

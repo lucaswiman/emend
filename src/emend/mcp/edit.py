@@ -207,7 +207,7 @@ def transform(
     if op in {"edit", "add", "remove"}:
         if not selector:
             return json.dumps({"error": f"{op} requires selector"})
-        if op == "edit" and value and not parse_extended_selector(selector).component:
+        if op == "edit" and not parse_extended_selector(selector).component:
             return json.dumps({"error": "edit needs a component such as [body], [returns] or "
                                "[proof]. Supply only its contents. Use replace for patterns."})
         mode = "set" if op == "edit" else op

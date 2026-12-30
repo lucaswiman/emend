@@ -45,7 +45,8 @@ def topology(name, statement, argument, *, split="test", family=None, suite="top
     source += "theorem trial " + statement + " := by sorry\n"
     question = "Formalize this argument. " + argument if argument else "Prove this Lean theorem."
     return Task(name, family or name, split, "lean", {"Task.lean": source},
-                question + "\n\n" + source, suite=suite)
+                question + "\n\n" + source, suite=suite,
+                level=int(name.rsplit("_", 1)[1]) if suite == "bridges" else 1)
 
 
 DEV = [
@@ -81,9 +82,10 @@ def workbook(book="Topology"):
         if book == "Transfers":
             # Different map hypotheses can transfer the same property.
             family = {"quotient": "normal", "closed": "full", "retract": "meta"}.get(family, family)
+        split = "dev" if name.startswith("dev_") else "test"
         yield topology(name, declaration.removeprefix("theorem " + name + " ").removesuffix(":=").strip(),
                        comment[3:-2].strip() if book == "Topology" else "",
-                       family=family, split="dev" if name.startswith("dev_") else "test",
+                       family=family, split="train" if book == "Bridges" else split,
                        suite=book.lower())
         start = right
 

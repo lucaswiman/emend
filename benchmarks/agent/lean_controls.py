@@ -17,11 +17,12 @@ def script(target, steps):
     """Translate the first suggested path literally. No retries, lookup or repair."""
     if not steps:
         return None
-    carrier = target.split()[-1]
     lines = ["by"]
     if target.startswith("¬"):
         lines.append("  intro step")
     for i, rule in enumerate(steps):
+        # A contradiction may already be available on a different type.
+        carrier = rule.get("carrier", target.split()[-1])
         application = rule["name"] + " (by assumption)" * rule["explicit"]
         if i < len(steps) - 1:
             lines.append(f"  have : {rule['head']} {carrier} := {application}")
@@ -94,7 +95,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--book", choices=["Topology", "Routes", "Transfers"], default="Routes")
+    parser.add_argument("--book", choices=["Topology", "Routes", "Transfers", "Bridges"], default="Routes")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     catalog = [json.loads(line) for line in args.index.read_text().split("\n") if line]

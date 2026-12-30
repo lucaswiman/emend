@@ -12,6 +12,8 @@ import threading
 
 from emend.pi import runtime
 
+MAX_TRIAL_BYTES = 100_000
+
 
 def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=()):
     """Mount only the task, interpreter, runtime and compiled dependencies."""
@@ -20,6 +22,7 @@ def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=
         "--new-session", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
         "--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8",
         "--setenv", "RAYON_NUM_THREADS", "2", "--setenv", "LEAN_NUM_THREADS", "2",
+        "--setenv", "PYTHONHASHSEED", "0", "--setenv", "TZ", "UTC",
         "--symlink", "usr/lib", "/lib", "--symlink", "usr/bin", "/bin",
         "--bind" if writable else "--ro-bind", str(directory), "/project", "--chdir", "/project",
     ]

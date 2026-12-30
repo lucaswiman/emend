@@ -32,6 +32,21 @@ def test_public_program_fixtures_are_balanced_and_have_no_eval_rows():
     for r in rows:
         assert len(r["public"]) == 2 and len(r["hidden"]) >= 10
         assert not ({x for x, y in r["public"]} & {x for x, y in r["hidden"]})
+        assert r["parameters"] and all(isinstance(k, str) for k in r["parameters"])
+
+
+def test_each_program_port_has_a_typed_positive_control():
+    from benchmarks.agent.training import code_training
+    from benchmarks.agent.programs import SUFFIX
+    from benchmarks.agent.controls import solution_for
+    for lang in SUFFIX:
+        for task in code_training(lang):
+            solution = solution_for(task)
+            assert solution and solution not in task.files.values()
+            if task.suite == "rlvr":
+                assert {"python": "sys.stdin", "typescript": "readFileSync", "rust": "fn main()"}[lang] in solution
+            elif task.suite == "exercism":
+                assert {"python": "def run(", "typescript": "function run(", "rust": "fn run("}[lang] in solution
 
 
 @pytest.mark.parametrize("lang", ["python", "rust", "typescript"])
@@ -80,11 +95,13 @@ def test_stdio_commands_reject_bad_output_or_timeout(tmp_path, monkeypatch):
     from benchmarks.agent import program_worker as worker
 
     path = tmp_path / "client.py"
+    monkeypatch.setattr(worker, "BUILD", tmp_path / "compiled")
     path.write_text("pass")
     suite = {"kind": "stdio", "prelude": "", "cases": [["4\n", "16\n"], ["5\n", "25\n"]]}
     replies = iter(["16\n", "25\n", "16\n", "23\n", "16\n" + " " * 6000, "25\n"])
 
     def fake(cmd, *, cwd, input, stdout, **kw):
+        assert cwd == worker.BUILD
         assert input in [b"4\n", b"5\n"]
         stdout.write(next(replies).encode())
         return worker.subprocess.CompletedProcess(cmd, 0)
@@ -117,7 +134,30 @@ def test_schedule_is_indexable_and_keeps_training_separate():
     assert len(select(suite="workbook", level=3)) == 40
     with pytest.raises(ValueError):
         select(suite="checkpoints")
-    assert manifest() == manifest()
+    assert sum(manifest()["counts"].values()) == len(ids)
+
+
+def test_bridges_to_topology_are_unhinted_mathlib_training_tasks():
+    from benchmarks.agent.curriculum import select, index_for
+    from collections import Counter
+
+    bridges = select(suite="bridges")
+    assert Counter(t.level for t in bridges) == {1: 4, 2: 4, 3: 4, 4: 4, 5: 4}
+    assert index_for(bridges[0]).stat().st_size > 0
+    for task in bridges:
+        assert task.language == "lean" and "TopologyByExample" not in task.prompt
+        assert "theorem trial" in task.prompt and "exact " not in task.prompt
+        assert task.files["Task.lean"].endswith(":= by sorry\n")
+
+
+def test_rebuild_checks_byte_identity_and_leaves_snapshot_unchanged(tmp_path):
+    from benchmarks.agent.public_data import compare_snapshot, read_rows
+
+    compare_snapshot("workbook", read_rows("workbook"), tmp_path)
+    assert (tmp_path / "workbook.jsonl").exists()
+    with pytest.raises(ValueError, match="drift"):
+        compare_snapshot("workbook", [], tmp_path)
+    assert len(read_rows("workbook")) == 120
 
 
 @pytest.fixture

@@ -92,11 +92,17 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
         args, stdout=subprocess.PIPE, stderr=errors, cwd=cwd, start_new_session=True,
     ) as proc:
+        stopped = threading.Lock()
+
         def halt(reason):
             nonlocal stop
-            if stop or proc.poll() is not None:
+            with stopped:
+                if stop:
+                    return
+                # Events already in the stdout pipe still count after Pi exits.
+                stop = reason
+            if proc.poll() is not None:
                 return
-            stop = reason
             try:
                 # Give the launcher time to clean up private mounts.
                 os.killpg(proc.pid, signal.SIGINT)
@@ -122,7 +128,11 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
                 elif kind == "message_end" and event["message"].get("role") == "assistant":
                     msg = event["message"]
                     usage = msg.get("usage", {})
-                    row["model"] = msg.get("model")
+                    model = msg.get("model")
+                    if model and row.setdefault("model", model) != model:
+                        row["error"] = "Pi changed models during the session"
+                        halt("error")
+                        break
                     row["turns"] += 1
                     row["text"] = _visible(msg.get("content", []))
                     row["finish"] = msg.get("stopReason")
@@ -132,17 +142,18 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
                     row["output"] += usage.get("output", 0)
                     row["cache_read"] += usage.get("cacheRead", 0)
                     row["estimated_usd"] += usage.get("cost", {}).get("total", 0)
-                    if max_output and row["output"] > max_output:
+                    if row["finish"] == "length" or (max_output and row["output"] > max_output):
                         halt("output_limit")
+                        break
                 elif kind == "tool_execution_start":
-                    if max_calls and len(calls) >= max_calls:
+                    if max_calls and len(row["calls"]) >= max_calls:
                         halt("call_limit")
                         break
                     call = {"tool": event["toolName"], "args": event["args"]}
                     calls[event["toolCallId"]] = call
                     row["calls"].append(call)
                 elif kind == "tool_execution_end":
-                    call = calls[event["toolCallId"]]
+                    call = calls.pop(event["toolCallId"])
                     call["error"] = event.get("isError", False)
                     call["result"] = _visible(event["result"].get("content", []))
                     call["ms"] = event.get("durationMs")
@@ -157,7 +168,7 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
             code = proc.wait()
             if stop and stop != "settled":
                 row["status"] = stop
-            elif (settled and (not code or stop == "settled") and row["session"]
+            elif (settled and not calls and (not code or stop == "settled") and row["session"]
                   and row.get("finish") == "stop"):
                 row["status"] = "ok"
             else:

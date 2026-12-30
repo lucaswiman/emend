@@ -39,8 +39,8 @@ class Target:
         root = project.resolve()
         sel = parse_extended_selector(selector)
         if (sel.language != "lean" or sel.component != "proof" or not sel.symbol_path
-                or sel.accessor or sel.has_wildcards() or sel.has_file_glob()
-                or sel.pseudo_class or sel.type_filter or sel.line_range):
+                or sel.accessor is not None or sel.has_wildcards() or sel.has_file_glob()
+                or sel.pseudo_class or sel.type_filter or sel.line_start is not None):
             raise ValueError("Use one exact file.lean::Namespace.theorem[proof] selector")
         path = (root / sel.file_path).resolve()
         relative = path.relative_to(root)
@@ -65,6 +65,15 @@ class Target:
 
     def publish(self, proof: str):
         publish_verified_source(self.path, self.original, self.splice(proof))
+
+    def stage(self, folder: Path) -> Path:
+        source = folder / self.relative
+        source.parent.mkdir(parents=True, mode=0o700)
+        # Anchor Lean's module name at the project root. The compiler binary
+        # and search path have already been resolved, no Lake build is needed.
+        (folder / "lean-toolchain").touch()
+        source.write_bytes(self.masked)
+        return source
 
 
 def toolchain(project: Path):
@@ -107,9 +116,7 @@ def solve(args, task: str, prompt: str | None):
     flags = agent_args(args.model, args.thinking, system, task + "\n\n" + target.statement + " by sorry")
     with tempfile.TemporaryDirectory(prefix="emend-proof-") as tmp:
         folder = Path(tmp) / "work"
-        source = folder / target.relative
-        source.parent.mkdir(parents=True, mode=0o700)
-        source.write_bytes(target.masked)
+        source = target.stage(folder)
         box = compiler_box(folder, lean=toolchain(project))
         catalog = _checked([*box, "--", "lean", "--run", str(tool), "--stdin"], target.masked)
         index = Path(tmp) / "catalog"
