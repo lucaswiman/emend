@@ -93,6 +93,32 @@ the difference between arms. Report the guide as part of the policy.
 When enabled, the interface chooses when to require a specialized tool.
 The model still has to choose a working rewrite or construct a proof.
 
+### Locked evaluation
+
+After development, freeze one policy for all three sets. Use three
+workers feeding a single GPU slot. Each row starts in a new directory.
+For each set report verified tasks and all tokens for every arm, and
+paired changes for assisted versus direct and assisted versus basic.
+Report language and suite results separately. In particular, separate
+the Lean tasks that can access project lemmas from those with only Mathlib.
+
+| Set | Split | Seed | Selection |
+|---|---|---:|---|
+| Primary | test | 437197 | All 194 tasks |
+| Harder transfer | challenge | 437453 | All 73 tasks |
+| Supplement | train | 420283 | Four per language and suite, 56 tasks |
+
+The supplement checks programming exercises beyond the SDK migrations.
+It includes 12 Exercism, 8 Multi-SWE, 12 standard I/O and 12 migration tasks
+plus four each from the Lean workbook, practice and bridges. The standard
+I/O tool sets and prompts are identical across the two interactive arms.
+Check them as a negative control. Choose the first seed from 420271
+upward that excludes the four repository replay fixtures by task name,
+including translations. The SHA-256 of the sorted list of IDs serialized
+with the curriculum's `digest` is
+`8b5cf27af640f57b46c36e98df634ec1763b8dbf95dd133f24b1c9962e72f853`.
+This is training data. Keep it separate from the primary comparison.
+
 ## Inference host
 
 The test machine has an 8 GiB RTX 4060 Ti and CUDA 12.6. Everything
@@ -146,6 +172,17 @@ ssh -N -o ExitOnForwardFailure=yes -L "$private/qwen.sock:$work/qwen.sock" "$rem
 From the repository root in a second shell, set `private` to the printed
 local directory. For a server on the gym host set `private=$work`.
 Use a new output directory for every run.
+
+For one quick comparison use a complete task ID. The same command runs
+all three arms and saves a replayable archive.
+
+```bash
+python -m benchmarks.local_mcp run --socket "$private/qwen.sock" --seed 23 \
+  --split train --task python/migration/load_8 --sampling qwen --guided --out "$private/one"
+python -m benchmarks.local_mcp check "$private/one/episodes.jsonl.gz" --replay
+```
+
+For the two unrestricted development pilots, run the following commands.
 
 ```bash
 python -m benchmarks.local_mcp run --socket "$private/qwen.sock" \

@@ -308,3 +308,23 @@ def test_guided_policy_does_not_change_a_prior_request_after_more_steps():
     assert policy.request() != previous
     assert first == previous
     assert first["messages"] == policy.request()["messages"][:2]
+
+
+def test_local_subsets_are_reconstructed_from_the_seed_and_stay_in_split():
+    from benchmarks.agent.curriculum import digest
+    from benchmarks.local_mcp import subset
+
+    header = dict(split="train", seed=420283)
+    task = "python/migration/load_8"
+    assert [t.id for t in subset(header | {"task": task})] == [task]
+    cases = subset(header | {"per_suite": 4})
+    assert len(cases) == 56
+    assert all(t.split == "train" for t in cases)
+    assert set(Counter((t.language, t.suite) for t in cases).values()) == {4}
+    assert digest(sorted(t.id for t in cases)) == "8b5cf27af640f57b46c36e98df634ec1763b8dbf95dd133f24b1c9962e72f853"
+    assert len(subset(dict(split="test", seed=437197))) == 194
+    assert len(subset(dict(split="challenge", seed=437453))) == 73
+    for bad in (dict(task=task, split="test"), dict(task=task, per_suite=1),
+                dict(task="made-up"), dict(per_suite=0), dict(per_suite=True)):
+        with pytest.raises(ValueError):
+            subset(header | bad)

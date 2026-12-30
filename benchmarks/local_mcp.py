@@ -16,6 +16,7 @@ from benchmarks.agent.curriculum import SPLITS, digest, release, select
 from benchmarks.agent.public_data import canonical
 from benchmarks.agent.rl import EmendEnv, replay
 from benchmarks.agent.run import LONG
+from benchmarks.compare_mcp import choose
 from benchmarks.compare_results import intervals
 
 ARMS = ("direct", "raw", "emend")
@@ -23,6 +24,21 @@ SAMPLING = {
     "greedy": dict(temperature=0),
     "qwen": dict(temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5),
 }
+
+
+def subset(header):
+    """Rebuild the task list before ordering the arms, including on offline checks."""
+    task, per_suite = header.get("task"), header.get("per_suite")
+    if per_suite is not None:
+        if type(per_suite) is not int or per_suite < 1 or task is not None:
+            raise ValueError("Select a single task or a positive sample size per suite")
+        return choose([header["split"]], header["seed"], per_suite=per_suite)
+    tasks = select(split=header["split"])
+    if task is not None:
+        tasks = [t for t in tasks if t.id == task]
+        if len(tasks) != 1:
+            raise ValueError("Expected one full task ID from the selected split")
+    return tasks
 
 
 def schedule(tasks, seed):
@@ -347,7 +363,7 @@ def summary(rows, families):
 
 def audit(header, records, jobs=0):
     split = header["split"]
-    tasks = {t.id: t for t in select(split=split)}
+    tasks = {t.id: t for t in subset(header)}
     if header["release"] != release(split) or header["budget"] != LONG:
         raise ValueError("Different release or budget")
     families = {t.id: (t.suite, t.family) for t in tasks.values()}
@@ -372,6 +388,8 @@ def audit(header, records, jobs=0):
             groups["mathlib" if task.mathlib_only else "lean-project"].append(row)
         else:
             groups["programs"].append(row)
+            is_stdio = json.loads(task.files["public.json"]).get("kind") == "stdio"
+            groups["stdio" if is_stdio else "file"].append(row)
     if jobs:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             traces = (r[a]["trace"] for r in records for a in ARMS)
@@ -391,6 +409,9 @@ def run(args):
                   context=server["default_generation_settings"]["n_ctx"],
                   adapter=sha256(Path(__file__).read_bytes()).hexdigest(),
                   split=args.split, seed=args.seed, jobs=args.jobs, budget=LONG, release=release(args.split))
+    if args.task is not None or args.per_suite is not None:
+        header.update(task=args.task, per_suite=args.per_suite)
+    plan = schedule(subset(header), args.seed)
     manifest = args.out / "protocol.json"
     if args.resume:
         if json.loads(manifest.read_bytes()) != header:
@@ -398,7 +419,6 @@ def run(args):
     else:
         args.out.mkdir(mode=0o700, parents=True)
         manifest.write_text(canonical(header))
-    plan = schedule(select(split=args.split), args.seed)
     stop = threading.Event()
 
     def sample(indexed):
@@ -428,6 +448,9 @@ def main():
     sample.add_argument("--socket", type=Path, required=True)
     sample.add_argument("--out", type=Path, required=True)
     sample.add_argument("--split", choices=SPLITS, default="dev")
+    group = sample.add_mutually_exclusive_group()
+    group.add_argument("--task", help="One full task ID, e.g. python/migration/load_8 on the training split")
+    group.add_argument("--per-suite", type=int, help="Fixed sample per language and suite, before pairing")
     sample.add_argument("--seed", type=int, required=True)
     sample.add_argument("--sampling", choices=SAMPLING, default="greedy")
     sample.add_argument("--guided", action="store_true", help="Narrow each turn to actions suited to the public state")
