@@ -140,13 +140,15 @@ The [exploratory breakdown](MCP_PROTOCOL.md#where-the-savings-come-from) shows h
 * On the remaining 652 exercises outside routes, transfers and SDK migrations, Luna went from 611 to 618 verified. The 5.65% saving had an interval of −10.08% to 18.85%. Looking just at the 229 Lean tasks outside routes and transfers, solves went from 189 to 195 with a 6.66% saving (−10.72% to 22.10%).
 * On 32 original Topology by Example test theorems, solves rose from eight to 11. The verification interval for the change was −6.45 to +25.71 percentage points. The 20 standalone theorems went from eight to ten, and the 12 hard checkpoints from zero to one (`disjoint_of_open_extensions`). Token savings on these 32 were 2.45% (−26.96% to 24.11%). These data leave substantial uncertainty about transfer to difficult new mathematics.
 
-#### A concurrency failure
+#### Concurrent edits in two sessions
 
-In the unassisted Rust `width` session, five edits returned generic errors. Luna successfully repeated all five and the session used 32,105 tokens. Both arms earned the reward. The pair stays in the table. Excluding both sessions changes the result to 785 → 814 on 854 tasks with 50.75% savings.
+Five edits in the unassisted Rust `width` session and one in the unassisted Python `dev_order` session returned generic errors. Luna repeated each failed call with the same arguments and succeeded. Both arms earned the reward on both tasks. The two raw sessions used 32,105 and 21,690 tokens respectively. Both pairs stay in the table. Excluding them changes the result to 784 → 813 on 853 tasks with 50.68% savings.
 
-We sent the first edit and read, then submitted the next 11 edits concurrently to a fresh copy of the same task. In four runs on `05c94c1`, four to eight edits failed per run. The server reported 23 stale writes and three file lock conflicts. Sequential delivery passed. The server now orders actions within each workspace, including checks and undo. All 12 repeat batches on the revised code passed every intermediate check and the hidden grade. Three further repetitions on the clean `fb6c7fb` install also passed.
+For Rust we sent the first edit and read, then submitted the next 11 edits concurrently to a fresh copy of the same task. In four runs on `05c94c1`, four to eight edits failed per run. The server reported 23 stale writes and three file lock conflicts. Sequential delivery passed. The server now orders actions within each workspace, including checks and undo. All 12 repeat batches on the revised code passed every intermediate check and the hidden grade. Three further repetitions on the clean `fb6c7fb` install also passed.
 
-[Ordered playback of all 19 original calls](MCP_PROTOCOL.md#concurrent-edits-in-the-original-server) reproduced the exact final file and reward. Feedback diverged from call four through the end because the edits worked on the first attempt. This session failed exact replay.
+For Python we sent two initial edits and then the ten remaining distinct edits together. Four runs on `0905cb3` had four to six conflicts each. All eight batches on `fb6c7fb` passed every intermediate check and the hidden grade.
+
+[Ordered playback of all 19 Rust and 13 Python calls](MCP_PROTOCOL.md#concurrent-edits-in-the-original-server) reproduced both final files and rewards. Feedback changed on Rust calls 4–19 and Python calls 3–5 because the edits worked on the first attempt. Neither session passed exact replay.
 
 ## Offline controls on the selected build
 

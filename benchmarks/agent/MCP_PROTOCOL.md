@@ -263,9 +263,9 @@ By default a different error string, an interrupted call or any action after ter
 
 ### Concurrent edits in the original server
 
-One original session in the raw arm of `release-control` did not serialize its Rust edits. The old server let synchronous MCP handlers edit the same file concurrently. Pi logged only a generic error for five edits. In controlled repetitions with the same inputs, different calls encountered a locked or changed source. The model repeated each of the five edits and earned the reward. The ordered gym cannot reproduce that thread schedule. A strict transcript comparison should fail for this episode, including with `--pi-client`.
+Two sessions in the raw arm of `release-control` sent multiple edits to one file per turn. The old server let synchronous MCP handlers edit the same file concurrently. Pi recorded generic errors for five Rust edits and one Python edit. In controlled repetitions, different calls encountered a locked or changed source. The model repeated each failed edit and earned both rewards. The ordered gym cannot reproduce the exact thread schedules. A strict transcript comparison should fail for these episodes, including with `--pi-client`.
 
-The following **outcome check** submits every action in order, including the five retries, and tests the resulting bytes and independent grade. Run it on the reviewed build from the repository root. It checks one specific session. It also reports how dropping the entire pair would change the comparison. No observed score or token count is replaced.
+The following **outcome check** submits every action in order, including the retries, and tests the resulting bytes and independent grade. Run it on the reviewed build from the repository root. It locates the affected sessions in this archive and reports how dropping both complete pairs would change the comparison. No observed score or token count is replaced.
 
 ```bash
 python - <<'PY'
@@ -276,33 +276,35 @@ from benchmarks.agent.rl import EmendEnv
 from benchmarks.compare_results import load, summarize
 
 _, tasks, pairs, _ = load(Path("benchmarks/agent/results/mcp/release-control.jsonl.gz"))
-task = tasks["rust/editing/width"]
-episode, = [p["before"] for p in pairs if p["id"] == task.id]
-calls = episode["actions"]
-failed = []
-for i, event in enumerate(calls):
-    if not event["error"]:
+clean = []
+for pair in pairs:
+    episode = pair["before"]
+    calls = episode["actions"]
+    conflicts = [i for i, a in enumerate(calls) if a["name"] == "edit" and a["error"]
+                 and a["feedback"] == digest("Error executing tool edit")]
+    if not conflicts:
+        clean.append(pair)
         continue
-    assert event["name"] == "edit" and event["feedback"] == digest("Error executing tool edit")
-    assert any(a["name"] == "edit" and a["arguments"] == event["arguments"] and not a["error"]
-               for a in calls[i+1:])
-    failed.append(i+1)
-assert failed == [4, 5, 8, 9, 11]
-with EmendEnv(split=task.split, language=task.language, suite=task.suite, arm="raw") as env:
-    env.reset(options={"id": task.id})
-    changed = []
-    for i, event in enumerate(calls, 1):
-        result, _, done, cut, _ = env.step({"name": event["name"], "arguments": event["arguments"]})
-        assert not result["error"] and not (done or cut)
-        if digest(result["result"]) != event["feedback"]:
-            changed.append(i)
-    _, reward, done, cut, _ = env.step({"name": "finish"})
-    files = {**task.files, json.loads(task.tests)["file"]: episode["submission"]}
-    assert env.trace()["submission"] == digest([files, None])
-    assert done and not cut and reward == 1 and episode["verified"]
-    print("Replies with different content", changed)
-    print("Final file and grade matched")
-other = summarize([p for p in pairs if p["id"] != task.id])
+    task = tasks[pair["id"]]
+    assert len(calls) > episode["turns"]
+    for i in conflicts:
+        assert any(a["name"] == "edit" and a["arguments"] == calls[i]["arguments"] and not a["error"]
+                   for a in calls[i+1:])
+    with EmendEnv(split=task.split, language=task.language, suite=task.suite, arm="raw") as env:
+        env.reset(options={"id": task.id})
+        changed = []
+        for i, event in enumerate(calls, 1):
+            result, _, done, cut, _ = env.step({"name": event["name"], "arguments": event["arguments"]})
+            assert not result["error"] and not (done or cut)
+            if digest(result["result"]) != event["feedback"]:
+                changed.append(i)
+        _, reward, done, cut, _ = env.step({"name": "finish"})
+        files = {**task.files, json.loads(task.tests)["file"]: episode["submission"]}
+        assert env.trace()["submission"] == digest([files, None])
+        assert done and not cut and reward == 1 and episode["verified"]
+        print(task.id, episode["total_tokens"], pair["after"]["total_tokens"], changed)
+assert len(clean) == len(pairs) - 2
+other = summarize(clean)
 print(other["pairs"], other["before"]["solved"], other["after"]["solved"], other["savings_pct"])
 PY
 ```
