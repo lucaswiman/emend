@@ -188,7 +188,7 @@ PY
 
 ### Where the savings come from
 
-We noticed the large contribution of routes, transfers and migrations after `control-off`. This descriptive check separates these two groups from all other tasks, including unsuccessful sessions. It prints the task count, verified counts, net token saving, percentage saving and number of assisted sessions using `rewrite`, followed by family intervals. The last two subsets overlap the remainder. The report groups `lean/standalone` and `lean/checkpoints` together in prose when discussing the 32 original test theorems.
+We noticed the large contribution of routes, transfers and migrations after `control-off`. This descriptive check separates these two groups from all other tasks, including unsuccessful sessions. It prints the task count, verified counts, net token saving, percentage saving and number of assisted sessions using `rewrite`, followed by family intervals. The original test and other Lean subsets overlap the remainder. The reasoning comparison also reports the sensitivity to excluding both sides of pairs where either agent hit a limit. The report groups `lean/standalone` and `lean/checkpoints` together in prose when discussing the 32 original test theorems.
 
 ```bash
 python - <<'PY'
@@ -203,7 +203,7 @@ def group(task):
         return "SDK migration"
     return "remainder"
 
-for study in ("control-off", "release-control", "final-low"):
+for study in ("control-off", "release-control", "final-low", "release-effort"):
     path = Path("benchmarks/agent/results/mcp") / (study + ".jsonl.gz")
     header, tasks, rows, excluded = load(path)
     families = {t.id: (t.suite, t.family) for t in tasks.values()}
@@ -211,6 +211,10 @@ for study in ("control-off", "release-control", "final-low"):
                for name in ("routes and transfers", "SDK migration", "remainder")}
     subsets["original test"] = [p for p in rows if tasks[p["id"]].suite in {"standalone", "checkpoints"}]
     subsets["other Lean"] = [p for p in subsets["remainder"] if tasks[p["id"]].language == "lean"]
+    if study == "release-effort":
+        under_limit = [p for p in rows if all(p[arm]["status"] == "ok" for arm in ("before", "after"))]
+        subsets["without capped pairs"] = under_limit
+        subsets["Python without capped pairs"] = [p for p in under_limit if tasks[p["id"]].language == "python"]
     for name, subset in subsets.items():
         result = summarize(subset)
         used = sum(any(c["name"] == "rewrite" for c in p["after"]["actions"]) for p in subset)

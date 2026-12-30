@@ -48,6 +48,29 @@ The 111 SDK migrations account for all 13 revised programming misses. They went 
 
 Two Rust tasks reached the 40-call cap. On `descending` Luna swapped the size and index, then kept wrapping earlier edits in new arithmetic. On `retries` it missed the initial attempt and cycled through several versions. The two runs used 403,080 tokens in total. The Pi protocol already counted these as failures. We also ran both final submissions through the grader separately. Both compiled and failed the first public case. In a separate offline check we replayed the first four calls of each, used `undo` to recover the original file and supplied the [reference template](#a-deterministic-check-of-the-migration-failures). Both recovered episodes passed and replayed exactly. These assisted recoveries earned no study credit.
 
+## Isolating the reasoning setting
+
+In [`release-effort`](results/mcp/release-effort.jsonl.gz) we changed just the reasoning setting on `0905cb3`. Turning it off **added six verified tasks and used 13.65% more tokens**. We saw 15 wins and nine losses, a change of +0.70 percentage points (95% family interval −0.33 to +1.72). The interval for token savings was −37.77% to +2.42%. Neither effect has a clear direction across task families.
+
+| Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
+|---|---:|---:|---:|---:|---:|
+| All | 855 | 807 → 813 | 5,973,828 → 6,789,406 | −13.65% | −14.17% |
+| Lean | 321 | 284 → 291 | 4,867,383 → 5,388,437 | −10.71% | −24.65% |
+| Python | 174 | 173 → 171 | 311,056 → 661,571 | −112.69% | −3.11% |
+| Rust | 180 | 175 → 176 | 354,036 → 345,367 | 2.45% | 4.78% |
+| TypeScript | 180 | 175 → 175 | 441,353 → 394,031 | 10.72% | −1.16% |
+| Test split | 194 | 161 → 163 | 3,344,350 → 4,302,234 | −28.64% | −35.97% |
+| Programming | 534 | 523 → 522 | 1,106,445 → 1,400,969 | −26.62% | 0.34% |
+| File edits | 174 | 163 → 162 | 560,549 → 848,046 | −51.29% | 2.88% |
+| Complete programs | 360 | 360 → 360 | 545,896 → 552,923 | −1.29% | −1.29% |
+
+Pi recorded `none` for all 3,013 turns at off, with zero reasoning tokens. At low, the provider reported just 5,288 reasoning tokens in 2,939 turns. Turning reasoning off added 76 tool calls and 815,578 tokens, of which 745,363 were cache reads. The median pair used one more token at off.
+
+* On 32 original Topology by Example test theorems, Luna verified nine at low and 13 at off, including one and two of the 12 hardest checkpoints respectively. The interval for the solve change spans −3.45 to +29.41 percentage points. These tasks used 507,161 more tokens at off.
+* All complete programs passed at both settings. The 111 SDK migrations went from 102 to 99 verified. With the 92 constructed routes and transfers and the SDK migrations set aside, the other 652 tasks went from 614 to 622, using 8.93% more tokens at off.
+* Three sessions reached 40 calls. At low, TypeScript `capacity` tried 20 different rewrites and undid 19. At off, Python `descending` made 15 rewrites and 12 whole-file submissions, spending 337,257 tokens. [Separate grading](MCP_PROTOCOL.md#inspect-budget-stops) confirmed both final files failed. Lean `lindelof_of_proper` used 20 lookups and 15 rejected proof proposals at off. Both sides failed each of these three tasks.
+* The primary analysis retains all three pairs. Dropping just the Python pair reduces the apparent Python cost increase from 112.69% to 9.73%. Dropping all three pairs leaves a 9.03% increase over 852 tasks, with the same solve counts. These exclusions are exploratory.
+
 ## First complete comparison
 
 With prompts and low reasoning held fixed, changing the tools and proof feedback alone saved **12.27%** of provider tokens across 855 tasks. Luna solved nine tasks it previously missed and missed twelve it previously solved. The 95% family bootstrap interval for savings was −3.78% to 26.19%. The pass-rate difference was −0.35 percentage points with an interval of −1.38 to +0.62 points. Both intervals include zero.
