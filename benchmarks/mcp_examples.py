@@ -82,11 +82,31 @@ SELECTIVE = {
                 "Move the two old facts to current. Preserve all declarations and the rule.",
                 {"old(1)": "current(1)", "old(2)": "current(2)"}),
 }
-SUITES = {"basic": EXAMPLES, "selective": SELECTIVE}
+# This time the agent has no file path and no declaration for the target.
+# Preserve at least one literal occurrence in every language.
+_USE = ("Rename both calls from archive to catalog.", {"archive(": "catalog("})
+DISCOVERY = {
+    "python": ('def forward(value):\n    return archive(value), archive("archive")\n', *_USE),
+    "typescript": ('function forward(x) { return [archive(x), archive("archive")]; }\n', *_USE),
+    "rust": ('fn forward(x: &str) { archive(x); archive("archive"); }\n', *_USE),
+    "lean": ('-- archive\ndef forward := (archive 4, archive 5)\n',
+             "Use catalog in place of archive for both calls.", {"archive ": "catalog "}),
+    "css": ('.archive { display: grid; }\n.archive:hover { content: "archive"; }\n',
+            "Rename both archive class selectors to catalog.", {".archive": ".catalog"}),
+    "html": ('<!-- archive --><h2>archive</h2><footer>archive</footer>\n',
+             "Replace both visible occurrences of archive with catalog.", {">archive<": ">catalog<"}),
+    "sql": ("SELECT 'archive' FROM archive;\nSELECT id FROM archive;\n",
+            "Switch both queries from the archive table to catalog.", {"FROM archive": "FROM catalog"}),
+    "jinja2": ("{# archive #}\n{{ archive(a) }} / {{ archive(b) }}\n", *_USE),
+    "datalog": ('archive("archive").\narchive("reports").\n',
+                "Move both archive facts to catalog.", {"archive(": "catalog("}),
+}
+SUITES = {"basic": EXAMPLES, "selective": SELECTIVE, "discovery": DISCOVERY}
 
 
 def cases(suite="basic"):
-    for scope in ("project", "file"):
+    scopes = ("project",) if suite == "discovery" else ("project", "file")
+    for scope in scopes:
         for lang in sorted(get_all_languages()):
             source, task, edits = SUITES[suite][lang]
             expected = source
@@ -94,7 +114,9 @@ def cases(suite="basic"):
                 expected = expected.replace(old, new)
             for ext in sorted(get_extensions(lang)):
                 name = f"sample.{ext}"
-                prompt = f"In {name}, {task} Keep formatting and all other code exactly unchanged. Apply the change."
+                context = ("Locate the file in this project. Preserve strings and comments."
+                           if suite == "discovery" else f"In {name},")
+                prompt = f"{context} {task} Keep formatting and all other code exactly unchanged. Apply the change."
                 yield Example(scope, name, source, prompt, expected)
 
 
@@ -164,7 +186,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--run", action="store_true", help="Sample fresh Pi sessions and save the results")
-    parser.add_argument("--suite", choices=SUITES, help="Use selective to include similar sites that must stay unchanged")
+    parser.add_argument("--suite", choices=SUITES, help="Selective has lookalikes. Discovery omits the filename.")
     parser.add_argument("--thinking", choices=THINKING, help="Use this setting when sampling or require it in an archive")
     args = parser.parse_args()
     if args.run:

@@ -22,6 +22,7 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `control-off` | `06766bf` raw | `06766bf` | off → off | 617993 | 5 | All |
 | `final-off` | `3211595` | `3b1552f` | low → off | 622901 | 5 | All |
 | `final-low` | `3211595` | `3b1552f` | low → low | 271979 | 5 | All |
+| `release-effort` | selected release | same release | low → off | 702109 | 5 | All |
 | `off-dev` | `3211595` | `204d1d8` | off → off | 4093 | 2 | Dev |
 | `starter-train` | `204d1d8` | `6fc7dd4` | low → low | 7814 | 2 | Code sample |
 | `direct-train` | `204d1d8` | `55b3e89` | low → low | 7814 | 2 | Code sample |
@@ -57,6 +58,27 @@ The complete `direct-low` results were available before planning `final-low`. Ru
 The report also separates programming tasks (`programs`) by public fixture type. `stdio` is whole-program submission and `file` is the remaining file editing tasks. Inspect both when comparing raw and assisted agents, since only the latter group of programming tasks exposes different tools in that comparison.
 
 For both final comparisons we froze `3b1552f6a6dbaab9d431fd03cac2ecc87d889f08` with the original `direct` proof guidance and the new stop hook. The short prompt had already lost five practice solves with only two tasks pending in that suite. Even winning both remaining pairs could not meet the prompt rule. The final runs change neither the budget nor the task set. The RL reset instructions also tell a policy how to use `finish`. The Pi instructions use Pi's own completion convention.
+
+### Isolate the reasoning setting
+
+The first low-to-off comparison changed the harness at the same time. It saved tokens overall and lost some file edits. To isolate reasoning, run one more complete comparison with **both sides on the same selected release** after the project editing checks. Compare low with off using seed 702109 and five workers, changing only the reasoning option. Keep all task splits, the long budget and the same replacement rule. Report file edits, complete programs and Lean separately as well as the overall result. Treat these as follow-ups on the same curriculum.
+
+To confirm that later changes to the standalone Pi prompts and project tools leave gym inputs unchanged, run the following in each built revision with the pinned toolchains on `PATH`. Compare the two output files with `cmp`. This covers the actual starting observation, including every action schema and the available budget, and the Pi system prompt for every assisted task. Replay still checks the full implementation hash.
+
+```bash
+python - <<'PY' > initial.jsonl
+from benchmarks.agent.curriculum import digest, select
+from benchmarks.agent.rl import EmendEnv
+from benchmarks.agent.run import LONG, system
+import json
+for split in ("train", "dev", "test"):
+    with EmendEnv(split=split) as env:
+        for task in select(split=split):
+            observation, info = env.reset(options={"id": task.id})
+            assert info["id"] == task.id
+            print(json.dumps([task.id, digest(observation), digest(system(task, LONG))]), flush=True)
+PY
+```
 
 ### Interpreting tool activity
 
@@ -142,3 +164,5 @@ Run `python -m benchmarks.mcp_examples PATH.jsonl --run --thinking off` once wit
 Four wrong but parseable edits at `3b1552f` with reasoning off motivated a development check of shared guidance on structural and literal edits. Compare both suites at low and off, with all 38 sessions fresh each time. Retain the change if it improves the off selective count, preserves the low selective count or improves it, and still gets every basic edit right. Report calls and tokens as well. These are repeated examples used for development. This change is confined to project tool descriptions and the Pi project and single-file launch prompts. The gym uses its own prompts and tools.
 
 At `fd68ba1` the off selective count improved to 35. Two whole-file submissions lost the final newline and a SQL edit changed a string. For a follow-up, try explicit advice to start with a local edit and a bare-name rewrite example in `--file`. Include the project search corrections at `7e7646b`. Apply the same criteria and require more selective successes across both settings than the best qualifying earlier version. Count every missing newline as a failure. The benchmark and gym workers stay fixed.
+
+For a separate search check, run `--suite discovery --thinking off` once on `3b1552f` and once on the selected release. Each of the 19 prompts omits the filename. The project has no local declaration of the target name. Each task asks for two changes while preserving a comment or string containing that name. Keep all outcomes and report successes, calls and tokens without further selection on this set.

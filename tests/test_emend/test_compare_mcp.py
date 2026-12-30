@@ -370,6 +370,24 @@ def test_live_examples_cover_every_extension_and_require_actual_edits(suite):
         assert not passed(case, dict(result, status="timeout"))
 
 
+def test_discovery_requires_finding_code_without_a_filename(tmp_path):
+    from benchmarks.mcp_examples import cases, passed
+    from emend.language_registry import get_all_languages, get_extensions
+    from emend.transform import replace_pattern
+
+    tasks = list(cases("discovery"))
+    assert {case.name for case in tasks} == {"sample." + ext for lang in get_all_languages()
+                                             for ext in get_extensions(lang)}
+    for case in tasks:
+        assert case.scope == "project" and case.name not in case.prompt
+        target = tmp_path / case.name
+        target.write_text(case.source)
+        _, count = replace_pattern("archive", "catalog", str(target), strict=True, apply=True)
+        assert count == 2
+        assert "archive" in case.expected
+        assert passed(case, dict(status="ok", source=target.read_text(), files=[case.name])), case.name
+
+
 def test_each_selective_edit_has_a_single_structural_solution(tmp_path):
     from benchmarks.mcp_examples import cases
     from emend.language_registry import detect_language
