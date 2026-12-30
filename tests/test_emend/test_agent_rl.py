@@ -32,3 +32,231 @@ def test_public_program_fixtures_are_balanced_and_have_no_eval_rows():
     for r in rows:
         assert len(r["public"]) == 2 and len(r["hidden"]) >= 10
         assert not ({x for x, y in r["public"]} & {x for x, y in r["hidden"]})
+
+
+@pytest.mark.parametrize("lang", ["python", "rust", "typescript"])
+def test_program_training_suites_keep_private_tests_out_of_the_workspace(lang):
+    from benchmarks.agent.training import code_training
+    from benchmarks.agent.run import grading_input, system, LONG
+    from collections import Counter
+
+    tasks = list(code_training(lang))
+    assert len({t.id for t in tasks}) == len(tasks)
+    assert Counter(t.suite for t in tasks) == {"exercism": 12, "rlvr": 120, "migration": 24}
+    for t in tasks:
+        assert t.split == "train" and 1 <= t.level <= 5
+        public = json.loads(t.files["public.json"])
+        assert set(t.files) == {public["file"], "public.json"}
+        assert "solution" not in public
+        tests = json.loads(grading_input(t, t.files, None))
+        assert "solution" not in tests and "old_api" not in tests
+        assert len(tests["cases"]) > len(public["cases"]) == 2
+        assert tests["cases"][:2] == public["cases"]
+        assert not {str(v) for v, _ in public["cases"]} & {str(v) for v, _ in tests["cases"][2:]}
+        if t.suite == "rlvr":
+            assert tests["kind"] == "stdio" and "standard input" in t.prompt
+            assert "signature" not in system(t, LONG)
+            assert ("Python 3" in t.prompt) == (lang == "python")
+        if t.suite == "migration":
+            assert tests["count"] in {2, 4, 8, 10}
+
+
+def test_exercism_cases_are_traceable_across_ports():
+    from benchmarks.agent.public_data import read_rows
+    from benchmarks.agent.training import exercise
+
+    rows = read_rows("exercism")
+    ids = [k for r in rows for k in r["uuids"]]
+    assert len(ids) == len(set(ids)) >= 70
+    assert len({r["family"] for r in rows}) == 8
+    for row in rows:
+        assert len(row["uuids"]) == len(row["cases"])
+        assert len({exercise(lang, row).family for lang in ["python", "typescript", "rust"]}) == 1
+        suite = json.loads(exercise("python", row).tests)
+        assert len(suite["cases"]) >= 10 and suite["solution"]
+
+
+def test_stdio_commands_reject_bad_output_or_timeout(tmp_path, monkeypatch):
+    from benchmarks.agent import program_worker as worker
+
+    path = tmp_path / "client.py"
+    path.write_text("pass")
+    suite = {"kind": "stdio", "prelude": "", "cases": [["4\n", "16\n"], ["5\n", "25\n"]]}
+    replies = iter(["16\n", "25\n", "16\n", "23\n", "16\n" + " " * 6000, "25\n"])
+
+    def fake(cmd, *, cwd, input, stdout, **kw):
+        assert input in [b"4\n", b"5\n"]
+        stdout.write(next(replies).encode())
+        return worker.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(worker.subprocess, "run", fake)
+    assert not worker.check(path, suite)
+    assert worker.check(path, suite)
+    assert worker.check(path, suite)
+    def timeout(*args, **kwargs):
+        raise worker.subprocess.TimeoutExpired(args[0], 1)
+    monkeypatch.setattr(worker.subprocess, "run", timeout)
+    assert "timed out" in worker.check(path, suite)
+
+
+def test_schedule_is_indexable_and_keeps_training_separate():
+    from benchmarks.agent.curriculum import select, schedule, manifest
+
+    train = select()
+    dev = select(split="dev")
+    test = select(split="test")
+    ids = {t.id for t in train + dev + test}
+    assert len(ids) == len(train) + len(test) + len(dev)
+    assert len(dev) == 17 and len(test) >= 174
+    assert {t.language for t in train} == {"lean", "rust", "typescript", "python"}
+    assert not {t.suite for t in train} & {t.suite for t in test + dev}
+    assert [t.id for t in schedule(train, 12)] == [t.id for t in schedule(train[::-1], 12)]
+    assert [t.level for t in schedule(train, 12)] == sorted(t.level for t in train)
+    assert schedule(train, 12, 1) != schedule(train, 12)
+    assert schedule(train, 11) != schedule(train, 12)
+    assert len(select(suite="workbook", level=3)) == 40
+    with pytest.raises(ValueError):
+        select(suite="checkpoints")
+    assert manifest() == manifest()
+
+
+@pytest.fixture
+def simulated(monkeypatch):
+    from benchmarks.agent import rl
+    from contextlib import contextmanager
+
+    history = []
+
+    @contextmanager
+    def session(path, task, arm, index, budget):
+        from types import SimpleNamespace
+
+        def call(name, args):
+            if name == "prove":
+                return ("VERIFIED" if args.get("proof") == "by rfl" else "Rejected."), False
+            public = json.loads((path / "public.json").read_text())
+            target = path / public["file"]
+            if name == "write":
+                target.write_text(args["source"])
+            return target.read_text(), False
+
+        names = ["prove"] if task.language == "lean" else ["read", "write"]
+        history.append(path)
+        yield SimpleNamespace(call=call, tools=[dict(name=n) for n in names])
+
+    def grade(task, arm, files, proof, index, budget):
+        return {"verified": proof == "by rfl" or "answer" in files.values(),
+                "reason": "SECRET withheld test"}
+
+    monkeypatch.setattr(rl, "session", session)
+    monkeypatch.setattr(rl, "grade", grade)
+    monkeypatch.setattr(rl, "runtime", lambda task: {"example": "pinned"})
+    return history
+
+
+def test_env_rollouts_are_reproducible_and_do_not_carry_edits(simulated):
+    from benchmarks.agent.rl import EmendEnv, replay
+
+    with EmendEnv(language="python", suite="migration", seed=123) as env:
+        obs, info = env.reset()
+        assert "answer" not in str(obs) and "solution" not in obs and "public.json" not in str(obs)
+        assert {tool["name"] for tool in obs["tools"]} == {"read", "write", "finish"}
+        action = {"name": "mcp__emend__write", "arguments": {"source": "answer"}}
+        new, r, done, cut, _ = env.step(action)
+        assert (r, done, cut) == (0, False, False) and new["result"] == "answer"
+        action["arguments"]["source"] = "tamper"
+        _, r, done, cut, _ = env.step({"name": "finish"})
+        assert (r, done, cut) == (1.0, True, False)
+        record = env.trace()
+        assert "SECRET" not in str(record) and "tamper" not in str(record)
+        assert not simulated[0].exists()
+        with pytest.raises(RuntimeError):
+            env.step({"name": "read"})
+        assert env.reset(seed=123) == (obs, info)
+        assert "answer" not in env.step({"name": "read"})[0]["result"]
+        assert env.reset()[1]["id"] != info["id"]
+        assert env.reset(options={"episode": 0}) == (obs, info)
+        with pytest.raises(ValueError):
+            env.reset(options={"id": "python/editing/swap"})
+    assert replay(record) == record
+    record["steps"][0]["observation"]["result"] = "tampered"
+    with pytest.raises(ValueError, match="step 1"):
+        replay(record)
+    assert len(set(simulated)) == len(simulated) and not any(p.exists() for p in simulated)
+
+
+def test_malformed_action_costs_a_call_and_lean_stops_on_limits(simulated):
+    from benchmarks.agent.rl import EmendEnv, replay
+    proof = {"name": "prove", "arguments": {"proof": "by rfl"}}
+    with EmendEnv(language="lean", suite="workbook", attempts=1, max_calls=2) as env:
+        env.reset()
+        obs, reward, terminated, truncated, _ = env.step({"name": "run_shell"})
+        assert obs["error"] and not reward and not terminated and not truncated
+        assert env.step(proof)[1:4] == (1.0, True, False)
+        assert replay(env.trace()) == env.trace()
+        env.reset()
+        assert env.step({"name": "prove", "arguments": {"proof": "by sorry"}})[1:4] == (0, False, True)
+        env.reset()
+        env.step(None)
+        assert env.step({"arguments": 1})[1:4] == (0, False, True)
+        record = env.trace()
+        record["runtime"] = {"example": "drift"}
+        with pytest.raises(ValueError, match="runtime"):
+            replay(record)
+
+
+def test_graded_only_at_finish_or_cap_and_infrastructure_errors_are_fatal(simulated, monkeypatch):
+    from benchmarks.agent import rl
+
+    with rl.EmendEnv(language="typescript", max_calls=1) as env:
+        env.reset()
+        _, reward, terminated, truncated, _ = env.step({"name": "write", "arguments": {"source": "answer"}})
+        assert (reward, terminated, truncated) == (1.0, False, True)
+        env.reset()
+        def broken(*args):
+            raise RuntimeError("compiler missing")
+        monkeypatch.setattr(rl, "grade", broken)
+        with pytest.raises(RuntimeError, match="compiler missing"):
+            env.step({"name": "finish"})
+        assert not simulated[-1].exists()
+        with pytest.raises(RuntimeError):
+            env.trace()
+
+
+def test_json_lines_protocol_and_drift_check(simulated):
+    import io
+    from benchmarks.agent.rl import EmendEnv, interact, replay
+
+    commands = [
+        {"op": "reset", "seed": 41, "options": {"id": "rust/migration/tag_4"}},
+        {"op": "step", "action": {"name": "read"}},
+        {"op": "step", "action": {"name": "finish"}},
+        {"op": "trace"},
+    ]
+    replies = io.StringIO()
+    with EmendEnv(language="rust") as env:
+        interact(env, io.StringIO("".join(json.dumps(v) + "\n" for v in commands)), replies)
+    first, read, end, record = map(json.loads, replies.getvalue().splitlines())
+    assert first["info"]["id"] == "rust/migration/tag_4"
+    assert read["observation"]["name"] == "read"
+    assert end["terminated"] and end["reward"] == 0
+    assert replay(record) == record
+    record["submission"] = "changed"
+    with pytest.raises(ValueError, match="submission"):
+        replay(record)
+
+
+def test_core_task_lock_and_trace_validation(simulated):
+    from benchmarks.agent.rl import EmendEnv, replay
+    from benchmarks.agent.curriculum import manifest, LOCK
+
+    assert json.loads(LOCK.read_bytes()) == manifest()
+    with pytest.raises(ValueError):
+        EmendEnv(max_calls=0)
+    with EmendEnv(language="lean", arm="raw") as env:
+        env.reset(options={"episode": 131})
+        env.step({"name": "finish"})
+        record = env.trace()
+    record["release"] = "wrong"
+    with pytest.raises(ValueError, match="curriculum"):
+        replay(record)

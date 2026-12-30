@@ -1,0 +1,81 @@
+"""The versioned curriculum. Selection is explicit and independent of RNG state."""
+from collections import Counter
+from dataclasses import asdict
+from functools import lru_cache
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from .programs import programs, SUFFIX
+from .public_data import DATA, canonical, read_rows
+from .tasks import TASKS, public_lean, workbook
+from .training import code_training
+
+VERSION = 1
+LOCK = DATA / "curriculum.lock.json"
+
+
+def digest(obj):
+    return sha256(canonical(obj).encode()).hexdigest()
+
+
+def index_for(task):
+    if task.language == "lean":
+        return DATA / "signatures" / (task.suite + ".jsonl")
+    return None
+
+
+@lru_cache(maxsize=1)
+def _all():
+    records = [*TASKS, *workbook("Routes"), *workbook("Transfers")]
+    for dataset, suite in (("tbe", "checkpoints"), ("workbook", "workbook")):
+        records.extend(public_lean(row, suite) for row in read_rows(dataset))
+    for language in SUFFIX:
+        records.extend(programs(language))
+        records.extend(code_training(language))
+    if len({t.id for t in records}) != len(records):
+        raise ValueError("Duplicate task id")
+    return sorted(records, key=lambda t: t.id)
+
+
+def select(*, split="train", language=None, suite=None, level=None):
+    """Controller objects include private tests. Hand only observations to a policy."""
+    matches = [t for t in _all() if t.split == split
+               and (language is None or t.language == language)
+               and (suite is None or t.suite == suite)
+               and (level is None or t.level == level)]
+    if not matches:
+        raise ValueError("No matching curriculum tasks for this split and filters")
+    return matches
+
+
+def schedule(tasks, seed, epoch=0):
+    """Stable difficulty stages, seeded permutation within each stage."""
+    if type(seed) is not int or type(epoch) is not int or epoch < 0:
+        raise ValueError("Expected integer seed and nonnegative epoch")
+    return sorted(tasks, key=lambda t: (t.level, digest([VERSION, seed, epoch, t.id]), t.id))
+
+
+def manifest():
+    """Lock the actual starter, prompt, graders and examples, including held-out rows."""
+    rows = _all()
+    counts = Counter("/".join((t.split, t.language, t.suite)) for t in rows)
+    return {
+        "version": VERSION,
+        "counts": dict(sorted(counts.items())),
+        "tasks_sha256": digest([asdict(t) for t in rows]),
+        "data": {str(p.relative_to(DATA)): sha256(p.read_bytes()).hexdigest()
+                 for p in sorted(DATA.rglob("*.jsonl"))},
+    }
+
+
+@lru_cache(maxsize=1)
+def release():
+    actual = manifest()
+    if actual != json.loads(LOCK.read_bytes()):
+        raise ValueError("Curriculum changed. Restore the release or rebuild and review the lock.")
+    return digest(actual)
+
+
+def write_lock(path: Path = LOCK):
+    path.write_text(json.dumps(manifest(), indent=2, sort_keys=True) + "\n")

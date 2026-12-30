@@ -1,0 +1,40 @@
+{
+  "counts": {
+    "dev/lean/routes": 4,
+    "dev/lean/topology": 3,
+    "dev/lean/transfers": 4,
+    "dev/python/editing": 2,
+    "dev/rust/editing": 2,
+    "dev/typescript/editing": 2,
+    "test/lean/checkpoints": 12,
+    "test/lean/routes": 40,
+    "test/lean/topology": 30,
+    "test/lean/transfers": 44,
+    "test/python/editing": 16,
+    "test/rust/editing": 16,
+    "test/typescript/editing": 16,
+    "train/lean/workbook": 120,
+    "train/python/exercism": 12,
+    "train/python/migration": 24,
+    "train/python/rlvr": 120,
+    "train/rust/exercism": 12,
+    "train/rust/migration": 24,
+    "train/rust/rlvr": 120,
+    "train/typescript/exercism": 12,
+    "train/typescript/migration": 24,
+    "train/typescript/rlvr": 120
+  },
+  "data": {
+    "exercism.jsonl": "8f720ce6c7fece633ab857d4758cfc24808499a1c126fa8da091ac36cc61d563",
+    "oellm.jsonl": "9bd40cbc95a484d63bb2d7800788e7d833fd1c0f56d712e5c7f831e43cfb29b9",
+    "signatures/checkpoints.jsonl": "7442b17ab3d419cfe5593841c60f870cbcf8b7ac30bbe056e3869f185fb73457",
+    "signatures/routes.jsonl": "113395b3d1eafa1f46601cbb2804355810e287858e8f800218e056cc1b72af5f",
+    "signatures/topology.jsonl": "31e75b6a118ac14dad6d69c9acb793a8547bfc19a5d226c3d9525db7c6e9c5ec",
+    "signatures/transfers.jsonl": "0c08b5c09cc77e60af63ed91e0baaec81909baa8d26450104dd0ac36d075793f",
+    "signatures/workbook.jsonl": "d373d0f8cb2ab72ff3ed016fcc9d77923d2aaf1b8c180c6a365c299e11106ea4",
+    "tbe.jsonl": "4c872eb2dc4ec0efd056ef35c48e6ea7340ac0a5ea7c8628503f471b122e4460",
+    "workbook.jsonl": "6d7e61d55e1c824b6a0acf0994e96953b890c468c282afaf54296d940b4e58d0"
+  },
+  "tasks_sha256": "8d54d45dfc322f9434520a5603f604a68776ff81575b95599b8d9d2b5c3a93ad",
+  "version": 1
+}
