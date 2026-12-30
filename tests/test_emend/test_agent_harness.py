@@ -5,6 +5,7 @@ import pytest
 
 from emend.languages.lean.premises import relevant
 
+
 @pytest.fixture(autouse=True)
 def repo(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
@@ -145,6 +146,31 @@ def test_regrade_also_checks_rejected_proposals_on_unsolved_tasks(monkeypatch):
     with pytest.raises(ValueError, match="rejected proof 2"):
         results.regrade(DEV[0], row)
     assert tested == [None, "by sorry", "by assumption"]
+    with pytest.raises(ValueError, match="tool error"):
+        results.regrade(DEV[0], dict(row, rejected=[], tool_errors=[{"proof": "by assumption"}]))
+
+
+def test_published_blocks_cover_all_held_out_tasks_with_independent_sessions():
+    from collections import Counter
+    from benchmarks.agent.curriculum import select
+    from benchmarks.agent.results import blocks
+
+    observed = Counter()
+    for _, header, tasks, rows in blocks():
+        assert len(rows) == 2 * len(tasks)
+        for row in rows:
+            task = tasks[row["task"]]
+            observed[task.id] += 1
+            assert row["status"] in {"ok", "call_limit", "timeout", "output_limit"}
+            assert sum(row["tools"].values()) <= header["budget"]["max_calls"]
+            if task.language == "lean" and not row["verified"]:
+                assert row["submission"] is None
+                errors = sum(c["tool"] == "prove" for c in row.get("tool_errors", []))
+                assert len(row["rejected"]) + errors == row["tools"].get("prove", 0)
+            else:
+                assert row["submission"]
+    # The guided pilot and its follow-up had separate budgets and sessions.
+    assert observed == Counter({t.id: 4 if t.suite == "topology" else 2 for t in select(split="test")})
 
 
 def test_score_pairs_tasks_not_retries():

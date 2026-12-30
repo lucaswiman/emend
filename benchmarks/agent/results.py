@@ -14,23 +14,13 @@ from .score import efficiency, load_block, paired, prefix
 
 
 RESULTS = Path(__file__).with_name("results")
+STUDIES = json.loads((RESULTS / "studies.json").read_bytes())
 
 
 def export(root, output):
     """Keep counts, resource use and submitted code, including proof attempts on unsolved tasks."""
-    studies = [
-        ("lean-main", "topology", "958404b", []),
-        ("lean-long", "topology", "a8e025a", []),
-        ("routes-main", "routes", "f922044", []),
-        ("checkpoints-main", "checkpoints", "559f2fa", ["checkpoints-frontier-pair"]),
-        ("transfers-main", "transfers", "8fc3125", []),
-        ("standalone-main", "standalone", "f4e6c2b", []),
-        ("code-main-python", "editing", "7282c6e", []),
-        ("code-main-rust", "editing", "7282c6e", []),
-        ("code-main-typescript", "editing", "7282c6e", ["ts-origin-pair"]),
-    ]
     output.mkdir(exist_ok=False, parents=True)
-    for name, suite, revision, replacements in studies:
+    for name, (suite, revision, replacements) in STUDIES.items():
         dirs = [root / location for location in [name, *replacements]]
         active, excluded = load_block(dirs)
         manifests = [json.loads((directory / "manifest.json").read_bytes()) for directory in dirs]
@@ -68,10 +58,23 @@ def export(root, output):
                         raise ValueError(f"Unmatched proof record for {task.id}")
                 if task.language != "lean" and "files" in r:
                     submission = r["files"][json.loads(task.tests)["file"]]
-                record = {k: r[k] for k in ("task", "arm", "verified", "status", "output", "seconds")}
+                record = {k: r[k] for k in ("task", "arm", "verified", "status", "turns", "input",
+                                             "cache_read", "output", "seconds")}
                 record.update(session=digest(r["session"]), tools=dict(tally),
                               first_success=r.get("first_success"), submission=submission,
                               warnings=len(r.get("warnings", [])), group=group)
+                # A schema or execution error is distinct from a Lean rejection.
+                # Save any proposed term so its effect on first success is auditable.
+                failures = []
+                for i, call in enumerate(r["calls"], 1):
+                    if call.get("error"):
+                        tool = call["tool"].removeprefix("mcp__emend__")
+                        failure = dict(call=i, tool=tool, ms=call.get("ms"))
+                        if tool == "prove" and "proof" in call["args"]:
+                            failure["proof"] = call["args"]["proof"]
+                        failures.append(failure)
+                if failures:
+                    record["tool_errors"] = failures
                 if task.language == "lean" and group == "scored" and not r["verified"]:
                     record["rejected"] = [
                         c["args"]["proof"] for c in r["calls"]
@@ -88,8 +91,15 @@ def export(root, output):
 def blocks(directory=RESULTS):
     """Validate the archive, including session uniqueness across blocks and exclusions."""
     seen = set()
-    for path in sorted(directory.glob("*.jsonl")):
+    paths = sorted(directory.glob("*.jsonl"))
+    if {p.stem for p in paths} != set(STUDIES):
+        raise ValueError("Missing or unexpected study in the results archive")
+    for path in paths:
         header, *records = map(json.loads, path.read_bytes().splitlines())
+        suite, revision, replacements = STUDIES[path.stem]
+        if (header["revision"] != revision or header["suite"] != suite
+                or len(header["jobs"]) != len(replacements) + 1):
+            raise ValueError(f"Study definition changed in {path.name}")
         if digest(records) != header["rows_sha256"]:
             raise ValueError(f"Changed results in {path.name}")
         tasks = {t.name: t for t in select(split="test", language=header["language"], suite=header["suite"])}
@@ -126,6 +136,9 @@ def summary(rows):
     for arm in ("raw", "emend"):
         data = [r for r in rows if r["arm"] == arm]
         result[arm] = dict(calls=median(sum(r["tools"].values()) for r in data),
+                           tool_errors=sum(len(r.get("tool_errors", [])) for r in data),
+                           input=median(r["input"] for r in data),
+                           cache_read=median(r["cache_read"] for r in data),
                            tokens=median(r["output"] for r in data),
                            seconds=median(r["seconds"] for r in data),
                            voluntary_failures=sum(r["status"] == "ok" and not r["verified"] for r in data),
@@ -150,6 +163,11 @@ def regrade(task, row):
         audit = grade(task, row["arm"], files, candidate, index_for(task), row["budget"])
         if audit["verified"]:
             raise ValueError(f"Plain Lean accepted rejected proof {i} for {task.id} {row['arm']}")
+    for error in row.get("tool_errors", []):
+        if "proof" in error:
+            audit = grade(task, row["arm"], files, error["proof"], index_for(task), row["budget"])
+            if audit["verified"]:
+                raise ValueError(f"Plain Lean accepted a proof after a tool error for {task.id} {row['arm']}")
 
 
 def main():
