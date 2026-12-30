@@ -188,11 +188,11 @@ def relevant(items: list[dict], goals: list[dict], limit=8) -> list[dict]:
     Ignore type arguments for recall. Lean checks the actual instantiations.
     Include alternatives since two types with the same head need not unify.
     """
-    by_head = defaultdict(list)
+    by_head: defaultdict[str, list[dict]] = defaultdict(list)
     for item in items:
         if item["head"]:
             by_head[item["head"]].append(item)
-    result = {}
+    result: dict[str, dict] = {}
 
     for goal in goals:
         known = {_head(t) for t in goal["hypotheses"].values()}

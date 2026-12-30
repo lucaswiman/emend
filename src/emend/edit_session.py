@@ -134,6 +134,10 @@ def literal_edit(original: bytes, old: str, new: str, *, all_matches: bool,
         raise ValueError("No change. Text not found. Copy the exact text from read, including whitespace.")
     if count > 1 and not all_matches:
         raise ValueError(f"No change. Found {count} occurrences. Use a unique fragment or all_matches.")
+    # str.count and replace skip overlapping matches. A unique edit must
+    # identify one possible start, even for e.g. "aba" in "ababa".
+    if not all_matches and source.find(old) != source.rfind(old):
+        raise ValueError("No change. Found overlapping occurrences. Use a unique fragment or all_matches.")
     # Reject huge expansions before allocating them.
     if max_bytes is not None and len(source.encode()) + count * (len(new.encode()) - len(old.encode())) > max_bytes:
         raise ValueError(f"Edit exceeds the {max_bytes} byte limit.")
@@ -160,6 +164,11 @@ def encode_like(original: bytes, source: str) -> bytes:
         for old, new in zip(before[i:j], range(k, min(l, len(endings)))):
             if old.endswith((b"\r", b"\n")):
                 endings[new] = old[len(old.rstrip(b"\r\n")):]
+    # A lone CR followed by an empty LF line would become one CRLF.
+    # Continue the CR style across such blank lines so read sees both breaks.
+    for i in range(1, len(endings)):
+        if not after[i] and endings[i - 1] == b"\r" and endings[i] == b"\n":
+            endings[i] = b"\r"
     return b"".join(line + ending for line, ending in zip(after, endings)) + after[-1]
 
 

@@ -1202,6 +1202,56 @@ def test_file_edits_preserve_line_endings_and_reject_blank_matches(tmp_path):
     assert target.read_bytes() == source
 
 
+def test_literal_edits_need_a_unique_start_even_when_matches_overlap(tmp_path, monkeypatch):
+    from emend.mcp.file import file_server
+
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "message.py"
+    original = 'message = "ababa"\n'
+    target.write_text(original)
+    project = _agent_tools()
+    focused = file_server(target, lambda: "checked")
+    tools = {t.name: t.fn for t in focused._tool_manager.list_tools()}
+
+    for apply in (False, True):
+        with pytest.raises(ToolError, match="overlap"):
+            project["edit"](target.name, "aba", "x", apply=apply)
+    assert "overlap" in tools["edit"]("aba", "x")
+    assert "No matching edit" in tools["undo"]()
+    assert target.read_text() == original
+    # Explicit replace-all follows the usual left-to-right, non-overlapping rule.
+    assert "checked" in tools["edit"]("aba", "x", all_matches=True)
+    assert target.read_text() == 'message = "xba"\n'
+
+
+@pytest.mark.parametrize("before,old,new", [
+    (b"a = 1\rb = 2\n", "a = 1", "a = 1\n\n"),
+    (b"a = 1\rskip = 0\n\nb = 2\n", "skip = 0\n", ""),
+])
+def test_mixed_endings_cannot_swallow_an_empty_line(tmp_path, monkeypatch, before, old, new):
+    from emend.mcp.file import file_server
+
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "lines.py"
+    target.write_bytes(before)
+    project = _agent_tools()
+    focused = file_server(target, lambda: "checked")
+    tools = {t.name: t.fn for t in focused._tool_manager.list_tools()}
+    expected = target.read_text().replace(old, new)
+
+    assert "checked" in tools["edit"](old, new)
+    assert tools["read"]() == expected
+    after = target.read_bytes()
+    assert after.startswith(b"a = 1\r") and after.endswith(b"b = 2\n")
+    tools["undo"]()
+    assert target.read_bytes() == before
+    assert "Preview only" in project["edit"](target.name, old, new)
+    assert target.read_bytes() == before
+    project["edit"](target.name, old, new, apply=True)
+    assert project["read"](target.name) == expected
+    assert target.read_bytes() == after
+
+
 def test_focused_edits_respect_the_workspace_limit_before_publication(tmp_path):
     from emend.mcp.file import file_server
     target = tmp_path / "file.py"

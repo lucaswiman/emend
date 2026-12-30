@@ -470,9 +470,11 @@ Work with the agent profile
   project it checks whole-file Tree-sitter syntax and reports the first
   problem per file with one-based line and character column. Requesting a
   specific rule still requires a rules file. Neither mode runs tests.
-* ``edit(path, old, new)`` changes one exact occurrence. Set ``all_matches=true``
-  to change every occurrence. ``rewrite(path, pattern, replacement)`` changes
-  every structural match in a file, glob or single-language directory.
+* ``edit(path, old, new)`` requires a unique match. For example, ``aba``
+  has two possible starts in ``ababa``. Include more context to pick one.
+  With ``all_matches=true`` replacements run left to right without overlap.
+  ``rewrite(path, pattern, replacement)`` changes every structural match
+  in a file, glob or single-language directory.
 * ``set_component(selector, value)`` takes a selector such as
   ``src/client.py::send[body]`` and just the new component contents.
   ``rename(selector, to)`` takes a symbol such as ``src/client.py::send``.
