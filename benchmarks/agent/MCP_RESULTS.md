@@ -131,6 +131,17 @@ We kept **`0905cb3`**, the original instructions with the search corrections. It
 
 At `a14cad2` a broad literal edit reported whether matches lay inside comments, literals or other text. Across all four checks the notice appeared six times, all in focused selective sessions. None used `undo` and all six ended with incorrect edits. The off run improved on selective edits, but the low run missed its minimum of 37. A basic Datalog edit at off also changed a declaration. The four checks used 387,752 tokens, 3.31% more than `3b1552f`. We removed the diagnostic. These observations do not show that the notice caused those mistakes. It appeared only after a risky edit had already been attempted.
 
+### Finding the file
+
+In the separate [discovery check](MCP_PROTOCOL.md#project-discovery) the prompt omitted the file path. Both revisions used reasoning off. There was no local definition to find. An exact edit had to change two uses and keep a literal or comment intact.
+
+| Revision | Exact edits | Tool calls | Search calls | Calls marked as errors | Tokens |
+|---|---:|---:|---:|---:|---:|
+| `3b1552f` | 19/19 | 81 | 22 | 5 | 101,067 |
+| `0905cb3` | 18/19 | 80 | 21 | 3 | 100,312 |
+
+On the missed `.htm` task Luna located the file, read it and changed the comment as well as the visible text. The separate `.html` session passed. Automatic bare-name search now returns code uses if no declaration is found. A deterministic check found both uses in all 19 files of a mixed project. These few sessions give no evidence that the fallback improved model performance.
+
 ## Multi-file and proof probes
 
 The original Pi default (`search`, `references`, `transform`, `check`) had 48 top-level input properties. The new `agent` profile has eight actions with 24 properties. Serializing the tools array from `--schema` as compact UTF-8 JSON took 6,135 bytes originally, 2,848 at `06766bf`, 2,883 at `3b1552f` and **2,894 bytes** at `0905cb3`. These sizes describe the project interface. The gym uses focused tools.
@@ -144,3 +155,5 @@ With thinking off, seven additional fresh sessions passed the following checks o
 The six program fixtures matched the expected bytes and ran successfully, including compilation for TypeScript and Rust. The [recorded probes](results/mcp/projects-06766bf.jsonl) include the synthetic starting files, prompts, flags, public actions and resulting files. Local project paths are omitted and the system file is represented by its contents. These probes are separate from the paired study.
 
 We [repeated all seven checks on the frozen runtime](results/mcp/projects-3b1552f.jsonl) at reasoning off. The six programs again matched exactly and ran successfully. The Lean session made four metered requests and ended on the accepted proof. The separate compiler confirmed the same three standard axioms. Combined usage was 39,257 tokens across 31 calls, with zero calls marked as errors. The proof illustrates the ability to stop as soon as the verifier succeeds. It had the full budget of 40 calls and 16 proof attempts.
+
+For the [Pi quickstart](README.md#one-agent-with-pi), we also ran the proof wrapper directly on `TopologyByExample.MapFibres.finite_of_injective` with the existing proof masked at `0905cb3`. With reasoning off Luna submitted seven proposals in 11 calls and used 14,277 tokens. Independent compilation of the full module with the accepted answer gave only the three standard axioms. The original source digest stayed unchanged. This is a separate demonstration on a practice theorem, excluded from all study scores.

@@ -107,17 +107,24 @@ Send `{"op":"reset","options":{"id":"lean/checkpoints/bijective_connectedCompone
 Install `emend[mcp]` or use the virtual environment above. Provide the local `pi-sandbox` launcher with `--ro`, `--rw` and `--mcp` support, Pi's `openai-codex` login and model access. Focused workflows and the paired runner use `/usr/bin/nc.openbsd` to connect to one private MCP socket. These external executables are separate from emend.
 
 ```bash
-emend-pi --project . --system-prompt 'Use search and report the definition.' \
-  'Where is detect_language defined?'
+example=$(mktemp -d)
+printf '%s\n' 'export function readPage(n: number) { return n; }' > "$example/pages.ts"
+printf '%s\n' 'const pages = [readPage(2), readPage(3)];' > "$example/client.ts"
 
-emend-pi --project "$TBE" --proof 'Demo/Example.lean::Demo.add_flip[proof]' \
-  --system-file prompt.txt 'Fill the missing proof.'
+emend-pi --project "$example" --tools search --system-prompt 'Use search and report the filename.' \
+  --json 'Where is readPage defined?'
 
-emend-pi --project . --file client.ts --json \
+emend-pi --project "$example" --file client.ts --json \
   'Update each readPage(x) to getPage(x, 1), preserving the original arguments.'
+
+emend-pi --project "$TBE" \
+  --proof 'TopologyByExample/Theorems/MapFibres.lean::TopologyByExample.MapFibres.finite_of_injective[proof]' \
+  --thinking off --json 'Prove the selected theorem.'
 ```
 
-Replace the example filenames and selector with entries in your project. Use `-` for a task on stdin. Defaults are `--model gpt-6-luna --thinking low --max-calls 40 --attempts 16 --max-output 12000 --timeout 900`. Output tokens are checked at message boundaries. A final message can exceed the cap.
+The first two examples use only the temporary TypeScript files. The first restricts the agent to search. The second returns a staged diff. The third uses the [pinned Topology by Example checkout](REPRODUCE.md#lean-dependencies) and masks the existing proof. All three leave the original source unchanged. Use `--system-file prompt.txt` to read custom instructions from a file or `-` for a task on stdin. Choose a project whose source you can share with the model provider.
+
+Defaults are `--model gpt-6-luna --thinking low --max-calls 40 --attempts 16 --max-output 12000 --timeout 900`. Output tokens are checked at message boundaries. A final message can exceed the cap.
 
 * General mode mounts the project read-only and starts the `agent` profile. It exposes `read`, `search`, `references`, `check`, `edit`, `rewrite`, `set_component` and `rename`. Analysis uses a temporary cache. Narrow the set with `--tools read,search,check`. Shared tool names use the compact schemas by default. Choose `--profile core` for the standard schemas. A selection such as `--tools search,transform` that requires the standard server still selects it automatically.
 * **General `--apply` grants direct write access to the project** throughout the run. The `agent` editing tools require `apply=true` to save a change. Use a disposable worktree and inspect the diff. A normal Pi exit alone does not establish task success.

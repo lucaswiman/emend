@@ -42,20 +42,22 @@ uv tool install emend
 pip install emend
 ```
 
-### MCP server
+### Install the MCP server
 
-To use emend as an [MCP](https://modelcontextprotocol.io/) server for LLM-based
-clients, install the optional `mcp` extra:
+Install the [MCP](https://modelcontextprotocol.io/) extra with
+`uv tool install 'emend[mcp]'` or use pip in your Python environment.
 
 ```bash
-pip install emend[mcp]
+pip install 'emend[mcp]'
 ```
 
-Then start the server:
+For a coding agent, use the [agent profile](#mcp-server). Run one of these
+commands in the project root.
 
 ```bash
-emend mcp                              # stdio transport (default)
-emend mcp --transport sse --port 8080  # SSE transport
+emend tool mcp --profile agent              # compact coding tools over stdio
+emend tool mcp                              # standard tools over stdio
+emend tool mcp --transport sse --port 8080  # standard tools over SSE
 ```
 
 The optional extra installs MCP SDK v2 (`mcp>=2.0`).
@@ -63,7 +65,8 @@ The optional extra installs MCP SDK v2 (`mcp>=2.0`).
 On Linux, the experimental [Pi wrapper and RL environment](benchmarks/agent/README.md)
 can run a one-off agent with `emend-pi`, or run and replay isolated MCP
 episodes for Lean, Python, Rust and TypeScript. Offline training and replay
-work without Pi or model credentials.
+work without Pi or model credentials. See the [Luna comparisons](benchmarks/agent/MCP_RESULTS.md)
+for token usage, verified outcomes and limitations.
 
 #### Adding emend to Claude Code
 
@@ -77,11 +80,11 @@ claude mcp add --transport stdio emend -- emend mcp
 claude mcp add --transport stdio --scope project emend -- emend mcp
 ```
 
-If you installed with `uv tool install`, make sure the `emend` binary is on your
-PATH, or use the full path:
+These examples use the standard profile. To launch the agent profile through
+`uvx` without installing a persistent tool, include the MCP extra.
 
 ```bash
-claude mcp add --transport stdio emend -- uvx emend mcp
+claude mcp add --transport stdio emend -- uvx --from 'emend[mcp]' emend tool mcp --profile agent
 ```
 
 You can also add it by editing configuration JSON directly. For a **personal**
