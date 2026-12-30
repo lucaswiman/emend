@@ -125,10 +125,10 @@ def _require_symbol(selector: str, *, component=False):
 
 
 def references(selector: Nonempty, kind: Literal["all", "reads", "writes", "calls"] = "all") -> str:
-    """List project uses of file.py::name."""
-    rows = reference_rows(_require_symbol(selector), writes_only=kind == "writes",
-                          reads_only=kind == "reads", calls_only=kind == "calls")
+    """List resolved uses of file.py::name. Dynamic dispatch may be missed."""
     lines = []
+    rows = reference_rows(_require_symbol(selector), writes_only=kind == "writes",
+                          reads_only=kind == "reads", calls_only=kind == "calls", warn=lines.append)
     for row in rows:
         tags = [tag for tag in ("definition", "import", "write") if row.get(f"is_{tag}")]
         lines.append(f"{display_path(row['file_path'])}:{row['line']}:{row['column']} {' '.join(tags)}".rstrip())
@@ -177,7 +177,7 @@ def set_component(selector: Nonempty, value: str, apply: StrictBool = False) -> 
 
 
 def rename(selector: Nonempty, to: Nonempty, apply: StrictBool = False) -> str:
-    """Preview renaming file.py::name and its references. Set apply to write."""
+    """Rename file.py::name and resolved uses. Check dynamic calls in the preview. Set apply to write."""
     from emend.cli_base import format_symbol_rename_move
 
     diffs = rename_symbol(_require_symbol(selector), to, apply=apply)

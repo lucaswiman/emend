@@ -494,7 +494,7 @@ class FactGraph:
     def add_def_use(self, fact: DefUseFact) -> None:
         self.add_def_uses_batch([fact])
 
-    def warn_incomplete_references(self, language: str) -> None:
+    def warn_incomplete_references(self, language: str, *, warn=None) -> None:
         """Distinguish a partial compiler index from a project with no usages."""
         if self._snapshot is None:
             return
@@ -512,9 +512,9 @@ class FactGraph:
             for revision in self._snapshot.files
         )
         if missing:
-            logger.warning(
-                "Partial results. %d %s source file(s) lack a current compiler index. %s",
-                missing, language, config.get("compiler_index_hint", ""),
+            (warn or logger.warning)(
+                f"Partial results. {missing} {language} source file(s) lack a current compiler index. "
+                + config.get("compiler_index_hint", "")
             )
 
     def namespace_for_file(self, file_path: str) -> str:

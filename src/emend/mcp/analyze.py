@@ -10,7 +10,6 @@ from pydantic import Field
 from emend.component_selector import parse_extended_selector
 from emend.transform import (
     find_references,
-    find_callers,
     generate_graph,
     find_dead_code,
     find_impact,
@@ -45,12 +44,8 @@ def refs(
 
 
 def reference_rows(parsed, *, project=None, exclude_definition=False, exclude_imports=False,
-                   writes_only=False, reads_only=False, calls_only=False):
+                   writes_only=False, reads_only=False, calls_only=False, warn=None):
     """Share the same definition and call filters across both MCP profiles."""
-    if calls_only:
-        callers = find_callers(parsed, project_path=project)
-        return [{"file_path": r.file_path, "line": r.line, "column": r.column} for r in callers]
-
     references = find_references(
         parsed,
         project_path=project,
@@ -58,7 +53,11 @@ def reference_rows(parsed, *, project=None, exclude_definition=False, exclude_im
         include_imports=not exclude_imports,
         writes_only=writes_only,
         reads_only=reads_only,
+        calls_only=calls_only,
+        warn=warn,
     )
+    if calls_only:
+        return [{"file_path": r.file_path, "line": r.line, "column": r.column} for r in references]
     return [
         {
             "file_path": r.file_path,

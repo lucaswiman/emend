@@ -12,6 +12,7 @@ from pydantic import Field
 from emend.cli_output import format_proof_state
 from emend.component_selector import parse_extended_selector
 from emend.language_plugins import VerificationError
+from emend.languages.lean.verification import lean_command
 from emend.languages.lean.premises import (
     format_signatures, joint_plan, library_index, plan, relevant, search_library, simple_name,
 )
@@ -70,8 +71,8 @@ def check_names(path: Path, names: list[str]) -> str:
     source = path.read_text().rstrip() + "\n"
     line = source.count("\n")
     source += "".join(f"#check {name}\n" for name in dict.fromkeys(names))
-    proc = subprocess.run(["lean", "--stdin", "--json"], input=source, text=True,
-                          capture_output=True, timeout=45)
+    command, root = lean_command(path, "--stdin", "--json")
+    proc = subprocess.run(command, cwd=root, input=source, text=True, capture_output=True, timeout=40)
     answers = []
     for raw in proc.stdout.split("\n"):
         if not raw:
@@ -144,7 +145,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                     take -= len(names)
             except subprocess.TimeoutExpired:
                 extra = "Imported lookup timed out. Try signatures with a specific name."
-            except ValueError as error:
+            except (ValueError, OSError) as error:
                 extra = f"Imported lookup unavailable. {error}"
         result = format_signatures(matches[:take])
         if take < len(matches):
@@ -160,7 +161,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                 return check_names(Path(selector.file_path), names)
             except subprocess.TimeoutExpired:
                 return "Lean timed out checking these names. Try a shorter list."
-            except ValueError as error:
+            except (ValueError, OSError) as error:
                 return str(error)
 
     if assist:

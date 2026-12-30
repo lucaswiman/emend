@@ -340,7 +340,7 @@ def run_policy_checks(
 
     if file_policies:
         file_contents: dict[str, str] = dict(
-            emend_core.read_and_filter_files(paths, [])
+            emend_core.read_and_filter_files(paths, [], strict=True)
         )
 
         for file_path, source in file_contents.items():

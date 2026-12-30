@@ -1,6 +1,6 @@
 """Reference finding, callers, callees, and call graph generation."""
 from __future__ import annotations
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,6 +44,9 @@ def find_references(
     include_imports: bool = True,
     writes_only: bool = False,
     reads_only: bool = False,
+    *,
+    calls_only: bool = False,
+    warn: Callable[[str], None] | None = None,
 ) -> Iterator[Reference]:
     """Find all references to a symbol across the project.
 
@@ -65,25 +68,19 @@ def find_references(
 
     graph = _get_or_build_fact_graph(scan_root)
 
-    graph.warn_incomplete_references(selector.language)
-    ref_facts = graph.refs_datalog(
-        target_qn,
+    graph.warn_incomplete_references(selector.language, warn=warn)
+    filters = dict(
         namespace=graph.namespace_for_file(selector.file_path),
         writes_only=writes_only,
         reads_only=reads_only,
+        calls_only=calls_only,
         include_definition=include_definition,
         include_imports=include_imports,
     )
+    ref_facts = graph.refs_datalog(target_qn, **filters)
     # Also try bare name if qualified name yields nothing
     if not ref_facts:
-        ref_facts = graph.refs_datalog(
-            symbol_name,
-            namespace=graph.namespace_for_file(selector.file_path),
-            writes_only=writes_only,
-            reads_only=reads_only,
-            include_definition=include_definition,
-            include_imports=include_imports,
-        )
+        ref_facts = graph.refs_datalog(symbol_name, **filters)
 
     project_root_resolved = str(Path(module_root).resolve())
 

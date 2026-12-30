@@ -138,15 +138,20 @@ def _result(code: int, stdout: bytes, stderr: bytes, filename: str) -> tuple[_Re
     return reports[0], diagnostics
 
 
+def lean_command(path: Path, *args: str) -> tuple[list[str], Path]:
+    """Locate a file's Lean toolchain consistently for proofs and premise lookup."""
+    root = find_project_root(path, markers=PROJECT_MARKERS["lean"])
+    lake = any((root / name).is_file() for name in LAKEFILES)
+    return (["lake", "env"] if lake else []) + ["lean", *args], root
+
+
 def verify_proof(candidate: EditCandidate, timeout: float) -> VerificationResult:
     """Elaborate a candidate file and audit its selected theorem for sorryAx."""
     selector = candidate.selector
     if selector.component != "proof" or candidate.path.suffix != ".lean":
         raise ValueError("Lean verification requires a .lean theorem [proof] selector")
 
-    root = find_project_root(candidate.path, markers=PROJECT_MARKERS["lean"])
-    lake = any((root / name).is_file() for name in LAKEFILES)
-    command = ["lake", "env", "lean"] if lake else ["lean"]
+    command, root = lean_command(candidate.path)
     # Pass name segments as separate arguments. In particular, «a.b» names
     # one segment and cannot be recovered from a dotted string.
     parts = [p[1:-1] if p.startswith("«") and p.endswith("»") else p for p in selector.symbol_path]

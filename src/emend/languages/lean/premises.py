@@ -9,6 +9,8 @@ import subprocess
 
 import msgspec
 
+from .verification import lean_command
+
 
 def simple_name(name: str) -> bool:
     """A qualified identifier suitable for the restricted #check interface."""
@@ -18,8 +20,9 @@ def simple_name(name: str) -> bool:
 def library_index(source: Path) -> dict[str, str]:
     """Lazily index the names and type constants of transitively imported theorems."""
     tool = Path(__file__).with_name("Premises.lean")
-    result = subprocess.run(["lean", "--run", str(tool), "--library"], input=source.read_bytes(),
-                            capture_output=True, timeout=75)
+    command, root = lean_command(source, "--run", str(tool), "--library")
+    # A lookup may still need a second compiler invocation for exact types.
+    result = subprocess.run(command, cwd=root, input=source.read_bytes(), capture_output=True, timeout=40)
     if result.returncode:
         raise ValueError((result.stderr or result.stdout).decode(errors="replace")[-800:])
     index = {}

@@ -148,21 +148,27 @@ fn find_name_in_files(files: Vec<String>, name: &str) -> PyResult<Vec<Match>> {
 /// If hints is empty, reads all files (parallel I/O only).
 /// All hint strings must appear in the file content (AND logic).
 #[cfg(feature = "python")]
-#[pyfunction]
-fn read_and_filter_files(files: Vec<String>, hints: Vec<String>) -> PyResult<Vec<(String, String)>> {
-    let results: Vec<(String, String)> = files
+#[pyfunction(signature = (files, hints, *, strict=false))]
+fn read_and_filter_files(files: Vec<String>, hints: Vec<String>, strict: bool) -> PyResult<Vec<(String, String)>> {
+    let results: std::io::Result<Vec<(String, String)>> = files
         .into_par_iter()
         .filter_map(|path| {
-            let content = std::fs::read_to_string(&path).ok()?;
+            let content = match std::fs::read_to_string(&path) {
+                Ok(content) => content,
+                Err(error) if strict => return Some(Err(std::io::Error::new(
+                    error.kind(), format!("Cannot read {path}: {error}"),
+                ))),
+                Err(_) => return None,
+            };
             for hint in &hints {
                 if !content.contains(hint.as_str()) {
                     return None;
                 }
             }
-            Some((path, content))
+            Some(Ok((path, content)))
         })
         .collect();
-    Ok(results)
+    Ok(results?)
 }
 
 /// Extract all import statements from Python files in parallel.

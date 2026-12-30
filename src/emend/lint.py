@@ -133,7 +133,7 @@ def run_lint(
 
     # Batch-read all candidate files in parallel via Rust
     from emend import emend_core
-    all_file_contents: dict[str, str] = dict(emend_core.read_and_filter_files(paths, []))
+    all_file_contents: dict[str, str] = dict(emend_core.read_and_filter_files(paths, [], strict=True))
 
     # Update file_languages for files resolved by the Rust reader (may
     # differ from the input paths when symlinks or canonical paths are

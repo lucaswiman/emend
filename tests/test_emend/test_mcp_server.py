@@ -354,6 +354,22 @@ def test_project_rewrite_only_stages_matching_files(tmp_path, monkeypatch):
     assert (tmp_path / "near.py").read_text() == "old(2, 3)\n"
 
 
+def test_agent_cannot_report_a_partial_directory_rewrite_or_check_as_complete(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / ".emend/rules.yaml").write_text("rules:\n  upgrade:\n    find: old($X)\n    message: change\n")
+    (tmp_path / "a.py").write_text("old(1)\n")
+    (tmp_path / "b.py").write_bytes(b"\xffold(2)\n")
+    tools = _agent_tools()
+    with pytest.raises(ToolError, match="b.py"):
+        tools["search"]("old($X)")
+    with pytest.raises(ToolError, match="b.py"):
+        tools["check"]()
+    with pytest.raises(ToolError, match="b.py"):
+        tools["rewrite"](".", "old($X)", "fresh($X)", apply=True)
+    assert (tmp_path / "a.py").read_text() == "old(1)\n"
+
+
 _PROGRAM = ("old($X)", "new_api($X)", "old(x)", "new_api(x)")
 _LANGUAGE_EXAMPLES = {
     "python": ("def run(x):\n    return old(x)\n", *_PROGRAM),
@@ -852,7 +868,9 @@ def test_proof_signature_budget_and_exact_lookup(tmp_path, monkeypatch):
 
 def test_proof_inspection_only_returns_requested_identifiers(tmp_path, monkeypatch):
     from emend.mcp.proof import check_names
-    path = tmp_path / "Test.lean"
+    (tmp_path / "lakefile.toml").write_text('name = "Demo"\n')
+    path = tmp_path / "Demo/Test.lean"
+    path.parent.mkdir()
     path.write_text("theorem trial : True := by sorry\n")
     with pytest.raises(ValueError):
         check_names(path, ["Nat.zero\n#eval 42"])
@@ -860,6 +878,7 @@ def test_proof_inspection_only_returns_requested_identifiers(tmp_path, monkeypat
         check_names(path, ["Nat.zero"] * 9)
 
     def compiler(command, *, input, **kwargs):
+        assert kwargs["cwd"] == tmp_path and command[:3] == ["lake", "env", "lean"]
         assert input.endswith("#check Nat.zero\n#check missing\n")
         return subprocess.CompletedProcess(command, 1, stdout="\n".join(
             json.dumps({"pos": {"line": i}, "severity": severity, "data": msg})
@@ -873,12 +892,15 @@ def test_proof_inspection_only_returns_requested_identifiers(tmp_path, monkeypat
 
 def test_library_is_lazily_indexed_and_validates_compiler_names(tmp_path, monkeypatch):
     from emend.mcp import proof
-    path = tmp_path / "Test.lean"
+    (tmp_path / "lakefile.lean").write_text("import Lake\n")
+    path = tmp_path / "Demo/Test.lean"
+    path.parent.mkdir()
     path.write_text("theorem trial : True := by sorry\n")
     calls = []
 
     def compiler(command, *, input, **kwargs):
         calls.append(command)
+        assert kwargs["cwd"] == tmp_path and command[:3] == ["lake", "env", "lean"]
         assert command[-1] == "--library" and input == path.read_bytes()
         rows = [("Set.push", ["Injective", "Set.image"]), ("Foo.injective_image", ["Embedding"]),
                 ("Foo.injective_image\n#eval 0", []), ("Baz.image", [])]
@@ -948,7 +970,16 @@ def test_references_calls_mode(tmp_path):
 
     result = references(kind="calls", selector=f"{p}::greet", project=str(tmp_path))
     data = json.loads(result)
-    assert isinstance(data, list)
+    assert len(data) == 1 and data[0]["line"] == 5 and data[0]["file_path"] == str(p)
+
+
+def test_agent_distinguishes_missing_lean_indexes_from_no_references(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Names.lean").write_text("theorem one : True := by trivial\ntheorem two : True := one\n")
+    lookup = _agent_tools()["references"]
+    for kind in ("all", "calls"):
+        report = lookup("Names.lean::one", kind)
+        assert "Partial results" in report and "lake build" in report and "No references." not in report
 
 
 def test_analyze_graph_mode(tmp_path):
