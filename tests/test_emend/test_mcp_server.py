@@ -1743,6 +1743,51 @@ class TestMapReadWriteTools:
         assert len(results) == 0
 
 
+def test_concurrent_edits_check_each_intermediate_state_and_undo_in_order(tmp_path):
+    from emend.mcp.file import file_server
+
+    file = tmp_path / "main.py"
+    lines = [f"var{i} = 0\n" for i in range(12)]
+    file.write_text("".join(lines))
+    server = file_server(file, lambda: str(file.read_text().count("= 1")))
+
+    async def batch():
+        results = await asyncio.gather(*[
+            server.call_tool("edit", {"old": line, "new": line.replace("= 0", "= 1")}) for line in lines
+        ])
+        assert [r.content[0].text for r in results] == [
+            f"Edited 1 site.\n{i}" for i in range(1, len(lines) + 1)
+        ]
+        for n in reversed(range(len(lines))):
+            await server.call_tool("undo", {})
+            assert file.read_text() == "".join(lines[:n]).replace("= 0", "= 1") + "".join(lines[n:])
+
+    asyncio.run(batch())
+
+
+def test_concurrent_proofs_stop_at_first_verification(monkeypatch):
+    from types import SimpleNamespace
+    from emend.mcp import proof
+
+    checked = []
+
+    def verify(selector, value, **kwargs):
+        checked.append(value)
+        return SimpleNamespace(verified=True, details={"axioms": []})
+
+    monkeypatch.setattr(proof, "verify_component_edit", verify)
+    server = proof.proof_server("Task.lean::t[proof]", [])
+
+    async def batch():
+        results = await asyncio.gather(*[
+            server.call_tool("prove", {"proof": term}) for term in ("by simp", "by rfl", "rfl")
+        ])
+        assert [r.content[0].text for r in results] == ["VERIFIED"] + ["No submissions remaining."] * 2
+        assert checked == ["by simp"]
+
+    asyncio.run(batch())
+
+
 def test_complete_program_interface_checks_each_new_submission(tmp_path):
     from emend.mcp.file import file_server
 

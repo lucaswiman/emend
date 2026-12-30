@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Annotated, Any
 
+import anyio
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -37,6 +38,10 @@ def source_files(paths, *, language=None, strict=True):
 
 
 class EmendServer(MCPServer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._action_lock = anyio.Lock()
+
     def action(self, *, read_only: bool = False, structured_output: bool = False):
         """Register an action with a closed argument schema."""
         def register(fn):
@@ -56,7 +61,11 @@ class EmendServer(MCPServer):
             extra = arguments.keys() - tool.parameters["properties"].keys()
             if extra:
                 raise ToolError(f"Unsupported arguments for {name}: {', '.join(sorted(extra))}")
-        return await super().call_tool(name, arguments, context)
+        # Clients can send several actions in one turn. The SDK runs sync
+        # handlers on worker threads. Keep reads, edits, their checks and
+        # proof budgets in request order within this workspace.
+        async with self._action_lock:
+            return await super().call_tool(name, arguments, context)
 
 
 mcp_app = EmendServer(
