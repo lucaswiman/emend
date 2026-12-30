@@ -16,7 +16,7 @@ import time
 
 
 DEFAULT_MODEL = "gpt-6-luna"
-DEFAULT_PROMPT = """If given a file, read it first. Use edit for exact text, including markup and data.
+DEFAULT_PROMPT = """If given a file, read it first. For literal text use search with mode=text and edit.
 Use rewrite for repeated expressions with varying arguments. For symbols use search,
 then the returned file.py::name for references or rename. Preview multi-file changes first.
 Stay in scope and report what you verified."""

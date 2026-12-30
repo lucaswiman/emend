@@ -415,6 +415,9 @@ Work with the agent profile
   or pattern. A name search returns selectors suitable for subsequent actions.
   Both ``old(2)`` and ``old($X)`` match code. Use ``mode="code"`` for a bare
   identifier if you want occurrences instead of definitions.
+  Use ``mode="text"`` for case-sensitive literal text, including comments,
+  strings and mixed HTML in templates. It reports one excerpt per matching
+  line. Read the file for more context and use ``edit`` for literal changes.
 * ``references(selector)`` lists resolved uses of one symbol. Dynamic calls
   can be missed. Lean references need current compiler indexes.
 * ``check(path=".", rule="")`` reports violations of project rules.
@@ -426,6 +429,14 @@ Work with the agent profile
   ``src/client.py::send[body]`` and just the new component contents.
   ``rename(selector, to)`` takes a symbol such as ``src/client.py::send``.
   Availability of components and rename support depends on the language.
+
+Structural patterns can also match parts of a statement. For example,
+``lower($X)`` works inside a SQL query. A bare name can match a column,
+a Datalog relation, a Jinja identifier or a CSS class. Include the dot in a
+CSS selector such as ``.notice`` to target the class selector itself.
+Use a single parsed expression for a Jinja rewrite. A pattern combining
+literal HTML with an embedded expression is rejected if the grammar would
+discard the markup.
 
 All four editing actions return a preview by default. Repeat with
 ``apply=true`` to save. Previews of large changes can be truncated.

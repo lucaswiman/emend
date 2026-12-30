@@ -385,6 +385,12 @@ pub struct PatternMatchingSection {
     /// declarations and expressions do not use the shared code IR fields.
     #[serde(default)]
     pub concrete_syntax: bool,
+    /// Prefix/suffix pairs for a single named fragment that is not a complete file.
+    #[serde(default)]
+    pub fragment_contexts: Vec<(String, String)>,
+    /// Compare all text when the grammar omits content between children.
+    #[serde(default)]
+    pub atomic_nodes: Vec<String>,
     /// Statement delimiter parsed as a sibling of the statement.
     #[serde(default)]
     pub external_terminator: String,
@@ -4498,6 +4504,8 @@ impl LanguageConfig {
             pattern_matching: PatternMatchingSection {
                 python_literals: true,
                 concrete_syntax: false,
+                fragment_contexts: Vec::new(),
+                atomic_nodes: vec!["string_content".into(), "format_specifier".into()],
                 external_terminator: String::new(),
                 expression_prefix: String::new(),
                 expression_field: String::new(),

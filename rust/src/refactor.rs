@@ -109,7 +109,7 @@ fn ts_to_pattern(
 ) -> PatternNode {
     let kind = node.kind();
     let pm = &cfg.pattern_matching;
-    if pm.concrete_syntax {
+    if pm.concrete_syntax && kind != pm.identifier {
         return syntax_pattern(node, src, cfg, mvs);
     }
 
@@ -797,25 +797,10 @@ pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, S
         temp_code.as_str()
     };
 
-    let tree = parse_by_extension(source, ext)
-        .ok_or_else(|| format!("Failed to parse pattern {pattern_str:?}"))?;
-    let terminated;
-    let (source, tree) = if tree.root_node().has_error() {
-        terminated = format!("{source};");
-        let t2 = parse_by_extension(&terminated, ext)
-            .ok_or_else(|| format!("Failed to parse pattern {pattern_str:?}"))?;
-        (terminated.as_str(), t2)
-    } else {
-        (source, tree)
-    };
-    let root = tree.root_node();
-    if root.has_error() {
-        return Err(format!("Invalid pattern syntax: {pattern_str:?}"));
-    }
-
-    let node = crate::matcher::pattern_root(root)?;
-
-    let mut ir = ts_to_pattern(node, source.as_bytes(), cfg, &mvs);
+    let mut ir = crate::matcher::compile_single(source, ext, cfg, |node, bytes| {
+        ts_to_pattern(node, bytes, cfg, &mvs)
+    })
+    .map_err(|error| format!("{error}: {pattern_str:?}"))?;
     if let Some(g) = glob_name {
         match &mut ir {
             PatternNode::FuncDef { name, .. } | PatternNode::ClassDef { name, .. } => {

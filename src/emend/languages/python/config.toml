@@ -310,6 +310,7 @@ names = [
 
 [pattern_matching]
 python_literals = true
+atomic_nodes = ["string_content", "format_specifier"]
 function_def = "function_definition"
 class_def = "class_definition"
 decorated_def = "decorated_definition"

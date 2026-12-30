@@ -65,6 +65,35 @@ pub(crate) fn parse_by_extension(source: &str, ext: &str) -> Option<Tree> {
     parse_for_config(source, ext, config_for_ext(ext)).expect("bundled grammar must be compiled in")
 }
 
+/// A wrapper only supplies the missing parse context. Never compile a parent
+/// that includes the wrapper or just the first part of the supplied snippet.
+pub(crate) fn compile_fragment<T>(
+    source: &str,
+    ext: &str,
+    config: &LanguageConfig,
+    compile: impl Fn(Node, &[u8]) -> T,
+) -> Option<T> {
+    let fragment = source.trim();
+    if fragment.is_empty() {
+        return None;
+    }
+    for (prefix, suffix) in &config.pattern_matching.fragment_contexts {
+        let text = format!("{prefix}{fragment}{suffix}");
+        let tree = parse_raw(&text, ext)?;
+        let root = tree.root_node();
+        if root.has_error() {
+            continue;
+        }
+        let range = prefix.len()..prefix.len() + fragment.len();
+        if let Some(node) = root.named_descendant_for_byte_range(range.start, range.end) {
+            if node.byte_range() == range && !node.is_extra() {
+                return Some(compile(node, text.as_bytes()));
+            }
+        }
+    }
+    None
+}
+
 /// Compile a single command or a term in a grammar-provided command context.
 /// Reject partial parses, especially a valid first command followed by junk.
 pub(crate) fn contextual_pattern<T>(

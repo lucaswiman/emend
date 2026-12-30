@@ -346,6 +346,9 @@ pub fn validate_syntax_rs(code: &str, ext: &str, fragment: bool) -> bool {
     if !fragment {
         return false;
     }
+    if pattern::compile_fragment(code, ext, scope::config_for_ext(ext), |_, _| ()).is_some() {
+        return true;
+    }
     if let Some(wrapped) = wrap_as_expression(code, ext) {
         if parses_clean(&wrapped, ext) {
             return true;

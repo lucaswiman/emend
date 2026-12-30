@@ -399,6 +399,43 @@ _LANGUAGE_EXAMPLES = {
 }
 
 
+@pytest.mark.parametrize("filename,source", [
+    ("sample.css", '.greet { content: "greet"; }\n'),
+    ("sample.dl", 'greet("greet").\n'),
+    ("sample.j2", '{{ greet("greet") }}\n'),
+    ("sample.sql", "SELECT greet FROM users WHERE name = 'greet'; -- greet\n"),
+])
+def test_code_search_and_rewrite_match_embedded_identifiers(tmp_path, monkeypatch, filename, source):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / filename
+    path.write_text(source)
+    tools = _agent_tools()
+    assert tools["search"]("greet", mode="code", path=filename) == f"{filename}:1 greet"
+    assert tools["rewrite"](filename, "greet", "hello", apply=True) == "1 replacement(s) applied."
+    assert path.read_text() == source.replace("greet", "hello", 1)
+
+
+def test_literal_search_locates_text_for_edit_without_parsing_it_as_a_pattern(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tools = _agent_tools()
+    needle = "old.py::fetch($X)"
+    (tmp_path / "client.py").write_text(f'# before\n# {needle}\n# after\n')
+    (tmp_path / "src").mkdir()
+    template = tmp_path / "src" / "view.j2"
+    template.write_bytes(f"hello 🌐\r\n<a>{needle}</a>\r\n<footer/>".encode())
+    assert tools["search"](needle, mode="text") == (
+        f"client.py:2 # {needle}\nsrc/view.j2:2 <a>{needle}</a>"
+    )
+    block = f"<a>{needle}</a>\n<footer/>"
+    assert tools["search"](block, mode="text", path="src") == f"src/view.j2:2 {block}"
+    tools["edit"]("src/view.j2", block, "<footer/>", apply=True)
+    assert tools["search"](needle, mode="text", path="src") == "No matches."
+    assert template.read_bytes() == "hello 🌐\r\n<footer/>".encode()
+    template.write_text("large " * 5000 + needle + "\n" + needle + "\n" + needle)
+    hits = tools["search"](needle, mode="text", path="src")
+    assert len(hits) < 300 and hits.count(needle) == 3 and f"view.j2:3 {needle}" in hits
+
+
 def test_all_registered_languages_have_agent_examples():
     from emend.language_registry import get_all_languages
     assert set(_LANGUAGE_EXAMPLES) == set(get_all_languages())

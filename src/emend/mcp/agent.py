@@ -9,8 +9,8 @@ from pydantic import Field, StrictBool
 
 from emend import emend_core
 from emend.component_selector import parse_extended_selector
-from emend.edit_session import _generate_diff, encode_like, literal_edit, publish_verified_source
-from emend.file_context import read_page
+from emend.edit_session import _generate_diff, encode_like, literal_edit, normalize_newlines, publish_verified_source
+from emend.file_context import PAGE_SIZE, read_page
 from emend.language_registry import is_source_file
 from emend.mcp.analyze import reference_rows
 from emend.mcp.checks import collect_checks
@@ -77,11 +77,39 @@ def _is_symbol_query(query):
     return True
 
 
-def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] = "auto",
+def _text_search(query: str, path: str) -> str:
+    """One excerpt per matching line, including comments, strings and mixed markup."""
+    needle = normalize_newlines(query)
+    rows = []
+    size = 0
+    for file in sorted(source_files([path])):
+        text = file.read_text(encoding="utf-8")
+        line, start = 1, 0
+        while (pos := text.find(needle, start)) >= 0:
+            line += text.count("\n", start, pos)
+            end = pos + len(needle)
+            left = max(pos - 100, text.rfind("\n", 0, pos) + 1)
+            right = text.find("\n", end, end + 100)
+            excerpt = text[left:right if right >= 0 else end + 100]
+            row = f"{display_path(file)}:{line} {excerpt}"
+            rows.append(row)
+            size += len(row) + 1
+            if size >= PAGE_SIZE:
+                return "\n".join(rows)[:PAGE_SIZE] + "\n… result limit, narrow the path or query …"
+            start = text.find("\n", pos) + 1
+            if start == 0:
+                break
+            line += 1
+    return "\n".join(rows) or "No matches."
+
+
+def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "text", "summary"] = "auto",
            path: Nonempty = ".") -> str:
-    """Find a name, inspect file.py::name, outline a path or match code like old($X). Use mode=code for uses of a bare name."""
+    """Find a name, file.py::name, path or pattern like old($X). Use mode=code for name uses, text for literal text."""
     from emend.cli_base import detect_query_shape
 
+    if mode == "text":
+        return _text_search(query, path)
     if mode == "auto" and (Path(query).exists() or is_source_file(query) and "::" not in query):
         mode = "summary"
     if mode == "summary":

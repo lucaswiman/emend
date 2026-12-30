@@ -121,6 +121,8 @@ names = []
 # ---------------------------------------------------------------------------
 [pattern_matching]
 concrete_syntax = true
+fragment_contexts = [[".", "{}"], ["a {", "}"], ["", "{}"]]
+extra_identifiers = ["tag_name", "id_name", "property_name", "function_name"]
 function_def = "rule_set"
 class_def = "rule_set"
 decorated_def = ""

@@ -3707,15 +3707,50 @@ fn collect_params(params_node: Node) -> Vec<Node> {
 // Pattern compilation from tree-sitter
 // ---------------------------------------------------------------------------
 
-/// Never silently apply a multi-statement pattern to only its first node.
-pub(crate) fn pattern_root(root: Node<'_>) -> Result<Node<'_>, &'static str> {
+/// Both compilers must select the same syntax, including for a fragment that
+/// needs an enclosing query, selector or template.
+pub(crate) fn compile_single<T>(
+    source: &str,
+    ext: &str,
+    config: &LanguageConfig,
+    compile: impl Fn(Node, &[u8]) -> T,
+) -> Result<T, &'static str> {
+    let mut tree = crate::pattern::parse_by_extension(source, ext).ok_or("Failed to parse pattern")?;
+    let mut text = source;
+    let terminated;
+    if tree.root_node().has_error() || tree.root_node().named_child_count() == 0 {
+        if let Some(result) = crate::pattern::compile_fragment(source, ext, config, &compile) {
+            return Ok(result);
+        }
+        if tree.root_node().has_error() {
+            terminated = format!("{source};");
+            text = &terminated;
+            tree = crate::pattern::parse_by_extension(text, ext).ok_or("Failed to parse pattern")?;
+        }
+    }
+    let root = tree.root_node();
+    if root.has_error() {
+        return Err("Invalid pattern syntax");
+    }
+    // Never silently apply a multi-statement pattern to only its first node.
     let mut cursor = root.walk();
     let mut children = root.named_children(&mut cursor).filter(|n| !n.is_extra());
     let first = children.next().or_else(|| root.named_child(0)).ok_or("No named nodes found in pattern")?;
     if children.next().is_some() {
         return Err("Use one top-level statement or expression per pattern");
     }
-    Ok(first)
+    if config.pattern_matching.concrete_syntax {
+        // Template grammars can omit literal markup from the tree entirely.
+        // Matching only the embedded expression would broaden the rewrite.
+        let leading = &text[..first.start_byte()];
+        let trailing = text[first.end_byte()..].trim();
+        if !leading.trim().is_empty()
+            || !trailing.is_empty() && trailing != config.pattern_matching.external_terminator
+        {
+            return Err("Pattern has text outside the parsed syntax");
+        }
+    }
+    Ok(compile(first, text.as_bytes()))
 }
 
 #[cfg(feature = "python")]
@@ -3756,41 +3791,18 @@ pub fn compile_pattern_treesitter(
     } else {
         source
     };
-    let tree = crate::pattern::parse_by_extension(source, extension).ok_or_else(|| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>("Failed to parse pattern source")
-    })?;
-    // Some grammars require a terminator for standalone expression patterns.
-    let terminated;
-    let (source, tree) = if tree.root_node().has_error() {
-        terminated = format!("{source};");
-        let tree = crate::pattern::parse_by_extension(&terminated, extension).unwrap();
-        (terminated.as_str(), tree)
-    } else {
-        (source, tree)
-    };
-    let root_node = tree.root_node();
-    if root_node.has_error() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "Invalid pattern syntax",
-        ));
-    }
-    if except_fragment {
-        if let Some(statement) = root_node.named_child(0) {
-            if let Some(clause) = statement
-                .named_children(&mut statement.walk())
-                .find(|n| n.kind() == config.pattern_matching.except_handler)
-            {
-                return Ok(node_to_ir(py, clause, source.as_bytes(), &config).into());
-            }
-        }
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "Invalid exception pattern",
-        ));
-    }
-    let pattern_node = pattern_root(root_node)
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-
-    Ok(node_to_ir(py, pattern_node, source.as_bytes(), &config).into())
+    compile_single(source, extension, &config, |command, bytes| {
+        let node = if except_fragment {
+            command
+                .named_children(&mut command.walk())
+                .find(|n| n.kind() == config.pattern_matching.except_handler)?
+        } else {
+            command
+        };
+        Some(node_to_ir(py, node, bytes, &config).into())
+    })
+    .map_err(pyo3::exceptions::PyValueError::new_err)?
+    .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("Invalid exception pattern"))
 }
 
 #[cfg(feature = "python")]
@@ -3889,7 +3901,7 @@ fn node_to_ir<'a>(
     source: &[u8],
     config: &LanguageConfig,
 ) -> Bound<'a, PyDict> {
-    if config.pattern_matching.concrete_syntax {
+    if config.pattern_matching.concrete_syntax && node.kind() != config.pattern_matching.identifier {
         return syntax_to_ir(py, node, source, config);
     }
     let dict = PyDict::new(py);

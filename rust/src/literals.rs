@@ -47,10 +47,9 @@ fn float(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// A content node's children only cover escapes. Keep all intervening text.
+/// Keep unrepresented text between escapes or comment delimiters.
 pub fn atomic(node: Node, pm: &PatternMatchingSection) -> bool {
-    node.child_count() == 0
-        || pm.python_literals && matches!(node.kind(), "string_content" | "format_specifier")
+    node.child_count() == 0 || pm.atomic_nodes.iter().any(|kind| kind == node.kind())
 }
 
 pub fn token_matches(

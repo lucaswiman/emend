@@ -93,6 +93,16 @@ def test_fstring_pattern_matches_python_cli(tmp_path, pattern):
 
 
 @pytest.mark.parametrize("file,source,pattern,replacement,expected", [
+    ("a.sql", "SELECT greet FROM users WHERE name = 'greet';\n", "greet", "hello",
+     "SELECT hello FROM users WHERE name = 'greet';\n"),
+    ("a.sql", "SELECT lower(name), lower(city) FROM users;\n", "lower($X)", "upper($X)",
+     "SELECT upper(name), upper(city) FROM users;\n"),
+    ("page.j2", '{{ greet(name) }} {{ "greet" }}', "greet", "hello", '{{ hello(name) }} {{ "greet" }}'),
+    ("page.j2", "{# keep #} {# old #}", "{# old #}", "{# new #}", "{# keep #} {# new #}"),
+    ("style.css", '.greet { content: "greet"; }\n', "greet", "hello", '.hello { content: "greet"; }\n'),
+    ("style.css", '.greet { color: red; }\n', ".greet", ".welcome", '.welcome { color: red; }\n'),
+    ("facts.dl", '.decl greet(x:symbol)\ngreet("greet").\n', "greet", "hello",
+     '.decl hello(x:symbol)\nhello("greet").\n'),
     ("facts.dl", "old(1).\nold(2).\n", "old($X).", "fresh($X).", "fresh(1).\nfresh(2).\n"),
     ("a.sql", "SELECT name FROM users;\nSELECT age FROM users ;\n", "SELECT $X FROM users;",
      "SELECT $X FROM members;", "SELECT name FROM members;\nSELECT age FROM members ;\n"),
@@ -117,6 +127,7 @@ def test_concrete_language_pattern_edits(tmp_path, file, source, pattern, replac
 
 
 @pytest.mark.parametrize("file,source,pattern,replacement", [
+    ("page.j2", "<a>{{ x }}</a><b>{{ y }}</b>", "<a>{{ $X }}</a>", "<strong>{{ $X }}</strong>"),
     ("a.sql", "SELECT x FROM old;\n", "SELECT $X FROM old; SELECT $X FROM other;", "SELECT $X FROM fresh"),
     ("a.py", "f(1)\n", "f($X)\ng($X)", "fresh($X)"),
     ("a.ts", "f(1);\n", "f($X); g($X);", "fresh($X)"),
