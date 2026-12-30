@@ -22,13 +22,22 @@ python -m benchmarks.agent.rl manifest
 python -m benchmarks.agent.results
 ```
 
-The wheel and an independent editable build at `06766bf` produced the same native extension SHA-256, `44f201c2b99ddfc6436382b5a87bb968713b30086fc59c38a66f3a00dcb82826`, on the test machine. The previous baseline at `3211595` used `a5096011b07344d7c89bdf0016fb6407f231c453db58756fa544e9dc15480aef`. A different target, compiler, linker or build flags may produce a different binary. Keep the build for strict playback. To establish a fresh baseline on a different system, run `smoke` there and keep its traces.
+The wheel and an independent editable build at `3b1552f` produced the same native extension SHA-256, `cdae8823f2d005e245306385449d3ccc76681190504dcd47ae6fb44106abbfd2`, on the test machine. The previous baseline at `3211595` used `a5096011b07344d7c89bdf0016fb6407f231c453db58756fa544e9dc15480aef`. A different target, compiler, linker or build flags may produce a different binary. Keep the build for strict playback. To establish a fresh baseline on a different system, run `smoke` there and keep its traces.
 
 For paired comparisons, use the [MCP study protocol](MCP_PROTOCOL.md). It explains how to build each recorded revision, verify the paired archives and reproduce tool interactions independently of hosted sampling.
 
 * Python candidates use system `/usr/bin/python3` (3.12.3 here). Rust candidates use `rustc`, edition 2021, linked by `gcc`.
 * For TypeScript put Node 24.19.0 and the `tsc` executable from TypeScript 5.9.3 on `PATH`. The worker uses the compiler package enclosing the resolved script, strict mode, ES2022 and CommonJS. No npm install runs during a task.
 * Lean uses the pinned project below. Python-only episodes and the summary command need no Lean, Node or Pi installation.
+
+For all-language playback, make sure the controller can find Node and TypeScript after activating the virtual environment. These executables are separate from the Python lock file. With the pinned Node available, one way to prepare `tsc` locally is
+
+```bash
+npm install --prefix "$VIRTUAL_ENV" --ignore-scripts --no-audit --no-fund typescript@5.9.3
+export PATH="$VIRTUAL_ENV/node_modules/.bin:$PATH"
+node --version
+tsc --version
+```
 
 ## Lean dependencies
 
