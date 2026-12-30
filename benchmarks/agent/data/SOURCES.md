@@ -23,7 +23,14 @@ for grading. Public tasks can be in a model's pretraining data.
   Rust and TypeScript solutions. These are our ports of the exercises.
 * [Exercism problem specifications](https://github.com/exercism/problem-specifications/tree/b16732a05e6796c6873c302e6df2a56d5fab140c/exercises)
   carry the MIT license in Exercism-LICENSE.txt. The canonical tests are
-  public exercise data. We adapt them to a common function interface.
+  public exercise data. We adapt 73 integer cases from eight exercises
+  to a common function interface. Cases retain their UUIDs. Booleans
+  become 0 or 1. Additional tests and task descriptions are local.
+* The signatures directory contains Lean-generated metadata from the above
+  Topology by Example revision and
+  [Mathlib](https://github.com/leanprover-community/mathlib4/tree/d747d5237e0ed5c590edf2e8a9bf17702373c0a4)
+  (Mathlib contributors, Apache 2.0). Only public theorem names, types
+  and derived retrieval features are included. No proof terms.
 
 The Apache 2.0 license is included in Apache-2.0.txt. The source URLs and
 licenses apply to their respective upstream data. The environment and

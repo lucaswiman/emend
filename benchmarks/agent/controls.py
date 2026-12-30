@@ -11,19 +11,19 @@ from .run import grade
 def validate(task):
     suite = json.loads(task.tests)
     name = suite["file"]
-    solved = {**task.files, name: suite["solution"]}
 
     def expect(case, files, expected, variant):
         result = grade(case, "raw", files, None, None)
         if result["verified"] != expected:
             raise ValueError(f"{case.language} {case.name} ({variant}): {result}")
 
-    expect(task, solved, True, "reference")
+    if solution := suite.get("solution"):
+        expect(task, {**task.files, name: solution}, True, "reference")
     expect(task, task.files, False, "unchanged client or bug")
-    if suite["old_api"]:
+    if suite.get("old_api"):
         old = dict(suite, endpoint="", prelude=suite["old_api"])
         expect(replace(task, tests=json.dumps(old)), task.files, True, "old SDK")
-    return task.language, task.name
+    return task.id, bool(solution)
 
 
 if __name__ == "__main__":
@@ -31,8 +31,11 @@ if __name__ == "__main__":
     parser.add_argument("--language", nargs="+", default=list(SUFFIX), choices=SUFFIX)
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--dev", action="store_true")
+    parser.add_argument("--training", action="store_true")
     args = parser.parse_args()
-    tasks = [t for lang in args.language for t in programs(lang) if not args.dev or t.split == "dev"]
+    from .training import code_training
+    generate = code_training if args.training else programs
+    tasks = [t for lang in args.language for t in generate(lang) if not args.dev or t.split == "dev"]
     with ThreadPoolExecutor(args.jobs) as pool:
-        for lang, name in pool.map(validate, tasks):
-            print(lang, name, "ok", flush=True)
+        for task_id, positive in pool.map(validate, tasks):
+            print(task_id, "reference and starter" if positive else "starter only", "ok", flush=True)

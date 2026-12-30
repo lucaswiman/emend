@@ -12,7 +12,20 @@ DATA = Path(__file__).with_name("data")
 TBE_REV = "de360b1492ced1ef4763ee28d87023365a06d488"
 LEAN_SHA = "577430f83caf094f1d9b99c9a3d18d92130fa21e74939d1b528b39c1927a7b0c"
 CODE_SHA = "d0511a717b422766b7e80dbb585dbfff07fe8e9a6a8a57879486e6577b3a74a7"
-LEAN_HEADER = """import Mathlib.Data.Real.Basic
+EXERCISM = {
+    "armstrong-numbers": "e8567a19cfaa0cf711fa2a1b2d4ec92b9fcdfddf42d89b969ce32f99fcc7a1fe",
+    "collatz-conjecture": "eeeb1924bd07e698cf43912ae468e243aa3aed41b47bf05f4aa8357def138661",
+    "difference-of-squares": "d097c48a4783565372af2a6c67c84ef86f5494d13393e6fd7f42f569f099f40a",
+    "eliuds-eggs": "77272d0886522931b5aa3481ff256d6d50671c9e861ec63ca92bab30920a56cd",
+    "leap": "d25d9a02f7492d73eaa5d66eaa32a357529967f459dc17d4adb576c15395cb52",
+    "nth-prime": "edbd4dad3b50cd5bb54cd2f9eb6301c15e746f495b129766e756ee2c2d1c46ce",
+    "sum-of-multiples": "937d208704d20a6caee9c6151ce14d8f7b7e0d10b594f863fcb72adbdbb61347",
+    "triangle": "9e8dd36e5a72e35011757e4cf9d279aeac0d840d88a9dcb49051eeac9768bdfd",
+}
+LEAN_HEADER = """import Mathlib.Basic.Real.Basic
+import Mathlib.Algebra.Ring.Basic
+import Mathlib.Algebra.Order.Ring.Basic
+import Mathlib.Algebra.Order.Field.Basic
 import Mathlib.Tactic.Linarith
 import Mathlib.Tactic.NormNum
 import Mathlib.Tactic.Positivity
@@ -37,6 +50,65 @@ def check(path, digest):
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError(f"Unexpected upstream data: {path}")
     return path
+
+
+def exercism_rows(directory):
+    """Keep the canonical UUID for each supported exact-integer example."""
+    def leaves(group):
+        for case in group["cases"]:
+            if "cases" in case:
+                yield from leaves(case)
+            else:
+                yield case
+
+    for family, digest in EXERCISM.items():
+        path = check(directory / "exercism" / (family + ".json"), digest)
+        data = json.loads(path.read_bytes())
+        if data["exercise"] != family:
+            raise ValueError(f"Unexpected exercise in {path}")
+        groups = defaultdict(list)
+        for case in leaves(data):
+            x = case["input"]
+            if "factors" in x:
+                inputs = [x["limit"], *x["factors"]]
+            elif "sides" in x:
+                inputs = x["sides"]
+            else:
+                inputs = list(x.values())
+            if (type(case["expected"]) not in (int, bool)
+                    or any(type(n) is not int or not 0 <= n < 2**31 for n in inputs)):
+                continue
+            groups[case["property"]].append((case["uuid"], inputs, int(case["expected"])))
+        for prop, group in sorted(groups.items()):
+            yield dict(id=prop, family=family, cases=[[x, y] for _, x, y in group],
+                       uuids=[uid for uid, _, _ in group])
+
+
+def workbook_rows(directory, jobs=3):
+    """Screen in source order, independently of parallel completion order."""
+    from concurrent.futures import ThreadPoolExecutor
+    from tempfile import TemporaryDirectory
+
+    candidates = list(lean_candidates(directory))
+    with TemporaryDirectory() as tmp, ThreadPoolExecutor(jobs) as pool:
+        index = Path(tmp) / "empty"
+        index.touch()
+        for level in (1, 2, 3):
+            rows = [r for r in candidates if r["level"] == level]
+            count = 0
+            for i in range(0, len(rows), jobs):
+                batch = rows[i:i+jobs]
+                valid = pool.map(lambda row: validate_lean(row, index), batch)
+                for row, success in zip(batch, valid):
+                    if success:
+                        yield row
+                        count += 1
+                        if count == 40:
+                            break
+                if count == 40:
+                    break
+            if count != 40:
+                raise ValueError(f"Only {count} verified proofs available for level {level}")
 
 
 def lean_entry(i, row):

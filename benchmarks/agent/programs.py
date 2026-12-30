@@ -125,15 +125,26 @@ def api_case(lang, task):
     return case(lang, task.name, prompt, original, solution, cases, after, before, task.new)
 
 
-def case(lang, name, prompt, original, solution, cases, prelude="", old_api="", endpoint=""):
+def case(lang, name, prompt, original, solution, cases, prelude="", old_api="", endpoint="", *,
+         functions=None, count=12):
     filename = "client." + SUFFIX[lang]
     public = {"file": filename, "prelude": prelude, "cases": cases[:2], "endpoint": endpoint}
-    public["functions"] = ["north", "south", "west"] if endpoint else ["run"]
+    public["functions"] = functions or (["north", "south", "west"] if endpoint else ["run"])
+    if endpoint and count != 12:
+        public["count"] = count
     public["fixed"] = outside_bodies(Path(filename), original, public)
     hidden = dict(public, cases=cases, solution=solution, old_api=old_api)
     return Task(name, name, "dev" if name.startswith("dev_") else "test", lang,
                 {filename: original, "public.json": json.dumps(public)}, prompt,
-                json.dumps(hidden))
+                json.dumps(hidden), suite="editing")
+
+
+def array_function(lang, body):
+    return {
+        "python": f"def run(a):\n    {body}\n",
+        "rust": f"fn run(a: &[i64]) -> i64 {{\n    {body}\n}}\n",
+        "typescript": f"function run(a: number[]): number {{\n    {body}\n}}\n",
+    }[lang]
 
 
 # Small repairs where there is little reason to use structural matching.
@@ -179,9 +190,7 @@ def repairs(lang):
             broken = expr.replace(good, bad)
 
         def source(body):
-            return (f"def run(a):\n    return {body}\n",
-                    f"fn run(a: &[i64]) -> i64 {{\n    {body}\n}}\n",
-                    f"function run(a: number[]): number {{\n    return {body};\n}}\n")[i]
+            return array_function(lang, (f"return {body}", body, f"return {body};")[i])
 
         inputs = [[4, 4, -1, 3, 3, -5], [], [1], [0, 0], [3, 2, 1], [1, 2, 3],
                   [-4, -9], [-1, 0, 2, -5, 2], [9, -6, 5, -1, 8, -12], [5] * 7, [-1, 1] * 9]

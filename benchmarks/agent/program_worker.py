@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,10 +29,8 @@ def outside_bodies(path, source, suite):
     return "".join(b"|".join(chunks).decode().split())
 
 
-def compile_and_run(path, suite):
-    """Compare integer outputs to fixed examples outside the candidate process."""
-    lang = path.suffix
-    tests = suite["cases"]
+def driver_for(lang, tests):
+    """Append calls for a function exercise. Never embed the expected answers."""
     calls = []
     for arg, _ in tests:
         value = json.dumps(arg)
@@ -46,6 +45,36 @@ def compile_and_run(path, suite):
     driver = "\n".join(calls)
     if lang == ".rs":
         driver = "fn main() {\n" + driver + "\n}"
+    return driver
+
+
+def execute(cmd, cwd, stdin="", *, compiling=False):
+    """Bound both stdout and diagnostics. A failed command cannot earn credit."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            res = subprocess.run(cmd, cwd=cwd, input=stdin.encode(), timeout=15 if compiling else 3,
+                                 env={"HOME": "/tmp", "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
+                                      "PYTHONHASHSEED": "0", "TZ": "UTC"},
+                                 stdout=out, stderr=err)
+        except subprocess.TimeoutExpired:
+            return "", "Candidate timed out."
+        out.seek(0)
+        err.seek(0)
+        result = out.read(4097)
+        if res.returncode:
+            errors = (err.read(4096) or result).decode(errors="replace")
+            return "", errors.replace(str(cwd), ".").strip()[:1100] or f"Program exited {res.returncode}"
+        if len(result) > 4096:
+            return "", "Output exceeded 4096 bytes."
+        return result.decode(errors="replace").strip(), ""
+
+
+def compile_and_run(path, suite):
+    """Compile once. Compare the candidate's stdout in the controller."""
+    lang = path.suffix
+    tests = suite["cases"]
+    stdio = suite.get("kind") == "stdio"
+    driver = "" if stdio else driver_for(lang, tests)
     with tempfile.TemporaryDirectory() as tmp:
         main = Path(tmp) / ("main" + lang)
         main.write_text(suite["prelude"] + "\n" + path.read_text() + "\n" + driver + "\n")
@@ -53,19 +82,23 @@ def compile_and_run(path, suite):
             ".rs": [["rustc", "--edition=2021", "-Awarnings", "-C", "linker=gcc", "main.rs"], ["./main"]],
             ".ts": [["tsc", "--target", "ES2022", "--strict", "--skipLibCheck",
                      "--module", "commonjs", "--moduleDetection", "force", "main.ts"], ["node", "main.js"]],
-            ".py": [["/usr/bin/python3", "-I", "-B", "main.py"]],
+            ".py": [["/usr/bin/python3", "-P", "-B", "-S", "main.py"]],
         }[lang]
-        for cmd in commands:
-            with tempfile.TemporaryFile() as output:
-                try:
-                    res = subprocess.run(cmd, cwd=tmp, stdin=subprocess.DEVNULL, timeout=15,
-                                         stdout=output, stderr=subprocess.STDOUT)
-                except subprocess.TimeoutExpired:
-                    return "Candidate timed out."
-                output.seek(0)
-                text = output.read(4000).decode(errors="replace").strip()
-                if res.returncode:
-                    return text[:1100] or f"Program exited {res.returncode}"
+        for cmd in commands[:-1]:
+            _, failure = execute(cmd, tmp, compiling=True)
+            if failure:
+                return failure
+        if stdio:
+            for stdin, expected in tests:
+                text, failure = execute(commands[-1], tmp, stdin)
+                if failure:
+                    return failure
+                if text != expected.strip():
+                    return f"Input {stdin[:200]!r} returned {text[:150]!r}, expected {expected.strip()[:150]!r}."
+            return ""
+        text, failure = execute(commands[-1], tmp)
+        if failure:
+            return failure
         values = text.splitlines()
         if len(values) != len(tests):
             return f"Expected {len(tests)} results, got {len(values)}"
@@ -76,6 +109,8 @@ def compile_and_run(path, suite):
 
 
 def check(path, suite):
+    if suite.get("kind") == "stdio":
+        return compile_and_run(path, suite)
     try:
         if outside_bodies(path, path.read_text(), suite) != suite["fixed"]:
             return "Change only the bodies of " + ", ".join(suite["functions"]) + "."
@@ -83,8 +118,9 @@ def check(path, suite):
         return f"Check the signatures: {error}"
     if name := suite["endpoint"]:
         count = len(find_pattern(f"{name}($X, $Y)", str(path)))
-        if count != 12:
-            return f"Expected 12 direct {name} calls, found {count}."
+        required = suite.get("count", 12)
+        if count != required:
+            return f"Expected {required} direct {name} calls, found {count}."
     return compile_and_run(path, suite)
 
 
