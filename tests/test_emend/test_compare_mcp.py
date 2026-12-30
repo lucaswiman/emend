@@ -151,6 +151,13 @@ def test_lean_progress_counts_all_calls_up_to_the_first_verified_submission():
     assert lean["after"]["verified_by_call"]["4"] == 0
     for side in ("before", "after"):
         assert lean[side]["verified_by_call"]["8"] == lean[side]["verified_by_call"]["40"] == 1
+    pairs[1]["after"] = dict(miss, actions=[
+        dict(name="prove", error=True, client_interruption="review_unavailable", feedback=digest("Lost")),
+    ])
+    revised = report(header, tasks, pairs, [])
+    assert revised["all"]["pairs"] == 2
+    assert revised["groups"]["uninterrupted"]["pairs"] == 1
+    assert revised["groups"]["uninterrupted"]["before"]["total_tokens"] == 40
     late["submission"] = "by simp"
     with pytest.raises(ValueError, match="proof"):
         report(header, tasks, pairs, [])
@@ -252,6 +259,11 @@ def test_export_checks_fixture_hashes_and_preserves_only_public_actions(tmp_path
     saved = read_trial(tmp_path, task, "after", header)
     assert "private" not in str(saved)
     assert saved["actions"][0]["name"] == "read"
+    interrupted = dict(tool="mcp__emend__read", args={"offset": 3}, error=True,
+                       result="Guardian could not review this mcp__emend__read call, so it was blocked: offline")
+    (trial / "result.json").write_text(json.dumps(dict(row, calls=[interrupted])))
+    event, = read_trial(tmp_path, task, "after", header)["actions"]
+    assert "arguments" not in event and event["client_interruption"] == "review_unavailable"
     for key in ("system", "task_hash", "end", "model", "arm"):
         (trial / "result.json").write_text(json.dumps({**row, key: "wrong"}))
         with pytest.raises(ValueError):
@@ -386,11 +398,41 @@ def test_client_preflight_never_skips_later_feedback_or_grading(monkeypatch):
     monkeypatch.setattr(replay_mcp, "EmendEnv", Env)
     with pytest.raises(ValueError, match="call 1"):
         replay_mcp.play(task, row, 1, budget, {})
-    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == (1, 0)
+    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == (1, 0, False)
     with pytest.raises(ValueError, match="submission"):
         replay_mcp.play(task, dict(row, submission="y"), 1, budget, {}, pi_client=True)
     later["feedback"] = digest("Different")
     with pytest.raises(ValueError, match="call 2"):
+        replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
+
+
+def test_interrupted_proposal_is_never_dispatched_and_only_the_prefix_is_checked(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from benchmarks import replay_mcp
+    from benchmarks.agent.curriculum import digest
+
+    task = SimpleNamespace(language="lean", id="i", suite="s", split="test", files={})
+    budget = dict(max_calls=40, attempts=16)
+    actions = [
+        dict(name="goals", arguments={}, error=False, feedback=digest("Goal")),
+        dict(name="prove", client_interruption="review_unavailable", error=True, feedback=digest("Outage")),
+    ]
+    row = dict(actions=actions, verified=False, submission=None)
+    env = MagicMock()
+    env._record = {"runtime": {}}
+    env.reset.return_value = (dict(tools=[]), {})
+    env.step.side_effect = [({"result": "Goal", "error": False}, 0, False, False, {}), ({}, 0, True, False, {})]
+    env.trace.return_value = dict(submission=digest([{}, None]))
+    factory = MagicMock()
+    factory.return_value.__enter__.return_value = env
+    monkeypatch.setattr(replay_mcp, "EmendEnv", factory)
+    with pytest.raises(ValueError, match="interruption"):
+        replay_mcp.play(task, row, 1, budget, {})
+    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == (0, 0, True)
+    assert [c.args[0]["name"] for c in env.step.call_args_list] == ["goals", "finish"]
+    actions[-1]["arguments"] = {}
+    with pytest.raises(ValueError, match="interruption"):
         replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
 
 
@@ -576,7 +618,7 @@ def test_pi_can_receive_a_refusal_after_the_last_gym_attempt_but_no_extra_grade(
     with pytest.raises(ValueError, match="after termination"):
         replay_mcp.play(task, row, 3, budget, {})
     env.step.reset_mock()
-    assert replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw") == (0, 1)
+    assert replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw") == (0, 1, False)
     env.step.assert_called_once()
     assert calls == [("prove", {"proof": "by skip"})] * 2
     row["actions"][1] = event("VERIFIED")
@@ -603,7 +645,7 @@ def test_cross_build_replay_pins_the_compared_build_and_keeps_every_other_runtim
 
     def play(task, row, seed, budget, runtime, **kwargs):
         checked.append(runtime)
-        return 0, 0
+        return 0, 0, False
 
     monkeypatch.setattr(replay_mcp, "play", play)
     monkeypatch.setattr(sys, "argv", args)

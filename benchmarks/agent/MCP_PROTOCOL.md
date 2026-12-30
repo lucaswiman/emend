@@ -154,6 +154,38 @@ python -m benchmarks.compare_results benchmarks/agent/results/mcp
 
 The archive loader reconstructs each paired schedule, checks its digest, validates every pair including exclusions, and rejects duplicate sessions or mismatched provider levels and counts. It recalculates exact edits on the extension checks. For multi-file probes it verifies the recorded digest, session status and usage. The directory check does not run candidate programs or a compiler. Regrading one paired archive runs the independent grader on the recorded submissions and checks that rejected proof candidates still fail. Use the full RL examples for strict comparisons of all recorded observations, including the initial state and budgets.
 
+An interruption of Pi's tool review can leave the session itself marked successful with an unverified submission. The archive stores the response digest and the `client_interruption` marker and omits the arguments that never reached the MCP. The primary score and usage include that session. If any scored session is interrupted this way, `groups.uninterrupted` gives the estimates after removing each affected pair. This sensitivity check was added during offline replay.
+
+### Inspect budget stops
+
+The sampling protocol assigns zero to a programming session that exhausts its budget. `--regrade` counts those outcomes under `budget_failures`. To see whether the last file on disk would have passed independently, run the following additional check. It leaves the reported outcomes unchanged.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import json
+from benchmarks.agent.curriculum import index_for
+from benchmarks.agent.run import grade, LONG
+from benchmarks.compare_results import load, ARMS
+
+for path in sorted(Path("benchmarks/agent/results/mcp").glob("*.jsonl.gz")):
+    header, tasks, scored, _ = load(path)
+    for pair in scored:
+        task = tasks[pair["id"]]
+        if task.language == "lean":
+            continue
+        for arm in ARMS:
+            row = pair[arm]
+            if row["status"] == "ok":
+                continue
+            assert not row["verified"]
+            environment = header.get("environments", {}).get(arm, "emend")
+            files = {**task.files, json.loads(task.tests)["file"]: row["submission"]}
+            result = grade(task, environment, files, None, index_for(task), LONG)
+            print(path.name, arm, task.id, row["status"], result)
+PY
+```
+
 ### Where the savings come from
 
 We noticed the large contribution of routes, transfers and migrations after `control-off`. This descriptive check separates these two groups from all other tasks, including unsuccessful sessions. It prints the task count, verified counts, net token saving, percentage saving and number of assisted sessions using `rewrite`. The report groups `lean/standalone` and `lean/checkpoints` together in prose when discussing the 32 original test theorems.
@@ -219,9 +251,10 @@ python -m benchmarks.replay_mcp "$d/final-low.jsonl.gz" --arm after \
 
 The compact replay sends actions to a fresh `EmendEnv` and checks feedback, the final submission digest and reward against the frozen runtime. Pi's final message maps to the environment's `finish`. Restrict playback to one task with `--task language/suite/name`. For `release-control` and `release-effort` use `--checkout "$base/0905cb3"` on both sides. For other archives, run `build_mcp_snapshot` for the matching revisions in the table, in the same shell.
 
-By default a different error string or any action after termination fails replay. The optional `--pi-client` flag audits two differences in client behavior and counts the affected sessions separately.
+By default a different error string, an interrupted call or any action after termination fails replay. The optional `--pi-client` flag audits differences in client behavior and counts the affected sessions separately.
 
 * Pi can reject a missing or extra field before dispatch. The environment must also reject the action, and the schema and arguments must reproduce the exact Pi error hash. Subsequent actions and final grading are still checked.
+* If the review service was unavailable on the final attempted call, the replay checks the preceding actions, submission and zero reward. It never sends the undelivered call. The summary lists such interrupted sessions separately and excludes them from both exact replay counts and fully reproduced client sessions.
 * Pi can continue talking to the MCP after the last permitted proof. In that case a second fresh MCP worker replays the entire sequence and checks every response. The proof server must refuse further submissions, the original file must remain unchanged, and the session must respect the call limit. The gym stops at its original terminal transition. Later calls still count toward provider usage and cannot earn a reward.
 
 ### Compare recorded actions on a different build

@@ -167,11 +167,20 @@ def read_trial(path, task, arm, header):
     for call in row["calls"]:
         if not call["tool"].startswith("mcp__emend__"):
             raise ValueError(f"Unexpected tool for {task.id}")
-        actions.append(dict(name=call["tool"].removeprefix("mcp__emend__"),
-                            arguments=call["args"], error=call.get("error"),
-                            feedback=digest(call["result"]) if "result" in call else None))
-        if call["tool"] == "mcp__emend__prove" and call.get("result", "").startswith("Rejected"):
-            actions[-1]["rejected"] = True
+        action = dict(name=call["tool"].removeprefix("mcp__emend__"),
+                      arguments=call["args"], error=call.get("error"),
+                      feedback=digest(call["result"]) if "result" in call else None)
+        result = call.get("result", "")
+        if call.get("error") and result.startswith("Guardian "):
+            if not result.startswith(f"Guardian could not review this {call['tool']} call, so it was blocked:"):
+                raise ValueError(f"Unclassified client rejection for {task.id}")
+            # An unavailable review service stops the call before dispatch.
+            # Preserve its cost and error digest without exporting an executable action.
+            del action["arguments"]
+            action["client_interruption"] = "review_unavailable"
+        elif call["tool"] == "mcp__emend__prove" and result.startswith("Rejected"):
+            action["rejected"] = True
+        actions.append(action)
     saved["actions"] = actions
     if "proof_stop_requests" in row:
         if not any(c.get("error") is False and c["tool"] == "mcp__emend__prove"
@@ -351,6 +360,13 @@ def report(header, tasks, rows, excluded):
             groups["programs"].append(pair)
             whole_program = json.loads(task.files["public.json"]).get("kind") == "stdio"
             groups["stdio" if whole_program else "file"].append(pair)
+    # Keep primary scores intact. Show the effect of omitting the entire
+    # affected pair, including its uninterrupted partner.
+    uninterrupted = [p for p in rows if not any(
+        a.get("client_interruption") for arm in ARMS for a in p[arm]["actions"]
+    )]
+    if 0 < len(uninterrupted) < len(rows):
+        groups["uninterrupted"] = uninterrupted
     summaries = {k: summarize(v) for k, v in sorted(groups.items())}
     if "lean" in groups:
         for arm in ARMS:

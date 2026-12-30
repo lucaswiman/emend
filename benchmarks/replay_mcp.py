@@ -66,18 +66,29 @@ def play(task, row, seed, budget, runtime, *, pi_client=False, environment="emen
     """No model calls. Pi's final text is the RL finish action."""
     done = cut = False
     preflight = extra = 0
+    events = row["actions"]
+    interrupted = False
+    for i, event in enumerate(events, 1):
+        if "client_interruption" in event:
+            if (not pi_client or event["client_interruption"] != "review_unavailable"
+                    or event["error"] is not True or "arguments" in event or not event["feedback"]
+                    or i != len(events) or row["verified"]):
+                raise ValueError(f"unreplayable client interruption at call {i}")
+            interrupted = True
+            events = events[:-1]
+            break
     with EmendEnv(language=task.language, suite=task.suite, split=task.split, arm=environment, seed=seed,
                   max_calls=budget["max_calls"], attempts=budget["attempts"]) as env:
         initial, _ = env.reset(options={"id": task.id})
         schemas = {t["name"]: t["inputSchema"] for t in initial["tools"]} if pi_client else {}
         if env._record["runtime"] != runtime:
             raise ValueError("runtime mismatch")
-        for i, event in enumerate(row["actions"], 1):
+        for i, event in enumerate(events, 1):
             if done or cut:
-                if not pi_client or task.language != "lean" or len(row["actions"]) > budget["max_calls"]:
+                if not pi_client or task.language != "lean" or len(events) > budget["max_calls"]:
                     raise ValueError(f"call {i} after termination")
-                extra = len(row["actions"]) - i + 1
-                preflight = verify_pi_session(task, environment, budget, row["actions"], i - 1, schemas)
+                extra = len(events) - i + 1
+                preflight = verify_pi_session(task, environment, budget, events, i - 1, schemas)
                 break
             obs, reward, done, cut, _ = env.step(dict(name=event["name"], arguments=event["arguments"]))
             preflight += check_feedback(i, event, obs["result"], obs["error"], schemas)
@@ -89,7 +100,7 @@ def play(task, row, seed, budget, runtime, *, pi_client=False, environment="emen
             proof = None
         if env.trace()["submission"] != digest([files, proof]) or reward != float(row["verified"]):
             raise ValueError("different final submission or reward")
-    return preflight, extra
+    return preflight, extra, interrupted
 
 
 def main():
@@ -99,7 +110,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--task", action="append", help="Only these task IDs")
     parser.add_argument("--pi-client", action="store_true",
-                        help="Also verify Pi field errors and post-terminal MCP replies separately")
+                        help="Audit Pi field errors, post-terminal replies and interrupted prefixes separately")
     parser.add_argument("--checkout", type=Path, help="Checkout with the matching native extension in src/emend")
     parser.add_argument("--compare-build", metavar="SHA256",
                         help="Compare behavior on this other pinned implementation. Keep all other checks.")
@@ -150,11 +161,14 @@ def main():
             print(task.id, exc, flush=True)
             return None
 
-    exact = client = errors = extra = 0
+    exact = client = errors = extra = interrupted = 0
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for n, result in enumerate(pool.map(audit, active), 1):
-            if result == (0, 0):
+            if result == (0, 0, False):
                 exact += 1
+            elif result is not None and result[2]:
+                interrupted += 1
+                print(active[n-1]["id"], "review unavailable before dispatch, checked preceding calls and grade")
             elif result is not None:
                 client += 1
                 errors += result[0]
@@ -165,7 +179,9 @@ def main():
     if client:
         print(f"{client} additional episodes reproduced with {errors} verified Pi preflight errors "
               f"and {extra} post-terminal MCP replies")
-    return int(exact + client != len(active))
+    if interrupted:
+        print(f"{interrupted} interrupted episodes checked only through the last dispatched action")
+    return int(exact + client + interrupted != len(active))
 
 
 if __name__ == "__main__":

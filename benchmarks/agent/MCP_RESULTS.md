@@ -115,6 +115,8 @@ The 92 routes and transfers went from 82 to 91 verified and saved 4,752,139 toke
 
 On the 32 original test theorems from Topology by Example, solves rose from nine to ten and tokens rose 21.86%. Each side solved just one of the 12 hard checkpoints, and they solved different ones. On the identical complete programs the token interval ran from −1.63% to +2.07%, with 360 verified in each arm.
 
+In the assisted session on `lean/practice/isTotallyDisconnected_of_injective`, Pi's review service was unavailable for the eighth call. The recorded failure remains in the totals. Dropping the whole pair gives 794 → 813 verified on 854 tasks and 44.16% savings (30.52% to 56.80%). The unassisted Rust `units` and TypeScript `descending` sessions exhausted a call or output budget. Both final files compiled and failed the first case when graded [separately](MCP_PROTOCOL.md#inspect-budget-stops).
+
 ## Offline controls on the selected build
 
 The starting states were identical on all 855 tasks between `3b1552f` and `0905cb3`. The [reset check](MCP_PROTOCOL.md#isolate-the-reasoning-setting) produced the same `initial.jsonl` SHA-256 on each build, `c97284810068652cdf6832f97b11f49980645a9e75b3ec6dda70b4fed04a71f5`.
