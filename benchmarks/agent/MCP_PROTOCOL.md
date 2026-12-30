@@ -35,6 +35,10 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `proof-pilot` | `f410a29` | `8a76464` | low → low | 916981 | 5 | 24 each from practice and workbook |
 | `feedback-train` | `f410a29` | `f5b81a4` | low → low | 922021 | 5 | All practice and workbook |
 | `predicate-train` | `f410a29` | `751ce73` | low → low | 923137 | 5 | All Lean training |
+| `completion-low` | `f410a29` | `780b469` | low → low | 921437 | 5 | All original 855 |
+| `challenge-low` | `challenge-base` | `780b469` | low → low | 931409 | 5 | All 73 challenge tasks |
+| `challenge-control` | `780b469` raw | `780b469` | low → low | 932641 | 5 | All 73 challenge tasks |
+| `reminder-low` | `780b469` | `780b469` plus reminder | low → low | 943127 | 5 | 56 Mathlib-only topology proofs |
 
 The first comparison holds the prompts fixed while pruning the file tools and changing proof feedback. The two direct comparisons include the revised MCP, prompts, starter presentation, and automatic checks. Each control comparison keeps the revision and system prompt fixed. `--before-env raw` removes goal-directed retrieval, expanded imported search, structural rewriting and repeated-call hints. The raw policy retains literal edits, checks and compiler feedback. Input/output tasks present the same `write` action to both sides and serve as a negative control.
 
@@ -104,10 +108,20 @@ Completion takes priority here. Keep the same verification, limits and token acc
   on the same tasks. The two runs answer different questions. Keep them separate.
 
 The file prompt also reaches 36 Exercism and 12 Multi-SWE tasks outside the
-pilot. The standard I/O tasks still have their original prompt. The guided
-proof prompt applies to all Mathlib-only tasks, including 20 training
-bridges outside the two tuning suites, checkpoints and standalone proofs.
-Constructed topology chains, routes and transfers keep their own instructions.
+pilot. The standard I/O tasks still have their original prompt. The proof
+pilots changed only Mathlib-only instructions and assistance. Constructed
+topology chains, routes and transfers kept their own instructions.
+
+**Selection before full sampling.** The first two Lean candidates missed the
+completion criteria. All 120 workbook pairs in the third were complete at
+selection, with 114 → 111 solves. This exceeds the allowed loss of one.
+Keep the original proof guidance with the new file prompt. Retain the
+lookup fixes for implicit imports and overlapping search terms. Remove the
+experimental automatic explanations and name hints. On all 928 tasks we
+checked that the task content, signatures and both starter views match the
+respective control. System messages differ on exactly 174 original and 36
+challenge file edits in both Pi and RL mode. The selected implementation
+digest is `b5f8e119d0866c77a151992dfc9bd966031840240992cea5f7272499f8e966b2`.
 
 Use the [snapshot builder](#rebuild-and-replay-both-sides) and run the paired controller
 from the corresponding after revision. For example, after building both snapshots,
@@ -125,6 +139,24 @@ python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/f5b81a4
 python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/751ce73" \
   --split train --languages lean --thinking low --seed 923137 \
   --jobs 5 --retries 2 --out "$base/predicate-train"
+```
+
+For the selected comparisons, build `f410a29` and `780b469` and prepare
+the [challenge control](#building-the-challenge-control). Run from the
+`780b469` checkout with its environment active.
+
+```bash
+selected="$base/780b469"
+common=(--after "$selected" --thinking low --jobs 5 --retries 2)
+python -m benchmarks.compare_mcp "${common[@]}" --before "$base/f410a29" \
+  --split all --seed 921437 --out "$base/completion-low"
+python -m benchmarks.compare_mcp "${common[@]}" --before "$base/challenge-base" \
+  --split challenge --seed 931409 --out "$base/challenge-low"
+python -m benchmarks.compare_mcp "${common[@]}" --before "$selected" --before-env raw \
+  --split challenge --seed 932641 --out "$base/challenge-control"
+python -m benchmarks.compare_mcp "${common[@]}" --before "$selected" --after-reminder \
+  --split all --languages lean --suites practice standalone checkpoints \
+  --seed 943127 --out "$base/reminder-low"
 ```
 
 ### One reminder after a voluntary proof stop
