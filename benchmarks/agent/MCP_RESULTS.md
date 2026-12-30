@@ -89,7 +89,7 @@ The independent grader confirmed all 1,710 retained outcomes and 1,369 rejected 
 
 ### A deterministic check of the migration failures
 
-At `3b1552f` and `0905cb3` a [control with the correct rewrite templates](MCP_PROTOCOL.md#check-whether-the-tools-can-express-the-migrations) produced the exact reference file and earned the hidden-test reward on all 111 SDK migrations. Each episode used a single `rewrite` followed by `finish`. Each language contributed 24 training tasks and 13 development or test tasks. This establishes that the tools can express the required changes, including reordered and repeated captures under arithmetic operators. Luna had to infer the templates itself.
+On `3b1552f`, `0905cb3` and the reviewed `fb6c7fb` a [control with the correct rewrite templates](MCP_PROTOCOL.md#check-whether-the-tools-can-express-the-migrations) produced the exact reference file and earned the hidden-test reward on all 111 SDK migrations. Each episode used a single `rewrite` followed by `finish`. Each language contributed 24 training tasks and 13 development or test tasks. This establishes that the tools can express the required changes, including reordered and repeated captures under arithmetic operators. Luna had to infer the templates itself.
 
 ## What the specialized tools add
 
@@ -116,6 +116,37 @@ The 92 routes and transfers went from 82 to 91 verified and saved 4,752,139 toke
 On the 32 original test theorems from Topology by Example, solves rose from nine to ten and tokens rose 21.86%. Each side solved just one of the 12 hard checkpoints, and they solved different ones. On the identical complete programs the token interval ran from −1.63% to +2.07%, with 360 verified in each arm.
 
 In the assisted session on `lean/practice/isTotallyDisconnected_of_injective`, Pi's review service was unavailable for the eighth call. The recorded failure remains in the totals. Dropping the whole pair gives 794 → 813 verified on 854 tasks and 44.16% savings (30.52% to 56.80%). The unassisted Rust `units` and TypeScript `descending` sessions exhausted a call or output budget. Both final files compiled and failed the first case when graded [separately](MCP_PROTOCOL.md#inspect-budget-stops).
+
+### Low reasoning
+
+In [`release-control`](results/mcp/release-control.jsonl.gz) both agents used low reasoning on `0905cb3`. Adding specialized help saved **50.87%** of tokens (95% family interval 37.16% to 63.10%) and improved verification by 3.39 percentage points (1.80 to 5.78). Luna gained 41 tasks and lost 12. It made 2,165 tool calls versus 3,657. On 774 common successes the saving was 61.63% (51.83% to 69.70%). Across the full gym the median saving per task was zero. The assisted agent used fewer tokens on 420 tasks.
+
+| Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
+|---|---:|---:|---:|---:|---:|
+| All | 855 | 786 → 815 | 10,597,685 → 5,206,871 | 50.87% | 61.63% |
+| Lean | 321 | 266 → 287 | 9,085,621 → 4,176,796 | 54.03% | 73.04% |
+| Python | 174 | 168 → 171 | 478,610 → 312,501 | 34.71% | 29.71% |
+| Rust | 180 | 175 → 179 | 511,257 → 377,458 | 26.17% | 32.12% |
+| TypeScript | 180 | 177 → 178 | 522,197 → 340,116 | 34.87% | 34.70% |
+| Test split | 194 | 143 → 167 | 7,670,656 → 2,970,780 | 61.27% | 79.00% |
+| Programming | 534 | 520 → 528 | 1,512,064 → 1,030,075 | 31.88% | 32.36% |
+| File edits | 174 | 160 → 168 | 968,334 → 486,091 | 49.80% | 56.07% |
+| Complete programs | 360 | 360 → 360 | 543,730 → 543,984 | −0.05% | −0.05% |
+
+The [exploratory breakdown](MCP_PROTOCOL.md#where-the-savings-come-from) shows how much the choice of exercises matters.
+
+* On the 92 constructed routes and transfers Luna went from 77 to 92 verified. This group contributed 4,636,855 tokens, **86% of the net saving**. All six unassisted sessions that ran out of calls were in this group.
+* On the 111 SDK migrations Luna went from 98 to 105 verified and saved 487,901 tokens. It used `rewrite` on 108. Across all 174 file edits, savings were 49.80% (32.34% to 61.62%). On the 360 programs with identical tools the two sides were just 254 tokens apart, with an interval from −0.41% to +0.29%.
+* On the remaining 652 exercises outside routes, transfers and SDK migrations, Luna went from 611 to 618 verified. The 5.65% saving had an interval of −10.08% to 18.85%. Looking just at the 229 Lean tasks outside routes and transfers, solves went from 189 to 195 with a 6.66% saving (−10.72% to 22.10%).
+* On 32 original Topology by Example test theorems, solves rose from eight to 11. The verification interval for the change was −6.45 to +25.71 percentage points. The 20 standalone theorems went from eight to ten, and the 12 hard checkpoints from zero to one (`disjoint_of_open_extensions`). Token savings on these 32 were 2.45% (−26.96% to 24.11%). These data leave substantial uncertainty about transfer to difficult new mathematics.
+
+#### A concurrency failure
+
+In the unassisted Rust `width` session, five edits returned generic errors. Luna successfully repeated all five and the session used 32,105 tokens. Both arms earned the reward. The pair stays in the table. Excluding both sessions changes the result to 785 → 814 on 854 tasks with 50.75% savings.
+
+We sent the first edit and read, then submitted the next 11 edits concurrently to a fresh copy of the same task. In four runs on `05c94c1`, four to eight edits failed per run. The server reported 23 stale writes and three file lock conflicts. Sequential delivery passed. The server now orders actions within each workspace, including checks and undo. All 12 repeat batches on the revised code passed every intermediate check and the hidden grade. Three further repetitions on the clean `fb6c7fb` install also passed.
+
+[Ordered playback of all 19 original calls](MCP_PROTOCOL.md#concurrent-edits-in-the-original-server) reproduced the exact final file and reward. Feedback diverged from call four through the end because the edits worked on the first attempt. This session failed exact replay.
 
 ## Offline controls on the selected build
 

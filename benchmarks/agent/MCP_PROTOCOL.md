@@ -188,13 +188,13 @@ PY
 
 ### Where the savings come from
 
-We noticed the large contribution of routes, transfers and migrations after `control-off`. This descriptive check separates these two groups from all other tasks, including unsuccessful sessions. It prints the task count, verified counts, net token saving, percentage saving and number of assisted sessions using `rewrite`. The report groups `lean/standalone` and `lean/checkpoints` together in prose when discussing the 32 original test theorems.
+We noticed the large contribution of routes, transfers and migrations after `control-off`. This descriptive check separates these two groups from all other tasks, including unsuccessful sessions. It prints the task count, verified counts, net token saving, percentage saving and number of assisted sessions using `rewrite`, followed by family intervals. The last two subsets overlap the remainder. The report groups `lean/standalone` and `lean/checkpoints` together in prose when discussing the 32 original test theorems.
 
 ```bash
 python - <<'PY'
 import json
 from pathlib import Path
-from benchmarks.compare_results import load, summarize
+from benchmarks.compare_results import intervals, load, summarize
 
 def group(task):
     if task.suite in {"routes", "transfers"}:
@@ -206,13 +206,17 @@ def group(task):
 for study in ("control-off", "release-control"):
     path = Path("benchmarks/agent/results/mcp") / (study + ".jsonl.gz")
     header, tasks, rows, excluded = load(path)
-    for name in ("routes and transfers", "SDK migration", "remainder"):
-        subset = [p for p in rows if group(tasks[p["id"]]) == name]
+    families = {t.id: (t.suite, t.family) for t in tasks.values()}
+    subsets = {name: [p for p in rows if group(tasks[p["id"]]) == name]
+               for name in ("routes and transfers", "SDK migration", "remainder")}
+    subsets["original test"] = [p for p in rows if tasks[p["id"]].suite in {"standalone", "checkpoints"}]
+    subsets["other Lean"] = [p for p in subsets["remainder"] if tasks[p["id"]].language == "lean"]
+    for name, subset in subsets.items():
         result = summarize(subset)
         used = sum(any(c["name"] == "rewrite" for c in p["after"]["actions"]) for p in subset)
         a, b = result["before"], result["after"]
         print(study, name, len(subset), a["solved"], b["solved"], a["total_tokens"] - b["total_tokens"],
-              result["savings_pct"], used)
+              result["savings_pct"], used, intervals(subset, families))
 PY
 ```
 
@@ -256,6 +260,54 @@ By default a different error string, an interrupted call or any action after ter
 * Pi can reject a missing or extra field before dispatch. The environment must also reject the action, and the schema and arguments must reproduce the exact Pi error hash. Subsequent actions and final grading are still checked.
 * If the review service was unavailable on the final attempted call, the replay checks the preceding actions, submission and zero reward. It never sends the undelivered call. The summary lists such interrupted sessions separately and excludes them from both exact replay counts and fully reproduced client sessions.
 * Pi can continue talking to the MCP after the last permitted proof. In that case a second fresh MCP worker replays the entire sequence and checks every response. The proof server must refuse further submissions, the original file must remain unchanged, and the session must respect the call limit. The gym stops at its original terminal transition. Later calls still count toward provider usage and cannot earn a reward.
+
+### Concurrent edits in the original server
+
+One original session in the raw arm of `release-control` did not serialize its Rust edits. The old server let synchronous MCP handlers edit the same file concurrently. Pi logged only a generic error for five edits. In controlled repetitions with the same inputs, different calls encountered a locked or changed source. The model repeated each of the five edits and earned the reward. The ordered gym cannot reproduce that thread schedule. A strict transcript comparison should fail for this episode, including with `--pi-client`.
+
+The following **outcome check** submits every action in order, including the five retries, and tests the resulting bytes and independent grade. Run it on the reviewed build from the repository root. It checks one specific session. It also reports how dropping the entire pair would change the comparison. No observed score or token count is replaced.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import json
+from benchmarks.agent.curriculum import digest
+from benchmarks.agent.rl import EmendEnv
+from benchmarks.compare_results import load, summarize
+
+_, tasks, pairs, _ = load(Path("benchmarks/agent/results/mcp/release-control.jsonl.gz"))
+task = tasks["rust/editing/width"]
+episode, = [p["before"] for p in pairs if p["id"] == task.id]
+calls = episode["actions"]
+failed = []
+for i, event in enumerate(calls):
+    if not event["error"]:
+        continue
+    assert event["name"] == "edit" and event["feedback"] == digest("Error executing tool edit")
+    assert any(a["name"] == "edit" and a["arguments"] == event["arguments"] and not a["error"]
+               for a in calls[i+1:])
+    failed.append(i+1)
+assert failed == [4, 5, 8, 9, 11]
+with EmendEnv(split=task.split, language=task.language, suite=task.suite, arm="raw") as env:
+    env.reset(options={"id": task.id})
+    changed = []
+    for i, event in enumerate(calls, 1):
+        result, _, done, cut, _ = env.step({"name": event["name"], "arguments": event["arguments"]})
+        assert not result["error"] and not (done or cut)
+        if digest(result["result"]) != event["feedback"]:
+            changed.append(i)
+    _, reward, done, cut, _ = env.step({"name": "finish"})
+    files = {**task.files, json.loads(task.tests)["file"]: episode["submission"]}
+    assert env.trace()["submission"] == digest([files, None])
+    assert done and not cut and reward == 1 and episode["verified"]
+    print("Replies with different content", changed)
+    print("Final file and grade matched")
+other = summarize([p for p in pairs if p["id"] != task.id])
+print(other["pairs"], other["before"]["solved"], other["after"]["solved"], other["savings_pct"])
+PY
+```
+
+The server at `fb6c7fb` serializes requests within a workspace. To check simultaneous delivery without a model, run `make test-mcp`. The [concurrent edit test](../../tests/test_emend/test_mcp_server.py) sends 12 edits together, checks each intermediate response and undoes all 12. A second test sends multiple proofs for one goal.
 
 ### Compare recorded actions on a different build
 
