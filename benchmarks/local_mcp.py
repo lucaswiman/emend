@@ -1,0 +1,347 @@
+"""Compare a local llama-server policy with no tools, basic tools and the focused emend MCP."""
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+from hashlib import sha256
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+
+from benchmarks.agent.curriculum import SPLITS, digest, release, select
+from benchmarks.agent.public_data import canonical
+from benchmarks.agent.rl import EmendEnv, replay
+from benchmarks.agent.run import LONG
+from benchmarks.compare_results import intervals
+
+ARMS = ("direct", "raw", "emend")
+
+
+def schedule(tasks, seed):
+    """Rotate the three independent runs within each language and suite."""
+    groups = defaultdict(list)
+    for task in tasks:
+        groups[task.split, task.language, task.suite].append(task.id)
+    rows = []
+    for group, ids in groups.items():
+        arms = sorted(ARMS, key=lambda a: digest([seed, group, a]))
+        for i, name in enumerate(sorted(ids, key=lambda n: digest([seed, "slot", n]))):
+            offset = i % len(arms)
+            rows.append(dict(id=name, order=arms[offset:] + arms[:offset]))
+    return sorted(rows, key=lambda r: digest([seed, "order", r["id"]]))
+
+
+def _tool(spec):
+    """Build a JSON alternative from the listed MCP schema. Put required arguments first."""
+    params = dict(spec["inputSchema"])
+    names = params.get("required", []) + sorted(set(params["properties"]) - set(params.get("required", [])))
+    params["properties"] = {k: params["properties"][k] for k in names}
+    name = spec["name"]
+    args = ", ".join(k if k in params.get("required", ()) else k + "?" for k in names)
+    signature = f"{name}({args})  {spec['description']}"
+    schema = dict(type="object", properties={"name": {"const": name}, "arguments": params},
+                  required=["name", "arguments"], additionalProperties=False)
+    return signature, schema
+
+
+class Policy:
+    """Use only public observations. Never pass a task id, private test, trace or reward to the model."""
+
+    def __init__(self, observation, arm, model, seed):
+        self.model, self.seed = model, seed
+        self.remaining = LONG["max_output"]
+        self.field = None
+        if arm == "direct":
+            if "proofs" in observation["remaining"]:
+                self.field = "proof"
+                system = ("Return a JSON object with just proof, the complete Lean proof term starting with by. "
+                          "No sorry, admit, native_decide, commands, extra declarations, IO or extra axioms.")
+            else:
+                self.field = "source"
+                system = ("Return a JSON object with just source, the complete updated file as a string. "
+                          "Preserve signatures and check boundary cases. No Markdown fences.")
+            self.schema = dict(type="object", properties={self.field: {"type": "string"}},
+                               required=[self.field], additionalProperties=False)
+        else:
+            lines, options = zip(*map(_tool, observation["tools"]))
+            self.schema = {"oneOf": list(options)}
+            system = (observation["system"] + "\nReturn one JSON action per turn. Use name for the tool "
+                      "and arguments for an object of its named arguments. Use {} for no arguments. "
+                      "A question mark marks an optional argument.\n" + "\n".join(lines))
+        self.messages = [dict(role="system", content=system), dict(role="user", content=observation["prompt"])]
+
+    def request(self):
+        return dict(model=self.model, messages=list(self.messages), seed=self.seed, temperature=0,
+                    cache_prompt=False, max_tokens=self.remaining, stream=False,
+                    response_format={"type": "json_object", "schema": self.schema})
+
+    def action(self, reply):
+        if self.field:
+            return dict(name="prove" if self.field == "proof" else "write", arguments=reply)
+        return reply
+
+    def advance(self, action, observation, tokens):
+        self.remaining -= tokens
+        self.messages.extend([dict(role="assistant", content=canonical(action)),
+                              dict(role="user", content=canonical(observation))])
+
+
+def api(path, route, request=None):
+    """Private Unix socket, optionally forwarded over SSH. No API keys, proxy or client state."""
+    connection = HTTPConnection("localhost", timeout=240)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(240)
+        sock.connect(str(path))
+        connection.sock = sock
+        body = json.dumps(request, ensure_ascii=False).encode() if request is not None else None
+        connection.request("POST" if body else "GET", route, body, {"Content-Type": "application/json"})
+        with connection.getresponse() as response:
+            data = json.load(response)
+            if response.status != 200:
+                error = data.get("error", {})
+                if response.status == 400 and error.get("type") == "exceed_context_size_error":
+                    return None
+                raise RuntimeError(f"llama-server returned {response.status}: {str(error)[:300]}")
+            return data
+
+
+def decode(data, model):
+    """Count all prompt and generated tokens, rejecting shared cache state and model switches."""
+    usage = data["usage"]
+    prompt, generated = usage["prompt_tokens"], usage["completion_tokens"]
+    if (data["model"] != model or data.get("timings", {}).get("cache_n") != 0
+            or type(prompt) is not int or type(generated) is not int or min(prompt, generated) < 1
+            or usage["total_tokens"] != prompt + generated):
+        raise ValueError("Unconfirmed local model, token count or empty cache")
+    choice, = data["choices"]
+    if choice["finish_reason"] == "length":
+        return None, prompt, generated
+    if choice["finish_reason"] != "stop":
+        raise ValueError("Unexpected server stop")
+    try:
+        reply = json.loads(choice["message"]["content"])
+    except json.JSONDecodeError:
+        reply = None
+    return reply, prompt, generated
+
+
+def _config(header, arm, name):
+    language, suite, _ = name.split("/")
+    return dict(split=header["split"], language=language, suite=suite, level=None,
+                seed=header["seed"], arm="raw" if arm == "direct" else arm,
+                attempts=LONG["attempts"], max_calls=LONG["max_calls"])
+
+
+def episode(header, arm, name, path):
+    """Use the same sandbox and independent grader even for the model with no tools."""
+    started = time.monotonic()
+    turns = []
+    status = "ok"
+    with EmendEnv(**_config(header, arm, name)) as env:
+        initial, _ = env.reset(options={"id": name})
+        policy = Policy(initial, arm, header["model"], header["seed"])
+        while True:
+            request = policy.request()
+            data = api(path, "/v1/chat/completions", request)
+            if data is None:
+                status = "context"
+                break
+            reply, prompt, generated = decode(data, policy.model)
+            turns.append(dict(request=digest(request), prompt=prompt, generated=generated))
+            if reply is None:
+                status = "incomplete"
+                break
+            action = policy.action(reply)
+            observation, _, terminated, truncated, _ = env.step(action)
+            if terminated or truncated:
+                status = "truncated" if truncated else "ok"
+                return dict(status=status, turns=turns, trace=env.trace())
+            # Never send feedback to the direct model. Its one response has
+            # already been sampled before the grading adapter submits it.
+            if arm == "direct":
+                break
+            policy.advance(action, observation, generated)
+            if not policy.remaining or time.monotonic() - started >= LONG["timeout"]:
+                status = "budget"
+                break
+        env.step({"name": "finish"})
+        return dict(status=status, turns=turns, trace=env.trace())
+
+
+def check(header, arm, name, trial):
+    """Reconstruct every model input and account for any controller-issued finish."""
+    trace, turns = trial["trace"], trial["turns"]
+    steps = trace["steps"]
+    if (trace["info"]["id"] != name or trace["config"] != _config(header, arm, name)
+            or not steps or not (steps[-1]["terminated"] or steps[-1]["truncated"])
+            or arm == "direct" and len(turns) > 1):
+        raise ValueError("Unexpected task, settings or incomplete rollout")
+    status = trial["status"]
+    if status not in ("ok", "budget", "context", "incomplete", "truncated"):
+        raise ValueError("Unknown rollout status")
+    submitted = len(turns) - int(status == "incomplete")
+    if not 0 <= submitted <= len(steps) or (not turns and status != "context"):
+        raise ValueError("Missing model response")
+    if submitted != len(steps):
+        if (len(steps) != submitted + 1 or steps[-1]["action"] != {"name": "finish"}
+                or (status == "ok" and arm != "direct")):
+            raise ValueError("Unexpected controller action")
+    elif status not in ("ok", "truncated") or bool(steps[-1]["truncated"]) != (status == "truncated"):
+        raise ValueError("Unexpected rollout termination")
+    policy = Policy(trace["initial"], arm, header["model"], header["seed"])
+    total = 0
+    for i, turn in enumerate(turns):
+        prompt, generated = turn["prompt"], turn["generated"]
+        if (turn["request"] != digest(policy.request()) or type(prompt) is not int or prompt < 1
+                or type(generated) is not int or not 1 <= generated <= policy.remaining):
+            raise ValueError("Changed request or invalid usage")
+        total += prompt + generated
+        if i < submitted:
+            step = steps[i]
+            if arm == "direct" and step["action"] != policy.action(step["action"]["arguments"]):
+                raise ValueError("Tool use in a direct response")
+            policy.advance(step["action"], step["observation"], generated)
+    return dict(verified=bool(steps[-1]["reward"]), total_tokens=total)
+
+
+def run_task(folder, header, item, path, play=episode):
+    """A task is resumable only between complete triples. No automatic retries."""
+    result = folder / "complete.json"
+    if folder.exists():
+        if not result.is_file():
+            raise ValueError(f"Inspect incomplete local task at {folder}")
+        return json.loads(result.read_bytes())
+    folder.mkdir(mode=0o700)
+    record = dict(item)
+    for arm in item["order"]:
+        trial = play(header, arm, item["id"], path)
+        record[arm] = trial
+        print(item["id"], arm, trial["status"], trial["trace"]["steps"][-1]["reward"],
+              len(trial["turns"]), flush=True)
+        (folder / "progress.json").write_text(canonical(record))
+    (folder / "progress.json").rename(result)
+    return record
+
+
+def summary(rows, families):
+    result = dict(tasks=len(rows), solved={}, tokens={})
+    for arm in ARMS:
+        result["solved"][arm] = sum(r[arm]["verified"] for r in rows)
+        result["tokens"][arm] = sum(r[arm]["total_tokens"] for r in rows)
+    for arm in ("direct", "raw"):
+        pairs = [dict(id=r["id"], before=r[arm], after=r["emend"]) for r in rows]
+        both = sum(p["before"]["verified"] and p["after"]["verified"] for p in pairs)
+        result["vs_" + arm] = dict(wins=result["solved"]["emend"] - both,
+                                    losses=result["solved"][arm] - both,
+                                    ci95=intervals(pairs, families))
+    return result
+
+
+def audit(header, records, jobs=0):
+    split = header["split"]
+    tasks = {t.id: t for t in select(split=split)}
+    if header["release"] != release(split) or header["budget"] != LONG:
+        raise ValueError("Different release or budget")
+    families = {t.id: (t.suite, t.family) for t in tasks.values()}
+    groups = defaultdict(list)
+    statuses = {a: Counter() for a in ARMS}
+    identities = {}
+    for item, record in zip(schedule(tasks.values(), header["seed"]), records, strict=True):
+        if record.keys() != item.keys() | set(ARMS) or any(record[k] != v for k, v in item.items()):
+            raise ValueError("Incomplete or out-of-order local comparison")
+        task = tasks[item["id"]]
+        row = {"id": task.id}
+        for arm in ARMS:
+            trial = record[arm]
+            row[arm] = check(header, arm, task.id, trial)
+            statuses[arm][trial["status"]] += 1
+            runtime = trial["trace"]["runtime"]
+            if runtime != identities.setdefault((task.language, task.mathlib_only), runtime):
+                raise ValueError("Mixed runtimes")
+        for key in ("all", task.language, task.suite):
+            groups[key].append(row)
+        if task.language == "lean":
+            groups["mathlib" if task.mathlib_only else "lean-project"].append(row)
+        else:
+            groups["programs"].append(row)
+    if jobs:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            traces = (r[a]["trace"] for r in records for a in ARMS)
+            for i, _ in enumerate(pool.map(replay, traces), 1):
+                if i % 50 == 0:
+                    print(f"Replayed {i} rollouts", file=sys.stderr, flush=True)
+    return dict(statuses=statuses, groups={k: summary(v, families) for k, v in groups.items()})
+
+
+def run(args):
+    server = api(args.socket, "/props")
+    models = api(args.socket, "/v1/models")["data"]
+    if len(models) != 1 or server["total_slots"] != 1:
+        raise ValueError("Use a single local model with --parallel 1")
+    header = dict(model=models[0]["id"], template=digest(server["chat_template"]),
+                  context=server["default_generation_settings"]["n_ctx"],
+                  adapter=sha256(Path(__file__).read_bytes()).hexdigest(),
+                  split=args.split, seed=args.seed, jobs=args.jobs, budget=LONG, release=release(args.split))
+    manifest = args.out / "protocol.json"
+    if args.resume:
+        if json.loads(manifest.read_bytes()) != header:
+            raise ValueError("Cannot resume with a changed protocol")
+    else:
+        args.out.mkdir(mode=0o700, parents=True)
+        manifest.write_text(canonical(header))
+    plan = schedule(select(split=args.split), args.seed)
+    stop = threading.Event()
+
+    def sample(indexed):
+        if stop.is_set():
+            return
+        i, item = indexed
+        try:
+            return run_task(args.out / str(i), header, item, args.socket)
+        except Exception:
+            stop.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        records = list(pool.map(sample, enumerate(plan)))
+    result = audit(header, records)
+    header["records_hash"] = digest(records)
+    data = "\n".join(map(canonical, [header, *records])) + "\n"
+    with (args.out / "episodes.jsonl.gz").open("xb") as stream:
+        stream.write(gzip.compress(data.encode(), mtime=0))
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="op", required=True)
+    sample = commands.add_parser("run")
+    sample.add_argument("--socket", type=Path, required=True)
+    sample.add_argument("--out", type=Path, required=True)
+    sample.add_argument("--split", choices=SPLITS, default="dev")
+    sample.add_argument("--seed", type=int, required=True)
+    sample.add_argument("--resume", action="store_true")
+    sample.add_argument("--jobs", type=int, default=2)
+    verify = commands.add_parser("check")
+    verify.add_argument("archive", type=Path)
+    verify.add_argument("--replay", action="store_true")
+    verify.add_argument("--jobs", type=int, default=2)
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("jobs must be positive")
+    if args.op == "run":
+        result = run(args)
+    else:
+        header, *records = map(json.loads, gzip.decompress(args.archive.read_bytes()).splitlines())
+        if digest(records) != header["records_hash"]:
+            raise ValueError("Changed archive")
+        result = audit(header, records, args.jobs if args.replay else 0)
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

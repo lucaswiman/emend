@@ -1,0 +1,187 @@
+"""Local model comparisons use gym observations only, with one independent trace per arm."""
+from collections import Counter
+from copy import deepcopy
+import json
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def repo(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+
+
+def example(language, arm="emend"):
+    path = Path(__file__).resolve().parents[2] / "benchmarks/agent/examples"
+    return json.loads((path / f"{language}-{arm}.json").read_bytes())
+
+
+def test_balanced_local_assignment_is_complete_and_stable():
+    from benchmarks.agent.curriculum import select
+    from benchmarks.local_mcp import ARMS, schedule
+
+    tasks = select(split="test")
+    rows = schedule(tasks, 44)
+    assert schedule(reversed(tasks), 44) == rows
+    assert schedule(tasks, 45) != rows
+    assert {r["id"] for r in rows} == {t.id for t in tasks}
+    assert len(rows) == 194
+    for task in tasks:
+        group = [r for r in rows if r["id"].split("/")[:2] == [task.language, task.suite]]
+        for slot in range(len(ARMS)):
+            counts = Counter(p["order"][slot] for p in group)
+            assert max(counts[a] for a in ARMS) - min(counts[a] for a in ARMS) <= 1
+        assert all(sorted(p["order"]) == sorted(ARMS) for p in group)
+
+
+@pytest.mark.parametrize("language,field", [("lean", "proof"), ("python", "source")])
+def test_direct_model_sees_just_the_task_and_submission_schema(language, field):
+    from benchmarks.local_mcp import Policy
+
+    obs = example(language, "raw")["initial"]
+    policy = Policy(obs, "direct", "tiny", 23)
+    request = policy.request()
+    assert request["messages"][-1]["content"] == obs["prompt"]
+    assert obs["system"] not in str(request)
+    assert len(request["messages"]) == 2
+    assert request["cache_prompt"] is False
+    assert request["response_format"]["schema"]["required"] == [field]
+    assert "tools" not in request and "lookup" not in str(request) and "rewrite" not in str(request)
+    assert policy.action({field: "draft"}) == {
+        "name": "prove" if field == "proof" else "write", "arguments": {field: "draft"}}
+
+
+def test_grammar_uses_only_exposed_tools_and_consumes_previous_output_tokens():
+    from jsonschema import validate, ValidationError
+    from benchmarks.local_mcp import Policy
+
+    draft = {"name": "rewrite", "arguments": {"pattern": "f($X)", "replacement": "g($X)"}}
+    before, after = [Policy(example("python", arm)["initial"], arm, "tiny", 8)
+                     for arm in ("raw", "emend")]
+    a, b = before.request(), after.request()
+    assert a["seed"] == b["seed"]
+    assert b["messages"][-1]["content"].startswith(a["messages"][-1]["content"])
+    assert "Repeated calls" in b["messages"][-1]["content"]
+    assert b["temperature"] == 0
+    validate(draft, b["response_format"]["schema"])
+    with pytest.raises(ValidationError):
+        validate(draft, a["response_format"]["schema"])
+    with pytest.raises(ValidationError):
+        validate(dict(draft, arguments={}), b["response_format"]["schema"])
+    after.advance(draft, {"result": "Applied!", "remaining": {"calls": 39}, "error": False}, 41)
+    c = after.request()
+    assert c["max_tokens"] == b["max_tokens"] - 41
+    assert "Applied!" in c["messages"][-1]["content"]
+    assert len(b["messages"]) == 2
+    assert len(c["messages"]) == 4
+    assert len(before.request()["messages"]) == 2
+
+
+def test_local_reply_requires_unshared_context_and_consistent_usage():
+    from benchmarks.local_mcp import decode
+
+    data = dict(model="tiny", timings={"cache_n": 0},
+                choices=[dict(finish_reason="stop", message={"content": '{"proof":"by rfl"}'})],
+                usage=dict(prompt_tokens=14, completion_tokens=8, total_tokens=22))
+    assert decode(data, "tiny") == ({"proof": "by rfl"}, 14, 8)
+    for mismatch in (dict(model="other"), dict(usage=dict(data["usage"], total_tokens=23)),
+                     dict(timings={"cache_n": 12}), dict(timings={})):
+        with pytest.raises(ValueError):
+            decode(data | mismatch, "tiny")
+    # A truncated prediction is a model failure. Never redraw it.
+    length = deepcopy(data)
+    length["choices"][0].update(finish_reason="length", message={"content": "{"})
+    assert decode(length, "tiny") == (None, 14, 8)
+
+
+def test_no_tools_uses_a_single_answer_even_on_rejection(monkeypatch):
+    from benchmarks import local_mcp as local
+
+    seen = []
+    original = example("lean", "raw")
+    original["steps"] = []
+    original["config"]["seed"] = 23
+
+    class Rejected:
+        def __init__(self, **config):
+            assert config["arm"] == "raw"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def reset(self, **kw):
+            return original["initial"], {}
+
+        def step(self, action):
+            stop = action["name"] == "finish"
+            obs = {"result": "Do not disclose this feedback", "error": False}
+            original["steps"].append(dict(action=action, observation=obs, reward=0.0,
+                                          terminated=stop, truncated=False))
+            return obs, 0.0, stop, False, {}
+
+        def trace(self):
+            return original
+
+    def fake_call(path, route, request):
+        seen.append(request)
+        return dict(model="tiny", timings={"cache_n": 0},
+                    choices=[dict(finish_reason="stop", message={"content": '{"proof":"by rfl"}'})],
+                    usage=dict(prompt_tokens=14, completion_tokens=8, total_tokens=22))
+
+    monkeypatch.setattr(local, "EmendEnv", Rejected)
+    monkeypatch.setattr(local, "api", fake_call)
+    header = dict(seed=23, model="tiny", split="train")
+    name = original["info"]["id"]
+    trial = local.episode(header, "direct", name, "private.sock")
+    assert len(seen) == 1
+    assert "Do not disclose" not in str(seen)
+    assert [s["action"]["name"] for s in trial["trace"]["steps"]] == ["prove", "finish"]
+    assert local.check(header, "direct", name, trial) == {"verified": False, "total_tokens": 22}
+    for key, value in (("request", "changed"), ("generated", -1), ("prompt", 0)):
+        altered = deepcopy(trial)
+        altered["turns"][0][key] = value
+        with pytest.raises(ValueError):
+            local.check(header, "direct", name, altered)
+    with pytest.raises(ValueError):
+        local.check(header, "emend", name, trial)
+    with pytest.raises(ValueError):
+        local.check(header, "direct", "lean/workbook/unrelated", trial)
+
+
+def test_local_resume_never_redraws_a_completed_failure(tmp_path):
+    from benchmarks.local_mcp import ARMS, run_task
+
+    header = {"seed": 12}
+    item = dict(id="python/test/f", order=list(ARMS))
+    calls = []
+
+    def play(h, arm, name, sock):
+        calls.append(arm)
+        return dict(status="ok", trace={"steps": [dict(reward=0)]}, turns=[])
+
+    first = run_task(tmp_path / "trial", header, item, None, play)
+    assert run_task(tmp_path / "trial", header, item, None, play) == first
+    assert calls == list(ARMS)
+    (tmp_path / "partial").mkdir()
+    with pytest.raises(ValueError, match="incomplete"):
+        run_task(tmp_path / "partial", header, item, None, play)
+
+
+def test_local_report_counts_model_failures_and_all_tokens():
+    from benchmarks.local_mcp import summary
+
+    rows = [
+        dict(id="a", direct=dict(verified=False, total_tokens=100), raw=dict(verified=True, total_tokens=150),
+             emend=dict(verified=True, total_tokens=90)),
+        dict(id="b", direct=dict(verified=False, total_tokens=70), raw=dict(verified=False, total_tokens=90),
+             emend=dict(verified=True, total_tokens=130))]
+    result = summary(rows, {"a": 1, "b": 2})
+    assert result["solved"] == dict(direct=0, raw=1, emend=2)
+    assert result["tokens"] == dict(direct=170, raw=240, emend=220)
+    assert result["vs_direct"]["wins"] == 2 and result["vs_direct"]["losses"] == 0
+    assert result["vs_raw"]["wins"] == 1 and result["vs_raw"]["losses"] == 0
+    assert result["vs_raw"]["ci95"]["families"] == 2

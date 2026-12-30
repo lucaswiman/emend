@@ -1,0 +1,109 @@
+# A small local policy on the emend gym
+
+This comparison uses [Qwen3-1.7B Q8_0](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/tree/90862c4b9d2787eaed51d12237eafdfe7c5f6077)
+through [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/d2b107c85f86c8d1c287da126690b0e99f4fad22).
+The Linux gym host runs all tools, tests and Lean checks. Only ordinary
+chat requests with a JSON response schema go to the inference process.
+Neither Pi nor a hosted model is involved.
+
+## Three controls
+
+| Arm | Information and actions |
+|---|---|
+| `direct` | Task and starter, one JSON answer containing just the file or proof. No tool list or feedback. |
+| `raw` | The basic gym tools and feedback. Literal file editing or proof submission and basic name search. |
+| `emend` | The focused MCP. Adds structural rewrites and summaries of repeated calls, or goal-based retrieval and expanded lookup. |
+
+Every arm uses a fresh environment and the same independent grader. For
+`direct` the controller submits the answer through the basic environment
+**after** generation, using `write` or `prove` and then `finish` if needed.
+The model gets no further turn. For the interactive arms the grammar
+comes from the live MCP listing. Only observations go to the model.
+The two interactive arms share instructions. The richer interface can
+also include repeated call patterns with a file. The comparisons measure
+the value of the whole interaction loop over one answer, then of the
+extra assistance over basic tools.
+
+Use the original 40 calls, 16 proofs, 12,000 total output tokens and
+900 seconds per episode. Each request uses the remaining output budget.
+A context limit, incomplete generation or exhausted budget ends the run
+and grades the current state. Count every token, including repeated
+input and failed sessions. The 32,768-token context has no automatic
+shifting. Require zero cached tokens on every request. Rotate the three
+positions within each language and suite. Never redraw a model loss.
+Resume only between complete triples. The controller refuses a partially
+completed task.
+
+The initial development run uses all 17 dev tasks, greedy decoding and
+seed 412721. This small set is for interface tuning. Keep it separate
+from final scores. Use all 194 original test tasks for the primary
+comparison. Report the 73 challenge tasks separately. Freeze the policy
+before either test. Report every arm, with wins and losses on matched
+tasks and a paired 95% bootstrap interval over whole families. These
+intervals measure task mix, with one sample per task and arm.
+
+## Inference host
+
+The test machine has an 8 GiB RTX 4060 Ti and CUDA 12.6. Everything
+below, including the build and compiler cache, fits on a private tmpfs
+with executable files allowed. Use another private directory if needed.
+The process listens on a Unix socket. No inbound TCP port is required.
+Use a fixed revision and check the hashes before building and loading.
+
+```bash
+set -euo pipefail
+umask 077
+work=$(mktemp -d /dev/shm/emend-local.XXXXXXXX)
+echo "$work"
+cd "$work"
+mkdir tmp llama.cpp
+export UV_CACHE_DIR="$PWD/uv-cache" TMPDIR="$PWD/tmp" CUDA_CACHE_PATH="$PWD/nv-cache"
+export PATH="/usr/local/cuda/bin:$PATH"
+uv venv --python /usr/bin/python3 buildenv
+uv pip install --python buildenv cmake==3.31.6 ninja==1.11.1.4
+export PATH="$PWD/buildenv/bin:$PATH"
+curl -fLsS https://codeload.github.com/ggml-org/llama.cpp/tar.gz/d2b107c85f86c8d1c287da126690b0e99f4fad22 -o llama.tgz
+echo 'a930582413ccefbfb3763a5525f0d47af98da8321ddbad1bf9e3e29dd2d16bc7  llama.tgz' | sha256sum --check
+tar xzf llama.tgz --no-same-owner --strip-components=1 -C llama.cpp
+cmake -S llama.cpp -B build -G Ninja -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_CCACHE=OFF -DLLAMA_BUILD_TOOLS=ON \
+  -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_WEBUI=OFF
+nice -n 12 cmake --build build --target llama-server -j 5
+curl -fLsS https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d2787eaed51d12237eafdfe7c5f6077/Qwen3-1.7B-Q8_0.gguf \
+  -o Qwen3-1.7B-Q8_0.gguf
+echo '061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a  Qwen3-1.7B-Q8_0.gguf' | sha256sum --check
+build/bin/llama-server -m Qwen3-1.7B-Q8_0.gguf --alias qwen3-1.7b-q8_0-061b54daade0 \
+  --host "$work/qwen.sock" --parallel 1 --ctx-size 32768 -ngl all --fit off --flash-attn on \
+  --no-context-shift --no-cache-prompt --cache-ram 0 --no-slots --no-webui --offline \
+  --reasoning off --threads 4 --threads-batch 4
+```
+
+## Gym host
+
+Use the [pinned environment](REPRODUCE.md) with Node, TypeScript, Rust
+and Lean available. If needed, forward the socket over SSH. Set
+`remote` to the SSH host and `work` to the remote path printed above.
+Run the following in Bash and leave the tunnel open during sampling.
+
+```bash
+private=$(mktemp -d)
+echo "$private"
+ssh -N -o ExitOnForwardFailure=yes -L "$private/qwen.sock:$work/qwen.sock" "$remote"
+```
+
+From the repository root in a second shell, set `private` to the printed
+local directory. For a server on the gym host set `private=$work`.
+Use a new output directory for every run.
+
+```bash
+python -m benchmarks.local_mcp run --socket "$private/qwen.sock" \
+  --split dev --seed 412721 --jobs 3 --out "$private/dev"
+python -m benchmarks.local_mcp check "$private/dev/episodes.jsonl.gz" --replay --jobs 2
+```
+
+The archive contains the protocol, public actions, exact gym traces,
+request digests and token counts. Use `check` without `--replay` for a
+summary without model or compiler access. Replay runs the tools and
+graders again with no model. New generations may vary across hardware,
+builds and runtime conditions. The archive is the repeatable record.
