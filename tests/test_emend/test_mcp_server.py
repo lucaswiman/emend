@@ -147,8 +147,8 @@ def test_project_agent_inspects_and_edits_via_existing_operations(tmp_path, monk
     assert "greet(1)" in tools["search"](query="greet($A)", mode="code", path="sample.py")
     assert "greet" in tools["search"](query="sample.py", mode="summary")
     assert "sample.py" in tools["references"](selector)
-    with pytest.raises(ToolError, match="rules.yaml"):
-        tools["check"]()
+    fallback = tools["check"]()
+    assert "No .emend/rules.yaml" in fallback and "Parsed 1 file." in fallback
     with pytest.raises(ToolError, match="body"):
         tools["set_component"](selector, "return name", apply=True)
     assert "return name" in tools["set_component"](selector + "[body]", "return name")
@@ -267,6 +267,23 @@ def test_project_agent_does_not_claim_to_have_checked_an_empty_scope(tmp_path, m
         tools["references"]("client.py::missing")
     with pytest.raises(ToolError, match="missing"):
         tools["rename"]("client.py::missing", "fresh", apply=True)
+
+
+def test_agent_checks_syntax_without_rules_and_reports_proposed_edit_location(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tools = _agent_tools()
+    source = "# heading\ndef λ():\n    pass\n"
+    (tmp_path / "one.py").write_text(source)
+    (tmp_path / "two.ts").write_text("let α = ;\n")
+    report = tools["check"](".")
+    assert "two.ts:1:7" in report and "one.py" not in report
+    assert "Tree-sitter" in report and "rules.yaml" in report
+    assert "No tests" in tools["check"]("one.py")
+    with pytest.raises(ToolError, match="rules.yaml"):
+        tools["check"]("one.py", rule="missing")
+    with pytest.raises(ToolError, match="one.py:2:9"):
+        tools["edit"]("one.py", "    pass\n", "", apply=True)
+    assert (tmp_path / "one.py").read_text() == source
 
 
 @pytest.mark.parametrize("name,source,reserved", [
@@ -441,21 +458,84 @@ def test_all_registered_languages_have_agent_examples():
     assert set(_LANGUAGE_EXAMPLES) == set(get_all_languages())
 
 
+@pytest.mark.parametrize("profile", ["agent", "core"])
+def test_project_tools_over_stdio_across_registered_extensions(tmp_path, profile):
+    from mcp import Client, StdioServerParameters
+    from emend.language_registry import get_extensions
+
+    rules = tmp_path / ".emend/rules.yaml"
+    rules.parent.mkdir()
+    params = StdioServerParameters(
+        command=sys.executable, cwd=str(tmp_path),
+        args=["-m", "emend.cli", "tool", "mcp", "--profile", profile],
+    )
+
+    async def exercise():
+        async with Client(params, read_timeout_seconds=30) as client:
+            live = (await client.list_tools()).tools
+            advertised = json.loads(dump_schema(profile))["tools"]
+            assert {t.name: t.input_schema for t in live} == {t["name"]: t["inputSchema"] for t in advertised}
+
+            async def call(name, **args):
+                result = await client.call_tool(name, args)
+                text = "\n".join(item.text for item in result.content if item.type == "text")
+                assert not result.is_error, (name, args, text)
+                return text
+
+            count = 0
+            for language, (source, pattern, replacement, old, new) in _LANGUAGE_EXAMPLES.items():
+                expected = source.replace(old, new)
+                rules.write_text(json.dumps({
+                    "rules": {"upgrade": {"find": pattern, "replace": replacement, "message": "migrate"}},
+                }))
+                for ext in get_extensions(language):
+                    path = tmp_path / ("example." + ext)
+                    path.write_text(source)
+                    if profile == "agent":
+                        assert await call("read", path=path.name) == source
+                        literal = dict(path=path.name, old=old, new=new)
+                        assert new in await call("edit", **literal)
+                        assert path.read_text() == source
+                        assert "applied" in await call("edit", **literal, apply=True)
+                        assert path.read_text() == expected
+                        path.write_text(source)
+                        scope = dict(path=path.name)
+                        operation, options = "rewrite", {}
+                    else:
+                        scope = dict(files=[path.name])
+                        operation, options = "transform", {"operation": "replace"}
+                    assert path.name in await call("search", query=pattern, mode="code", **scope)
+                    checks = scope if profile == "agent" else dict(paths=[path.name])
+                    assert "upgrade" in await call("check", **checks)
+                    edit = dict(path=path.name, pattern=pattern, replacement=replacement, **options)
+                    assert new in await call(operation, **edit)
+                    assert path.read_text() == source
+                    assert "applied" in await call(operation, **edit, apply=True)
+                    assert path.read_text() == expected
+                    assert "upgrade" not in await call("check", **checks)
+                    if profile == "core":
+                        path.write_text(source)
+                        assert "upgrade" in await call("check", **checks, fix=True)
+                        assert path.read_text() == expected
+                    count += 1
+            if profile == "agent":
+                rules.rename(rules.with_suffix(".disabled"))
+                assert f"Parsed {count} files." in await call("check")
+                assert (await call("search", query=".")).count("Module:") == count
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("language", _LANGUAGE_EXAMPLES)
-def test_project_and_file_tools_across_registered_extensions(tmp_path, monkeypatch, language):
+def test_focused_file_tools_across_registered_extensions(tmp_path, monkeypatch, language):
     from argparse import Namespace
     from emend import pi
     from emend.language_registry import get_extensions
     from emend.mcp.file import file_server
 
     monkeypatch.chdir(tmp_path)
-    project = _agent_tools()
     source, pattern, replacement, old, new = _LANGUAGE_EXAMPLES[language]
     expected = source.replace(old, new)
-    (tmp_path / ".emend").mkdir()
-    (tmp_path / ".emend/rules.yaml").write_text(json.dumps({
-        "rules": {"upgrade": {"find": pattern, "replace": replacement, "message": "migrate"}},
-    }))
 
     def propose(args, flags, folder):
         staged = folder / args.file
@@ -473,27 +553,10 @@ def test_project_and_file_tools_across_registered_extensions(tmp_path, monkeypat
     for ext in get_extensions(language):
         path = tmp_path / ("example." + ext)
         path.write_text(source)
-        assert project["read"](path.name) == source
-        assert new in project["edit"](path.name, old, new)
-        assert path.read_text() == source
-        assert "applied" in project["edit"](path.name, old, new, apply=True)
-        assert path.read_text() == expected
-        path.write_text(source)
-        assert path.name in project["search"](pattern, mode="code", path=path.name)
-        assert "upgrade" in project["check"](path.name)
-        assert new in project["rewrite"](path.name, pattern, replacement)
-        assert path.read_text() == source
-        project["rewrite"](path.name, pattern, replacement, apply=True)
-        assert path.read_text() == expected
-        assert project["check"](path.name) == "No violations."
-        path.write_text(source)
         args = Namespace(project=tmp_path, file=path.relative_to(tmp_path), apply=True,
                          model="test", thinking="low")
         result = pi.edit_file(args, "update", None)
         assert result["syntax_ok"] and result["applied"] and path.read_text() == expected
-        path.write_text(source)
-        assert json.loads(check(paths=[path.name], fix=True))[0]["rule"] == "upgrade"
-        assert path.read_text() == expected
 
 
 def test_dump_schema():

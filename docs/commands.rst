@@ -421,7 +421,10 @@ Work with the agent profile
 * ``references(selector)`` lists resolved uses of one symbol. Dynamic calls
   can be missed. Lean references need current compiler indexes.
 * ``check(path=".", rule="")`` reports violations of project rules.
-  An empty rule selection checks all configured rules.
+  An empty rule selection checks all configured rules. In an unconfigured
+  project it checks whole-file Tree-sitter syntax and reports the first
+  problem per file with one-based line and character column. Requesting a
+  specific rule still requires a rules file. Neither mode runs tests.
 * ``edit(path, old, new)`` changes one exact occurrence. Set ``all_matches=true``
   to change every occurrence. ``rewrite(path, pattern, replacement)`` changes
   every structural match in a file, glob or single-language directory.

@@ -247,8 +247,7 @@ def _file_session(args, flags, folder):
 def edit_file(args, task, prompt):
     """Stage a single-file edit. A normal session and a parseable result permit publication."""
     from emend.edit_session import _generate_diff, encode_like, normalize_newlines, publish_verified_source
-    from emend.emend_core import validate_syntax
-    from emend.file_context import with_source
+    from emend.file_context import syntax_issue, with_source
     from emend.language_registry import is_source_file
 
     project = args.project.resolve(strict=True)
@@ -271,11 +270,11 @@ def edit_file(args, task, prompt):
         if staged.is_symlink() or not staged.is_file():
             raise ValueError("Invalid staged source")
         edited = encode_like(original, staged.read_bytes().decode())
-    valid = validate_syntax(normalize_newlines(edited.decode()), path.suffix[1:], fragment=False)
-    result.update(syntax_ok=valid, applied=False,
+    issue = syntax_issue(relative, normalize_newlines(edited.decode()))
+    result.update(syntax_ok=issue is None, applied=False,
                   diff=_generate_diff(str(relative), original.decode(), edited.decode()))
-    if result["status"] == "ok" and not valid:
-        result.update(status="error", error="The staged source did not parse.")
+    if result["status"] == "ok" and issue:
+        result.update(status="error", error=f"Syntax error in the staged source near {issue}.")
     if (result["status"] == "ok" and result.get("model") == args.model
             and args.apply and original != edited):
         publish_verified_source(path, original, edited)

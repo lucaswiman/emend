@@ -3,9 +3,18 @@ from collections import Counter
 from pathlib import Path
 from string import ascii_uppercase
 
-from emend.language_registry import detect_language, load_config
+from emend.language_registry import detect_language, grammar_extension, load_config
 
 PAGE_SIZE = 3600
+
+
+def syntax_issue(path: Path, source: str) -> str | None:
+    """Return a one-based location in the current or proposed source."""
+    from emend.emend_core import first_syntax_error
+
+    if point := first_syntax_error(source, grammar_extension(path)):
+        return f"{path}:{point[0]}:{point[1]}"
+    return None
 
 
 def read_page(path: Path, offset: int, *, assist=False) -> str:

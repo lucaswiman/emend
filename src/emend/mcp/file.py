@@ -82,13 +82,13 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True,
 
 if __name__ == "__main__":
     import sys
-    from emend.emend_core import validate_syntax
+    from emend.file_context import syntax_issue
 
     target = Path(sys.argv[1])
 
     def syntax_check():
-        if validate_syntax(target.read_text(), target.suffix[1:], fragment=False):
-            return "Tree-sitter syntax check passed. No tests run."
-        return "Syntax error. Correct the edit or undo."
+        if issue := syntax_issue(target, target.read_text()):
+            return f"Syntax error near {issue}. Correct the edit or undo."
+        return "Tree-sitter syntax check passed. No tests run."
 
     file_server(target, syntax_check).run()

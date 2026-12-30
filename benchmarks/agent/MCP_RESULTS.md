@@ -17,6 +17,10 @@ With prompts and low reasoning held fixed, changing the tools and proof feedback
 
 Both arms solved 808 tasks. On 623 of them the newer interface used fewer tokens. The median paired saving across all tasks was 196 tokens. Cached input fell by 832,194 tokens. Output rose from 306,851 to 344,540 tokens. The intervention reduced repeated context even as calls rose from 2,652 to 2,764. Two infrastructure failures superseded both sides of the affected pairs, excluding 455,013 recorded tokens. A common grader confirmed all 1,710 outcomes and 1,400 rejected proof submissions.
 
+Across the 534 programming tasks, verified submissions rose from 528 to 529. Tokens fell from 1,810,383 to 1,434,735, a 20.75% saving (95% family interval 7.92% to 39.02%). On common successes the saving was 8.11%. The 174 file edits accounted for most of the difference. They saved 36.57% overall and 9.92% on common successes, with 169 verified on either side. The 360 complete programs saved 7.20%, with 359 and 360 verified respectively. These are subgroup measurements on the same pairs.
+
+Offline replay matched the gym directly on 854 original sessions and 850 revised sessions. For the six remaining sessions the Pi client rejected seven actions before the worker saw them. Reconstructing the client errors reproduced every feedback digest, final submission and reward.
+
 ## Training experiments
 
 These are paired tuning runs. None of these sessions contribute to the complete comparisons. The code experiments reused a fixed selection of 33 training tasks. The Lean experiments used the same 36 training tasks with thinking off. Every pair and every repetition started with fresh sessions.
@@ -48,7 +52,7 @@ Recheck the archived [extension runs](results/mcp/) with `python -m benchmarks.m
 
 ## Multi-file and proof probes
 
-The original Pi default (`search`, `references`, `transform`, `check`) had 48 top-level input properties. The new `agent` profile has eight actions with 24 properties. Serializing the tools from `--schema` as compact UTF-8 JSON took 6,135 bytes and 2,848 bytes respectively. These sizes describe the project interface. The gym uses focused tools.
+The original Pi default (`search`, `references`, `transform`, `check`) had 48 top-level input properties. The new `agent` profile has eight actions with 24 properties. Serializing the tools array from `--schema` as compact UTF-8 JSON took 6,135 bytes originally, 2,848 at `06766bf` and 2,883 with literal search and the syntax fallback. These sizes describe the project interface. The gym uses focused tools.
 
 With thinking off, seven additional fresh sessions passed the following checks on `06766bf`.
 

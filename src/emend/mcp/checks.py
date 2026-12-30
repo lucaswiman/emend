@@ -11,24 +11,28 @@ from pydantic import Field, StrictBool
 from emend.mcp.dispatch import mcp_app, source_files
 
 
-def collect_checks(paths, *, config=None, rule=None, kind=None, mode=None, fix=False,
-                   language=None):
-    """Resolve the source scope once and return typed violations to both frontends."""
-    from emend.checks import run_checks
-    from emend.checks.rules_config import DEFAULT_RULES_PATH
-    from emend.project_config import find_project_root
+class CheckScope:
+    """Resolve input files and the project once, including for a syntax-only check."""
 
-    resolved = source_files(paths, language=language)
-    # Rule globs are relative to the checkout, independent of how narrowly
-    # this invocation selects files within it.
-    base = os.path.commonpath([f.resolve().parent for f in resolved])
-    project = find_project_root(base, markers=(str(DEFAULT_RULES_PATH),))
-    if config is None:
-        config = str(project / DEFAULT_RULES_PATH)
-    return run_checks(
-        [str(f) for f in resolved], config=config, rule_name=rule, kind=kind, mode=mode, fix=fix,
-        language=language, project_path=str(project), strict=True,
-    )
+    def __init__(self, paths, language=None):
+        from emend.checks.rules_config import DEFAULT_RULES_PATH
+        from emend.project_config import find_project_root
+
+        self.language = language
+        self.files = source_files(paths, language=language)
+        # Rule globs are relative to the checkout even for one explicit file.
+        base = os.path.commonpath([f.resolve().parent for f in self.files])
+        self.project = find_project_root(base, markers=(str(DEFAULT_RULES_PATH),))
+        self.rules = self.project / DEFAULT_RULES_PATH
+
+    def run(self, *, config=None, rule=None, kind=None, mode=None, fix=False):
+        from emend.checks import run_checks
+
+        return run_checks(
+            [str(f) for f in self.files], config=str(self.rules) if config is None else config,
+            rule_name=rule, kind=kind, mode=mode, fix=fix, language=self.language,
+            project_path=str(self.project), strict=True,
+        )
 
 
 @mcp_app.action(structured_output=True)
@@ -48,8 +52,8 @@ def check(
     custom/sequence policies, or omit mode for all rules.
     """
     try:
-        violations = collect_checks(
-            paths, config=config, rule=rule, kind=kind, mode=mode, fix=fix, language=language,
+        violations = CheckScope(paths, language).run(
+            config=config, rule=rule, kind=kind, mode=mode, fix=fix,
         )
     except FileNotFoundError as e:
         return json.dumps({"error": str(e)})

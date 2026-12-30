@@ -234,7 +234,8 @@ def test_focused_editor_stages_and_validates_a_copy(tmp_path, monkeypatch, apply
 
     monkeypatch.setattr(pi, "_file_session", invalid)
     before = target.read_bytes()
-    assert pi.edit_file(args, "update", None)["status"] == "error"
+    rejected = pi.edit_file(args, "update", None)
+    assert rejected["status"] == "error" and "client.ts:1:" in rejected["error"]
     assert target.read_bytes() == before
     target = tmp_path / "outside.ts"
     target.write_text("let y = 0;\n")

@@ -382,12 +382,7 @@ fn validate_syntax(code: &str, ext: &str, fragment: bool) -> PyResult<bool> {
 }
 
 fn parses_clean(code: &str, ext: &str) -> bool {
-    match pattern::parse_raw(code, ext) {
-        Some(tree) => {
-            !has_error_or_missing(tree.root_node(), &scope::config_for_ext(ext).cfg.block_nodes)
-        }
-        None => false,
-    }
+    first_syntax_error(code, ext).is_none()
 }
 
 fn wrap_as_expression(code: &str, ext: &str) -> Option<String> {
@@ -416,29 +411,46 @@ fn wrap_as_statement(code: &str, ext: &str) -> Option<String> {
     }
 }
 
-fn has_error_or_missing(node: tree_sitter::Node, block_nodes: &[String]) -> bool {
-    // Some grammars emit an empty suite instead of an explicit missing node.
-    // Empty modules are valid; empty braced blocks have nonzero spans.
-    if node.is_error()
-        || node.is_missing()
-        || (node.parent().is_some()
-            && node.start_byte() == node.end_byte()
-            && block_nodes.iter().any(|kind| kind == node.kind()))
-    {
-        return true;
-    }
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            if has_error_or_missing(cursor.node(), block_nodes) {
-                return true;
-            }
-            if !cursor.goto_next_sibling() {
-                break;
+/// First whole-file Tree-sitter issue as (line, character column), both one-based.
+#[cfg_attr(feature = "python", pyfunction)]
+fn first_syntax_error(code: &str, ext: &str) -> Option<(usize, usize)> {
+    let Some(tree) = pattern::parse_raw(code, ext) else {
+        return Some((1, 1));
+    };
+    let blocks = &scope::config_for_ext(ext).cfg.block_nodes;
+    let issue = first_issue_node(tree.root_node(), blocks)?;
+    let start = issue.start_byte();
+    let point = issue.start_position();
+    let column = code[start - point.column..start].chars().count();
+    Some((point.row + 1, column + 1))
+}
+
+fn first_issue_node<'a>(
+    root: tree_sitter::Node<'a>,
+    blocks: &[String],
+) -> Option<tree_sitter::Node<'a>> {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        // Some grammars emit an empty suite instead of a missing node.
+        // Empty modules are valid and empty braced blocks have nonzero spans.
+        if node.is_error()
+            || node.is_missing()
+            || (node.start_byte() == node.end_byte()
+                && node.parent().is_some()
+                && blocks.iter().any(|kind| kind == node.kind()))
+        {
+            return Some(node);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
             }
         }
     }
-    false
 }
 
 /// Scan source files in parallel for candidate symbol names occurring inside string literals.
@@ -504,6 +516,7 @@ fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(collect_comments, m)?)?;
     m.add_function(wrap_pyfunction!(parse_string_literal, m)?)?;
     m.add_function(wrap_pyfunction!(validate_syntax, m)?)?;
+    m.add_function(wrap_pyfunction!(first_syntax_error, m)?)?;
     m.add_function(wrap_pyfunction!(refactor::is_reserved_binding, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_spans_in_files, m)?)?;

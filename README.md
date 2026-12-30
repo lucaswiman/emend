@@ -169,7 +169,7 @@ Append `--schema` to inspect the tools without starting a server.
 | Task | Agent tools |
 |---|---|
 | Read source, find code or a symbol | `read`, `search` |
-| Inspect uses or lint a path | `references`, `check` |
+| Inspect uses or check rules (syntax only without a rules file) | `references`, `check` |
 | Replace exact text or all matches of a pattern | `edit`, `rewrite` |
 | Edit a symbol component or rename a symbol | `set_component`, `rename` |
 

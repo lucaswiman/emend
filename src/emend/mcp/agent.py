@@ -7,13 +7,12 @@ from typing import Annotated, Literal
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field, StrictBool
 
-from emend import emend_core
 from emend.component_selector import parse_extended_selector
 from emend.edit_session import _generate_diff, encode_like, literal_edit, normalize_newlines, publish_verified_source
-from emend.file_context import PAGE_SIZE, read_page
+from emend.file_context import PAGE_SIZE, read_page, syntax_issue
 from emend.language_registry import is_source_file
 from emend.mcp.analyze import reference_rows
-from emend.mcp.checks import collect_checks
+from emend.mcp.checks import CheckScope
 from emend.mcp.dispatch import EmendServer, PageOffset, source_files
 from emend.mcp.edit import modify, preview, replace
 from emend.mcp.find import code_matches, display_path, search as find
@@ -170,8 +169,17 @@ def references(selector: Nonempty, kind: Literal["all", "reads", "writes", "call
 
 
 def check(path: Nonempty = ".", rule: str = "") -> str:
-    """Check project rules without fixing. Optionally select one rule."""
-    rows = collect_checks([path], rule=rule or None)
+    """Check project rules, or just syntax if no rules are configured. No fixes or tests."""
+    scope = CheckScope([path])
+    if not rule and not scope.rules.exists() and not scope.rules.is_symlink():
+        issues = [f"{display_path(loc)} syntax error" for f in scope.files
+                  if (loc := syntax_issue(f, f.read_text(encoding="utf-8")))]
+        note = "No .emend/rules.yaml. Tree-sitter syntax only. No tests run."
+        if issues:
+            return "\n".join([note, *issues])
+        count = len(scope.files)
+        return f"{note} Parsed {count} file{'s' if count != 1 else ''}."
+    rows = scope.run(rule=rule or None)
     counts = Counter(
         f"{display_path(r.file_path)}:{r.line}:{r.col} {r.severity} {r.rule_name} {r.message}"
         for r in rows
@@ -193,8 +201,8 @@ def edit(path: Nonempty, old: Nonempty, new: str, all_matches: StrictBool = Fals
     after = encode_like(before, source)
     if before == after:
         return "No change."
-    if not emend_core.validate_syntax(source, file.suffix[1:], fragment=False):
-        raise ToolError(f"Edit would produce invalid syntax in {path}. No change.")
+    if issue := syntax_issue(file, source):
+        raise ToolError(f"Edit would produce invalid syntax near {issue}. No change.")
     if not apply:
         return preview(_generate_diff(path, before.decode(), after.decode()))
     publish_verified_source(file, before, after)

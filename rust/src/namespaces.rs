@@ -551,7 +551,7 @@ pub(crate) fn set_components(
             let covered = commands
                 .peek()
                 .is_some_and(|&(start, end)| start <= node.start_byte() && node.end_byte() <= end);
-            if !covered && crate::has_error_or_missing(node, &cfg.cfg.block_nodes) {
+            if !covered && crate::first_issue_node(node, &cfg.cfg.block_nodes).is_some() {
                 return Err(INVALID.into());
             }
         }
