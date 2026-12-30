@@ -20,6 +20,8 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `direct-low` | `3211595` | `06766bf` | low → low | 19037 | 5 | All |
 | `direct-off` | `3211595` | `06766bf` | low → off | 55459 | 5 | All |
 | `control-off` | `06766bf` raw | `06766bf` | off → off | 617993 | 5 | All |
+| `final-off` | `3211595` | `3b1552f` | low → off | 622901 | 5 | All |
+| `final-low` | `3211595` | `3b1552f` | low → low | 271979 | 5 | All |
 | `off-dev` | `3211595` | `204d1d8` | off → off | 4093 | 2 | Dev |
 | `starter-train` | `204d1d8` | `6fc7dd4` | low → low | 7814 | 2 | Code sample |
 | `direct-train` | `204d1d8` | `55b3e89` | low → low | 7814 | 2 | Code sample |
@@ -54,9 +56,11 @@ The complete `direct-low` results were available before planning `final-low`. Ru
 
 The report also separates programming tasks (`programs`) by public fixture type. `stdio` is whole-program submission and `file` is the remaining file editing tasks. Inspect both when comparing raw and assisted agents, since only the latter group of programming tasks exposes different tools in that comparison.
 
+For both final comparisons we froze `3b1552f6a6dbaab9d431fd03cac2ecc87d889f08` with the original `direct` proof guidance and the new stop hook. The short prompt had already lost five practice solves with only two tasks pending in that suite. Even winning both remaining pairs could not meet the prompt rule. The final runs change neither the budget nor the task set. The RL reset instructions also tell a policy how to use `finish`. The Pi instructions use Pi's own completion convention.
+
 ### Interpreting tool activity
 
-The report includes `tools` (calls by name), `tool_errors` (responses marked as errors by Pi, including argument validation), `sessions_with_tool_errors` and `unanswered_calls` (no response recorded). A negative test or a rejected proof is ordinary feedback. The `rejected_proofs` count tracks the latter separately. A missing match or an edit that returns an explanation in normal text can also require a retry. These counts describe observable calls and protocol errors, not every unproductive action. They are diagnostics added after `direct-low`.
+The report includes `tools` (calls by name), `tool_errors` (responses marked as errors by Pi, including argument validation), `sessions_with_tool_errors` and `unanswered_calls` (no response recorded). A negative test or a rejected proof is ordinary feedback. The `rejected_proofs` count tracks the latter separately. A missing match or an edit that returns an explanation in normal text can also require a retry. The counts only cover observable calls and protocol errors. These diagnostics were added after `direct-low`.
 
 ## Audit an archive
 
@@ -64,9 +68,9 @@ From the repository root, use the [pinned build and toolchain](REPRODUCE.md). Su
 
 ```bash
 d=benchmarks/agent/results/mcp
-python -m benchmarks.compare_results "$d/direct-low.jsonl.gz" \
-  --disjoint-with "$d/low.jsonl.gz" "$d/direct-off.jsonl.gz" "$d/control-off.jsonl.gz"
-python -m benchmarks.compare_results "$d/direct-low.jsonl.gz" --regrade --jobs 3
+python -m benchmarks.compare_results "$d/final-low.jsonl.gz" \
+  --disjoint-with "$d/final-off.jsonl.gz" "$d/low.jsonl.gz" "$d/direct-low.jsonl.gz" "$d/direct-off.jsonl.gz" "$d/control-off.jsonl.gz"
+python -m benchmarks.compare_results "$d/final-low.jsonl.gz" --regrade --jobs 3
 python -m benchmarks.mcp_examples "$d/extensions-06766bf.jsonl"
 python -m benchmarks.mcp_examples "$d/extensions-off-d83840f.jsonl" --thinking off
 ```
@@ -105,11 +109,11 @@ build_mcp_snapshot() (
     .venv-rl/bin/python -c 'from benchmarks.agent.isolate import _implementation; print(_implementation())'
 )
 build_mcp_snapshot 3211595
-build_mcp_snapshot 06766bf
-python -m benchmarks.replay_mcp "$d/direct-low.jsonl.gz" --arm before \
+build_mcp_snapshot 3b1552f
+python -m benchmarks.replay_mcp "$d/final-low.jsonl.gz" --arm before \
   --checkout "$base/3211595" --jobs 3 --pi-client
-python -m benchmarks.replay_mcp "$d/direct-low.jsonl.gz" --arm after \
-  --checkout "$base/06766bf" --jobs 3 --pi-client
+python -m benchmarks.replay_mcp "$d/final-low.jsonl.gz" --arm after \
+  --checkout "$base/3b1552f" --jobs 3 --pi-client
 ```
 
 The compact replay sends actions to a fresh `EmendEnv` and checks feedback, the final submission digest and reward against the frozen runtime. Pi's final message maps to the environment's `finish`. Restrict playback to one task with `--task language/suite/name`.
@@ -124,14 +128,14 @@ By default a different error string or any action after termination fails replay
 Sampling needs a logged-in Pi and the external `pi-sandbox` launcher. Budget for both sides of every pair. The launcher and provider can keep their own settings and caches. New samples need not match earlier generations.
 
 ```bash
-python -m benchmarks.compare_mcp --before "$base/3211595" --after "$base/06766bf" \
-  --out "$base/run" --seed 19037 --split all --thinking low --jobs 5 --retries 2
+python -m benchmarks.compare_mcp --before "$base/3211595" --after "$base/3b1552f" \
+  --out "$base/run" --seed 271979 --split all --thinking low --jobs 5 --retries 2
 python -m benchmarks.compare_results "$base/run.jsonl.gz" --export "$base/run"
 python -m benchmarks.mcp_examples "$base/extensions.jsonl" --run
 python -m benchmarks.mcp_examples "$base/extensions-off.jsonl" --run --thinking off
 ```
 
-For the lower setting use `--thinking low --after-thinking off --seed 55459`. For the active control use `06766bf` on both sides and `--before-env raw --thinking off --seed 617993`. Give each run a fresh output path. For a short check, add `--limit 4` to the paired command. To complete that same schedule, replace `--limit 4` with `--resume` and keep the other inputs identical. Export requires the complete schedule.
+For `final-off` use `--thinking low --after-thinking off --seed 622901`. For the two `direct` studies substitute `06766bf` on the after side and use the matching seed and thinking settings from the table. For the active control use `06766bf` on both sides and `--before-env raw --thinking off --seed 617993`. Give each run a fresh output path. For a short check, add `--limit 4` to the paired command. To complete that same schedule, replace `--limit 4` with `--resume` and keep the other inputs identical. Export requires the complete schedule.
 
 ### Extension checks
 
