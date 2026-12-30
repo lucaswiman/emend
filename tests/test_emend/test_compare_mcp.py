@@ -195,7 +195,8 @@ def test_lower_effort_requires_confirmation_on_each_turn_of_the_correct_arm():
             validate([pair], plan, levels)
 
 
-def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, monkeypatch):
+@pytest.mark.parametrize("control", ["emend", "raw"])
+def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, monkeypatch, control):
     import json
     import sys
     from benchmarks import compare_mcp
@@ -209,13 +210,17 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
     root = tmp_path / "study"
     args = ["compare", "--before", str(tmp_path / "before"), "--after", str(tmp_path / "after"),
             "--out", str(root), "--limit", "1", "--after-thinking", "off", "--retries", "2"]
+    if control == "raw":
+        args.extend(["--before-env", control])
     monkeypatch.setattr(sys, "argv", args)
     sent = {}
 
     def fake_runner(path, code, *flags):
         from subprocess import CompletedProcess
         sent[path.name] = flags[flags.index("--thinking") + 1]
-        directory = Path(flags[flags.index("--out") + 1]) / (flags[flags.index("--tasks") + 1] + "-emend")
+        arm = flags[flags.index("--arms") + 1]
+        assert arm == (control if path.name == "before" else "emend")
+        directory = Path(flags[flags.index("--out") + 1]) / (flags[flags.index("--tasks") + 1] + "-" + arm)
         directory.mkdir(parents=True)
         result = _observed(path.name, 30, True)
         if path.name == "after":
@@ -227,6 +232,7 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
     assert compare_mcp.main() == 0
     header = json.loads((root / "protocol.json").read_bytes())
     assert sent == header["thinking"] == {"before": "low", "after": "off"}
+    assert header.get("environments", {}).get("before", "emend") == control
     assert header["launcher"] == compare_mcp.launcher()
     monkeypatch.setattr(sys, "argv", [*args, "--resume"])
     monkeypatch.setattr(compare_mcp, "launcher", lambda: {"pi": "different"})
@@ -332,3 +338,31 @@ def test_example_audit_rejects_duplicate_or_incomplete_sessions():
         audit([dict(rows[0], reported_turns=0), *rows[1:]])
     with pytest.raises(ValueError, match="session"):
         audit([dict(rows[0], session=""), *rows[1:]])
+
+
+def test_control_export_checks_the_unassisted_prompt(tmp_path):
+    import json
+    from benchmarks.agent.curriculum import select, release
+    from benchmarks.agent.run import sha, system, task_prompt, LONG
+    from benchmarks.compare_results import read_trial
+
+    task = select(language="python", suite="migration", split="train")[0]
+    settings = dict(seed=123, model="m", thinking="low", budget=LONG, release=release())
+    manifest = dict(settings, jobs=1, schedule=[[task.name, "raw"]], suite=task.suite,
+                    runtime={"implementation": "v"}, index_sha256=None)
+    header = dict(settings, implementations={"before": "v"}, runtimes={},
+                  environments={"before": "raw", "after": "emend"})
+    row = dict(_observed("control", 30, False), model="m", thinking="low", arm="raw",
+               split=task.split, language=task.language, task=task.name, budget=LONG, family=task.family,
+               seconds=1.4, start=sha(task.files), end=sha(task.files), system=system(task, LONG),
+               task_hash=sha([task.prompt, task.tests]), files=task.files, calls=[],
+               prompt_hash=sha(task_prompt(task, "raw")), presentation="direct")
+    trial = tmp_path / (task.name + "-raw")
+    trial.mkdir()
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    (trial / "result.json").write_text(json.dumps(row))
+    assert read_trial(tmp_path, task, "before", header)["verified"] is False
+    row["prompt_hash"] = sha(task_prompt(task, "emend"))
+    (trial / "result.json").write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="prompt"):
+        read_trial(tmp_path, task, "before", header)

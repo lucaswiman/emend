@@ -146,6 +146,8 @@ def main():
     parser.add_argument("--per-suite", type=int, help="Sample this many tasks per split, language and suite")
     parser.add_argument("--thinking", default="low", choices=THINKING)
     parser.add_argument("--after-thinking", choices=THINKING, help="Override reasoning for the after arm only")
+    parser.add_argument("--before-env", choices=["emend", "raw"], default="emend",
+                        help="Use raw for an active control without goal retrieval or structural edits")
     parser.add_argument("--model", default="gpt-6-luna")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--retries", type=int, default=1)
@@ -169,6 +171,9 @@ def main():
                     implementations={a: identity(p) for a, p in versions.items()})
     if args.languages or args.per_suite:
         protocol["selection"] = dict(languages=args.languages, per_suite=args.per_suite)
+    environments = dict(before=args.before_env, after="emend")
+    if args.before_env != "emend":
+        protocol["environments"] = environments
     root = args.out.resolve()
     manifest = root / "protocol.json"
     if args.resume:
@@ -188,13 +193,14 @@ def main():
 
         def sample(arm, out):
             level = effort(thinking, arm)
+            environment = environments[arm]
             result = checkout(
-                versions[arm], _OBSERVER, str(observer), "--long", "--arms", "emend", "--jobs", "1",
+                versions[arm], _OBSERVER, str(observer), "--long", "--arms", environment, "--jobs", "1",
                 "--tasks", name, "--suite", suite, "--language", language, "--split", spec["split"],
                 "--thinking", level, "--model", args.model, "--seed", str(args.seed), "--out", str(out),
             )
             out.with_suffix(".log").write_text(result.stdout + result.stderr)
-            row = json.loads((out / f"{name}-emend/result.json").read_bytes())
+            row = json.loads((out / f"{name}-{environment}/result.json").read_bytes())
             if bool(result.returncode) != (row["status"] == "error"):
                 raise ValueError(f"Runner exit status mismatch at {out}")
             if row["status"] != "error":

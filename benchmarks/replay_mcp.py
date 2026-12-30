@@ -28,11 +28,11 @@ def pi_field_error(event, schema):
     return digest(text) == event["feedback"]
 
 
-def play(task, row, seed, budget, runtime, *, pi_client=False):
+def play(task, row, seed, budget, runtime, *, pi_client=False, environment="emend"):
     """No model calls. Pi's final text is the RL finish action."""
     done = cut = False
     preflight = 0
-    with EmendEnv(language=task.language, suite=task.suite, split=task.split, arm="emend", seed=seed,
+    with EmendEnv(language=task.language, suite=task.suite, split=task.split, arm=environment, seed=seed,
                   max_calls=budget["max_calls"], attempts=budget["attempts"]) as env:
         initial, _ = env.reset(options={"id": task.id})
         schemas = {t["name"]: t["inputSchema"] for t in initial["tools"]} if pi_client else {}
@@ -99,7 +99,7 @@ def main():
         runtime = dict(header["runtimes"][key], implementation=header["implementations"][args.arm])
         try:
             return play(task, pair[args.arm], header["seed"], header["budget"], runtime,
-                        pi_client=args.pi_client)
+                        pi_client=args.pi_client, environment=header.get("environments", {}).get(args.arm, "emend"))
         except ValueError as exc:
             print(task.id, exc, flush=True)
             return None

@@ -121,11 +121,12 @@ def intervals(rows, families, draws=10000):
 def read_trial(path, task, arm, header):
     """Validate against this checkout's curriculum, discard Pi messages and local paths."""
     manifest = json.loads((path / "manifest.json").read_bytes())
-    row = json.loads((path / f"{task.name}-emend/result.json").read_bytes())
+    environment = header.get("environments", {}).get(arm, "emend")
+    row = json.loads((path / f"{task.name}-{environment}/result.json").read_bytes())
     index = index_for(task)
     expected = {k: header[k] for k in ("model", "budget", "release", "seed")}
     expected.update(thinking=effort(header["thinking"], arm), jobs=1,
-                    schedule=[[task.name, "emend"]], suite=task.suite,
+                    schedule=[[task.name, environment]], suite=task.suite,
                     index_sha256=sha256(index.read_bytes()).hexdigest() if index else None)
     runtime = manifest.pop("runtime")
     if manifest != expected or runtime.pop("implementation") != header["implementations"][arm]:
@@ -135,11 +136,11 @@ def read_trial(path, task, arm, header):
         raise ValueError(f"Different runtime for {key}")
     presentation = row.get("presentation", "inline" if "prompt_hash" in row else "read")
     fields = dict(language=task.language, split=task.split, task=task.name, family=task.family,
-                  arm="emend", start=sha(task.files), task_hash=sha([task.prompt, task.tests]),
+                  arm=environment, start=sha(task.files), task_hash=sha([task.prompt, task.tests]),
                   system=system(task, header["budget"], presentation=presentation), budget=header["budget"],
                   thinking=expected["thinking"])
     if presentation != "read":
-        fields["prompt_hash"] = sha(task_prompt(task, "emend"))
+        fields["prompt_hash"] = sha(task_prompt(task, environment))
     if header.setdefault("presentation", {}).setdefault(arm, presentation) != presentation:
         raise ValueError(f"Changed starter presentation in {arm}")
     if row["status"] != "error":
@@ -183,6 +184,8 @@ def read_trial(path, task, arm, header):
 def _inputs(header):
     if release() != header["release"] or header["budget"] != LONG:
         raise ValueError("Different curriculum or budget")
+    if "environments" in header and header["environments"] != {"before": "raw", "after": "emend"}:
+        raise ValueError("Unknown environment assignment")
     tasks = {t.id: t for t in choose(header["splits"], header["seed"], **header.get("selection", {}))}
     plan = schedule(tasks.values(), header["seed"])
     if digest(plan) != header["schedule_hash"]:
@@ -261,27 +264,28 @@ def report(header, tasks, rows, excluded):
         if "/" not in name:
             summaries[name]["ci95"] = intervals(pairs, families)
     return dict(model=header["model"], thinking=header["thinking"], release=header["release"],
+                environments=header.get("environments", dict.fromkeys(ARMS, "emend")),
                 excluded_pairs=len(excluded), all=summarize(rows), ci95=intervals(rows, families),
                 discarded_tokens={a: sum(p[a]["total_tokens"] or 0 for p in excluded) for a in ARMS},
                 groups=summaries)
 
 
-def regrade(tasks, rows, jobs):
+def regrade(tasks, rows, jobs, environments):
     """Use an independent grader on public submissions and rejected Lean candidates."""
     from benchmarks.agent.results import regrade as grade
     def check(item):
-        task, v = item
+        task, v, environment = item
         if task.language != "lean" and v["status"] != "ok":
             if v["verified"]:
                 raise ValueError("Budget-limited programming episode received credit")
             return 0, 0
         rejected = [a["arguments"]["proof"] for a in v["actions"]
                     if a.get("rejected") and a.get("error") is False]
-        grade(task, dict(arm="emend", budget=LONG, rejected=rejected,
+        grade(task, dict(arm=environment, budget=LONG, rejected=rejected,
                          submission=v["submission"], verified=v["verified"]))
         return 1, len(rejected)
 
-    work = [(tasks[p["id"]], p[a]) for p in rows for a in ARMS]
+    work = [(tasks[p["id"]], p[a], environments[a]) for p in rows for a in ARMS]
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         checked, rejected = zip(*pool.map(check, work))
     return dict(grades=sum(checked), budget_failures=len(work)-sum(checked), rejected=sum(rejected))
@@ -304,7 +308,7 @@ def main():
         studies = [(header, tasks, rows, excluded), *map(load, args.disjoint_with)]
         result["unique_sessions"] = session_count(studies)
     if args.regrade:
-        result["audit"] = regrade(tasks, rows, args.jobs)
+        result["audit"] = regrade(tasks, rows, args.jobs, result["environments"])
     print(json.dumps(result, indent=2, sort_keys=True))
 
 
