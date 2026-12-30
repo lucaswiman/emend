@@ -23,6 +23,7 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `final-off` | `3211595` | `3b1552f` | low → off | 622901 | 5 | All |
 | `final-low` | `3211595` | `3b1552f` | low → low | 271979 | 5 | All |
 | `release-effort` | `0905cb3` | `0905cb3` | low → off | 702109 | 5 | All |
+| `release-control` | `0905cb3` raw | `0905cb3` | low → low | 837421 | 5 | All |
 | `off-dev` | `3211595` | `204d1d8` | off → off | 4093 | 2 | Dev |
 | `starter-train` | `204d1d8` | `6fc7dd4` | low → low | 7814 | 2 | Code sample |
 | `direct-train` | `204d1d8` | `55b3e89` | low → low | 7814 | 2 | Code sample |
@@ -31,7 +32,7 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `brief-train` | `d83840f` | `1a309ba` | off → off | 30011 | 2 | All Lean training |
 | `stop-train` | `817af2a` | `e11b48f` | off → off | 999107 | 2 | 4 per Lean training suite |
 
-The first comparison holds the prompts fixed while pruning the file tools and changing proof feedback. The two direct comparisons include the revised MCP, prompts, starter presentation, and automatic checks. The control comparison keeps the revision and system prompt fixed. `--before-env raw` removes goal-directed retrieval, expanded imported search, structural rewriting and repeated-call hints. The raw policy retains literal edits, checks and compiler feedback. Input/output tasks present the same `write` action to both sides and serve as a negative control.
+The first comparison holds the prompts fixed while pruning the file tools and changing proof feedback. The two direct comparisons include the revised MCP, prompts, starter presentation, and automatic checks. Each control comparison keeps the revision and system prompt fixed. `--before-env raw` removes goal-directed retrieval, expanded imported search, structural rewriting and repeated-call hints. The raw policy retains literal edits, checks and compiler feedback. Input/output tasks present the same `write` action to both sides and serve as a negative control.
 
 Code pilots use `--split train --languages python rust typescript --per-suite 3`. Lean pilots use `--split train --languages lean --per-suite 12`. Each pilot samples before balancing the pair order. The code samples contain 33 tasks each, the Lean samples 36. Tune on training examples. Keep pilot and complete-study scores separate. Dev and test have appeared in earlier evaluations. Repeated runs measure variability on a known curriculum.
 
@@ -81,6 +82,12 @@ for split in ("train", "dev", "test"):
             print(json.dumps([task.id, digest(observation), digest(system(task, LONG))]), flush=True)
 PY
 ```
+
+### Isolate the specialized assistance at low reasoning
+
+The earlier active control uses reasoning off and predates Pi's terminal proof hook. To measure the contribution at the default setting, compare `raw` against `emend` at low on the selected `0905cb3` build. The implementation, terminal hook, task, system prompt, grader, 40-call budget and reasoning are the same. The assisted side also shows repeated-call patterns in the source view when available. This contrast measures the specialized features together. Both sides already have working MCP tools.
+
+This is a follow-up on a known curriculum, planned with the complete direct results and partial `control-off` and `final-off` results available. Use fresh sessions for all 855 pairs and keep all scored attempts. Use the same primary measures and family intervals. Report Lean, file edits and identical-action input/output tasks separately. Retain the results regardless of direction. No runtime or prompt changes will be selected on these runs.
 
 ### Interpreting tool activity
 
@@ -226,6 +233,9 @@ python -m benchmarks.compare_mcp --before "$base/3211595" --after "$base/3b1552f
 python -m benchmarks.compare_results "$base/run.jsonl.gz" --export "$base/run"
 python -m benchmarks.compare_mcp --before "$base/0905cb3" --after "$base/0905cb3" \
   --out "$base/release-effort" --seed 702109 --split all --thinking low --after-thinking off \
+  --jobs 5 --retries 2
+python -m benchmarks.compare_mcp --before "$base/0905cb3" --after "$base/0905cb3" \
+  --out "$base/release-control" --seed 837421 --split all --thinking low --before-env raw \
   --jobs 5 --retries 2
 python -m benchmarks.mcp_examples "$base/extensions.jsonl" --run
 python -m benchmarks.mcp_examples "$base/extensions-off.jsonl" --run --thinking off
