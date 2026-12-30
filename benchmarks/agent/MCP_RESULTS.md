@@ -28,3 +28,15 @@ For each bundled extension we asked Luna to make a small two-site edit in a new 
 On the first run, two Jinja edits were missing or incomplete despite normal Pi exits. We made previews explicit and directed an authorized agent to save each requested change with `apply=true`. The second run repeated the entire set. One CommonJS task took two failed search calls before recovering. These examples are small, and several extensions share the same task. The two runs are a smoke check.
 
 Recheck the archived [extension runs](results/mcp/) with `python -m benchmarks.mcp_examples PATH.jsonl`. The earlier run returns an unsuccessful exit status for its two missed edits. Supply `--run` and a fresh path to sample new sessions.
+
+## Multi-file and proof probes
+
+The original Pi default (`search`, `references`, `transform`, `check`) had 48 top-level input properties. The new `agent` profile has eight actions with 24 properties. Serializing the tools from `--schema` as compact UTF-8 JSON took 6,135 bytes and 2,848 bytes respectively. These sizes describe the project interface. The gym uses focused tools.
+
+With thinking off, seven additional fresh sessions passed the following checks on `06766bf`.
+
+* In each of Python, Rust and TypeScript, rename an imported function in two files and preserve a same-named function in a third.
+* In each of those languages, find a lint violation, migrate both call sites, then recheck. A sibling with matching calls must remain unchanged.
+* In Lean, prove that the image of a compact set under a continuous function into a Hausdorff space is closed. Luna used `goals`, `lookup`, `signatures` and `prove`. Its proof `by exact (hs.image hf).isClosed` passed a second Lean process with only `propext`, `Classical.choice` and `Quot.sound`.
+
+The six program fixtures matched the expected bytes and ran successfully, including compilation for TypeScript and Rust. The [recorded probes](results/mcp/projects-06766bf.jsonl) include the synthetic starting files, prompts, flags, public actions and resulting files. Local project paths are omitted and the system file is represented by its contents. These probes are separate from the paired study.
