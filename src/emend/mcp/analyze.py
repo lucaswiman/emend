@@ -37,12 +37,19 @@ def refs(
     project: Annotated[str | None, Field(description="Project root directory.")] = None,
 ) -> str:
     """Find all references to a symbol across the project. Returns JSON."""
-    parsed = parse_extended_selector(selector)
+    rows = reference_rows(
+        parse_extended_selector(selector), project=project, exclude_definition=exclude_definition,
+        exclude_imports=exclude_imports, writes_only=writes_only, reads_only=reads_only, calls_only=calls_only,
+    )
+    return json.dumps(rows, indent=2)
 
+
+def reference_rows(parsed, *, project=None, exclude_definition=False, exclude_imports=False,
+                   writes_only=False, reads_only=False, calls_only=False):
+    """Share the same definition and call filters across both MCP profiles."""
     if calls_only:
         callers = find_callers(parsed, project_path=project)
-        data = [{"file_path": r.file_path, "line": r.line, "column": r.column} for r in callers]
-        return json.dumps(data, indent=2)
+        return [{"file_path": r.file_path, "line": r.line, "column": r.column} for r in callers]
 
     references = find_references(
         parsed,
@@ -52,7 +59,7 @@ def refs(
         writes_only=writes_only,
         reads_only=reads_only,
     )
-    data = [
+    return [
         {
             "file_path": r.file_path,
             "line": r.line,
@@ -63,7 +70,6 @@ def refs(
         }
         for r in references
     ]
-    return json.dumps(data, indent=2)
 
 
 def _graph_symbol(symbol: str, direction: str, transitive: bool, depth: int | None, format: str, project: str | None) -> str:

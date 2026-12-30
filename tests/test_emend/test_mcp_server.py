@@ -133,7 +133,8 @@ def test_project_agent_inspects_and_edits_via_existing_operations(tmp_path, monk
     assert "sample.py" in tools["references"](selector)
     with pytest.raises(ToolError, match="rules.yaml"):
         tools["check"]()
-    assert "[body]" in tools["set_component"](selector, "return name", apply=True)
+    with pytest.raises(ToolError, match="body"):
+        tools["set_component"](selector, "return name", apply=True)
     assert "return name" in tools["set_component"](selector + "[body]", "return name")
     assert "welcome(1)" in tools["rename"](selector, "welcome")
     rewrite = dict(path="sample.py", pattern="greet($X)", replacement="welcome($X)")
@@ -1283,3 +1284,120 @@ def test_complete_program_interface_checks_each_new_submission(tmp_path):
     assert "limit" in tools["write"]("too long for the file")
     assert target.read_text() == "print(1)"
     assert "checked print(2)" in tools["write"]("print(2)")
+
+
+@pytest.mark.parametrize("filename,source", [
+    ("task.py", "old(1)\n"),
+    ("task.ts", "old(1);\n"),
+    ("task.rs", "fn f() { old(1); }\n"),
+])
+def test_agents_refuse_unbound_captures_and_invalid_templates(tmp_path, monkeypatch, filename, source):
+    from mcp.server.mcpserver.exceptions import ToolError
+    from emend.mcp.file import file_server
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / filename
+    path.write_text(source)
+    configure_profile("agent")
+    rewrite = mcp_app._tool_manager.get_tool("rewrite").fn
+    checked = file_server(path, lambda: pytest.fail("invalid edit was checked"))
+    change = checked._tool_manager.get_tool("rewrite").fn
+    for replacement, reason in [("next_api($TYPO)", "TYPO"), ("next_api($X", "syntax")]:
+        for apply in (False, True):
+            with pytest.raises(ToolError, match=reason):
+                rewrite(filename, "old($X)", replacement, apply=apply)
+        assert reason in change("old($X)", replacement)
+        assert path.read_text() == source
+
+
+def test_project_rewrites_reject_unhandled_filter_before_any_write(tmp_path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "example.py"
+    source = "def f():\n    old(1)\n\ndef g():\n    old(2)\n"
+    path.write_text(source)
+    for where in ("@decorator", "wrapper($X)", " "):
+        with pytest.raises((ValueError, ToolError), match="where"):
+            transform("replace", path=path.name, pattern="old($X)", replacement="new_api($X)",
+                      where=where, apply=True)
+        assert path.read_text() == source
+    transform("replace", path=path.name, pattern="old($X)", replacement="new_api($X)", where="f", apply=True)
+    assert path.read_text() == source.replace("old(1)", "new_api(1)")
+
+
+def test_project_rewrites_do_not_silently_skip_unsupported_replacements(tmp_path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    monkeypatch.chdir(tmp_path)
+    sources = {"one.py": 'old("a")\n', "two.py": "old(2)\n"}
+    for name, text in sources.items():
+        (tmp_path / name).write_text(text)
+    configure_profile("agent")
+    rewrite = mcp_app._tool_manager.get_tool("rewrite").fn
+    with pytest.raises(ToolError, match="content"):
+        rewrite("*.py", "old($X)", 'new_api("${X.content}")', True)
+    for name, text in sources.items():
+        assert (tmp_path / name).read_text() == text
+
+
+def test_agent_search_returns_usable_relative_paths_and_infers_structural_patterns(tmp_path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / ".emend/rules.yaml").write_text("rules:\n  use_new:\n    find: old($X)\n    message: change\n")
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib/a.py").write_text('def old(x):\n    return x\nold("hi")\n')
+    (tmp_path / "b.py").write_text("from lib.a import old\nold(1)\n")
+    configure_profile("agent")
+    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    search = tools["search"]
+    symbol = search("old")
+    assert symbol.startswith("lib/a.py::old")
+    assert 'old("hi")' in search("old($X)")
+    assert "b.py" not in search("old($X)", path="lib")
+    assert "b.py" not in search("lib/a.py::old($X)")
+    assert "old" in search("lib/a.py")
+    assert "return x" in search("lib/a.py::old", path="lib")
+    assert "return x" in search("lib/a.py:2")
+    for view in (symbol, search("old($X)"), search("lib"), tools["references"]("lib/a.py::old"), tools["check"]()):
+        assert str(tmp_path) not in view
+    for query, mode in [("lib/a.py::old", "symbol"), ("lib/a.py", "summary"), ("lib/a.py:2", "symbol"),
+                        ("lib/a.py::old($X)", "auto")]:
+        with pytest.raises(ToolError, match="path"):
+            search(query, mode=mode, path="b.py")
+
+
+def test_agent_uses_paths_only_for_locations_and_keeps_code_verbatim(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "module.py"
+    path.write_text(f'def example():\n    return "{path}"\n')
+    configure_profile("agent")
+    search = mcp_app._tool_manager.get_tool("search").fn
+    assert str(path) in search("module.py::example")
+    assert str(path) in search("module.py:2")
+
+
+def test_project_edits_require_one_exact_selector_and_return_small_confirmation(tmp_path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    path = tmp_path / "test.py"
+    initial = "def first(): return 1\ndef second(): return 2\nprint(first())\n"
+    path.write_text(initial)
+    configure_profile("agent")
+    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    for s in ["test.py::*[body]", "*.py::first[body]", "first"]:
+        with pytest.raises(ToolError, match="file.py::name"):
+            tools["set_component"](s, "return 0", apply=True)
+        assert path.read_text() == initial
+    for s in ["*.py::first", "test.py::*", "test.py::first[body]"]:
+        with pytest.raises(ToolError, match="file.py::name"):
+            tools["rename"](s, "other", True)
+        assert path.read_text() == initial
+    reply = tools["set_component"]("test.py::first[body]", "return 3", apply=True)
+    assert "applied" in reply.lower() and "---" not in reply and "return 3" in path.read_text()
+    reply = tools["rename"]("test.py::first", "other", True)
+    assert "applied" in reply.lower() and "---" not in reply and "print(other())" in path.read_text()

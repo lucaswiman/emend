@@ -44,7 +44,9 @@ def replace(
     from emend.edit_session import EditSession
     from emend.language_registry import detect_language
 
-    where_params = parse_where_clause([where] if where else [])
+    where_params = parse_where_clause([where] if where is not None else [])
+    if "matching" in where_params:
+        raise ToolError("Unsupported where filter. Use a scope like MyClass.method or a condition like def test_*.")
     scope = where_params.get("scope")
     inside = where_params.get("inside")
     not_inside = where_params.get("not_inside")
@@ -67,7 +69,7 @@ def replace(
         for file_path in paths:
             _, count = replace_pattern(
                 pattern, replacement, file_path, scope=scope, apply=True,
-                inside=inside, not_inside=not_inside,
+                inside=inside, not_inside=not_inside, strict=True,
             )
             total_count += count
         diff = edits.publish(apply)

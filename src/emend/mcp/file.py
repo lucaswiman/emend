@@ -69,7 +69,7 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True,
             before = path.read_bytes()
             try:
                 with EditSession() as edits:
-                    _, count = replace_pattern(pattern, replacement, str(path), apply=True)
+                    _, count = replace_pattern(pattern, replacement, str(path), apply=True, strict=True)
                     updated = edits.read(path)
             except ValueError as error:
                 return f"Edit failed: {error}"

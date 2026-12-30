@@ -768,6 +768,8 @@ def _is_valid_replacement(code: str, language: str = "python", extension: str | 
 def _substitute_metavars(
     replacement_str: str,
     captures: dict[str, str],
+    *,
+    strict: bool = False,
 ) -> str | None:
     """Substitute metavars in replacement string with captured code.
 
@@ -781,6 +783,8 @@ def _substitute_metavars(
         name = ref.group("content") or ref.group("name")
         captured = captures.get(name)
         if captured is None:
+            if strict:
+                raise ValueError(f"Unbound replacement {ref.group(0)}. Use a capture from the pattern.")
             # Unknown regular references are intentionally left untouched.
             # A missing content reference remains invalid, as before.
             if ref.group("content"):
@@ -859,6 +863,8 @@ def replace_pattern(
     where: str | None = None,
     type_oracle: TypeOracle | None = None,
     language: str | None = None,
+    *,
+    strict: bool = False,
 ) -> tuple[str, int]:
     """Replace pattern matches with replacement template.
 
@@ -874,6 +880,7 @@ def replace_pattern(
         not_inside: Optional constraint - only replace outside this structure.
                     Supports same syntax as inside.
         where: Optional constraint - alias for inside with pattern support.
+        strict: Fail the entire edit for unbound captures or invalid expansions.
         type_oracle: Optional TypeOracle instance for :type[X] and :returns[X]
                      constraints.  When present, matching is delegated to
                      ``find_pattern`` so that the oracle post-filter is applied
@@ -959,12 +966,16 @@ def replace_pattern(
         line = source_bytes[line_starts[match.line - 1]:start_offset].decode()
         indent = line[:len(line) - len(line.lstrip())]
         template = _indent_template(replacement_str, indent, language, file.suffix.lstrip("."))
-        replacement_code = _substitute_metavars(template, match.captures)
+        replacement_code = _substitute_metavars(template, match.captures, strict=strict)
         if replacement_code is None:
+            if strict:
+                raise ValueError(f"Cannot extract string content at {file}:{match.line}.")
             continue
 
         # Verify replacement parses as valid syntax
         if not _is_valid_replacement(replacement_code, language=language, extension=file.suffix.lstrip(".")):
+            if strict:
+                raise ValueError(f"Invalid replacement syntax at {file}:{match.line}.")
             continue
 
         # Apply replacement to the transform

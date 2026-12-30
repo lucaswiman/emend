@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from contextlib import redirect_stdout
 from typing import Annotated
 
@@ -14,6 +15,18 @@ from emend.transform import find_pattern_in_project, cmd_lookup
 from emend import ast_commands
 
 from emend.mcp.dispatch import mcp_app
+
+
+def display_path(path) -> str:
+    """Shorten locations within this checkout, leaving source text untouched."""
+    return str(path).removeprefix(os.path.join(os.getcwd(), ""))
+
+
+def code_matches(query, paths, **filters):
+    from emend.cli_base import resolve_file_scopes
+
+    files, _ = resolve_file_scopes(paths or ["."], language=None)
+    return find_pattern_in_project(query, [str(f) for f in files], language=None, **filters)
 
 
 @mcp_app.tool()
@@ -42,7 +55,7 @@ def search(
 ) -> str:
     """Search for code or symbols with explicit modes."""
     import re as _re
-    from emend.cli_base import resolve_files, resolve_file_scopes, parse_where_clause, detect_query_shape
+    from emend.cli_base import resolve_files, parse_where_clause, detect_query_shape
 
     mode = (mode or "code").lower()
     if mode not in {"code", "symbol", "summary", "auto"}:
@@ -154,7 +167,7 @@ def search(
                     symbols = ast_commands.dicts_to_tree_symbols(
                         symbol_dicts, module_path, separator=separator
                     )
-                    print(f"\nModule: {file_path_str}")
+                    print(f"\nModule: {display_path(file_path_str)}")
                     if symbols:
                         if flat_output:
                             ast_commands._print_symbol_flat(symbols, separator=separator)
@@ -167,7 +180,7 @@ def search(
             )
             buf = io.StringIO()
             with redirect_stdout(buf):
-                print(f"\nModule: {file_for_summary}")
+                print(f"\nModule: {display_path(file_for_summary)}")
                 if symbols:
                     if flat_output:
                         ast_commands._print_symbol_flat(symbols)
@@ -182,11 +195,8 @@ def search(
             if _shape.is_pattern_mode:
                 query = _shape.query
                 files = [str(_shape.path)] if _shape.path else None
-        target_paths = files or ["."]
-
-        resolved_files, _ = resolve_file_scopes(target_paths, language=None)
-        results = find_pattern_in_project(
-            query, [str(f) for f in resolved_files], language=None,
+        results = code_matches(
+            query, files,
             scope=where_scope, inside=where_inside, not_inside=where_not_inside,
             imported_from=imported_from, scope_local=scope_local,
         )

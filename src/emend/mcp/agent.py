@@ -1,7 +1,6 @@
 """Small, typed project actions for agents. Execution stays in the standard MCP handlers."""
 from collections import Counter
 from functools import wraps
-import json
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -12,12 +11,12 @@ from emend import emend_core
 from emend.component_selector import parse_extended_selector
 from emend.edit_session import _generate_diff, encode_like, literal_edit, publish_verified_source
 from emend.language_registry import is_source_file
-from emend.mcp.analyze import references as find_references
+from emend.mcp.analyze import reference_rows
 from emend.mcp.checks import collect_checks
 from emend.mcp.dispatch import EmendServer
-from emend.mcp.edit import replace, transform
-from emend.mcp.find import search as find
-from emend.transform import get_symbol_source
+from emend.mcp.edit import modify, replace
+from emend.mcp.find import code_matches, display_path, search as find
+from emend.transform import get_symbol_source, rename_symbol
 
 Nonempty = Annotated[str, Field(min_length=1)]
 PAGE_SIZE = 3600
@@ -57,30 +56,64 @@ def read(path: Nonempty, offset: Annotated[StrictInt, Field(ge=0)] = 0) -> str:
     return page[:PAGE_SIZE] + f"\n… more source, call read with offset={offset + PAGE_SIZE} …"
 
 
-def search(query: Nonempty, mode: Literal["symbol", "code", "summary"] = "symbol",
+def _check_scope(target, path):
+    if path == ".":
+        return
+    file, scope = Path(target).resolve(), Path(path).resolve()
+    if file != scope and not (scope.is_dir() and file.is_relative_to(scope)):
+        raise ToolError(f"Query selects {target!r} outside path {path!r}. Give the path once.")
+
+
+def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] = "auto",
            path: Nonempty = ".") -> str:
-    """Locate a symbol or inspect file.py::name. For code use a structural pattern like old($X). For summary query a path."""
-    if mode == "symbol" and path == "." and Path(query).exists():
+    """Find a name, inspect file.py::name, outline a path or match old($X). Use mode=code for literal code."""
+    from emend.cli_base import detect_query_shape
+
+    if mode == "auto" and Path(query).exists():
         mode = "summary"
-    files = None if mode == "summary" else [path]
-    return find(mode=mode, query=query, files=files).rstrip("\n") or "No matches."
+    if mode == "summary":
+        _check_scope(query, path)
+        return find(mode="summary", query=query).strip() or "No matches."
+
+    if mode != "code":
+        shape = detect_query_shape(query, path if is_source_file(path) else None)
+        if mode == "auto" and shape.is_pattern_mode:
+            if shape.query != query and is_source_file(query.partition("::")[0]):
+                target, _, query = query.partition("::")
+                _check_scope(target, path)
+                path = target
+        elif shape.has_selector or shape.is_line_selector:
+            _check_scope(parse_extended_selector(query).file_path, path)
+            return find(mode="symbol", query=query).rstrip("\n") or "No matches."
+        else:
+            selectors = find(mode="symbol", query=query, files=[path], output="selector")
+            return "\n".join(map(display_path, selectors.splitlines())) or "No matches."
+
+    rows = code_matches(query, [path])
+    return "\n".join(f"{display_path(hit.file_path)}:{hit.match.line} "
+                     f"{hit.match.matched_text or hit.match.node_text or ''}" for hit in rows) or "No matches."
 
 
-def _require_symbol(selector: str) -> None:
+def _require_symbol(selector: str, *, component=False):
     parsed = parse_extended_selector(selector)
-    if not parsed.file_path or not parsed.symbol_path or parsed.component:
-        raise ToolError("Use the file.py::name selector from search, including the file path.")
-    get_symbol_source(parsed)
+    if (not parsed.file_path or not parsed.symbol_path or bool(parsed.component) != component
+            or parsed.has_file_glob() or parsed.has_wildcards() or parsed.pseudo_class
+            or parsed.type_filter or parsed.line_start is not None):
+        example = "file.py::name[body]" if component else "file.py::name"
+        raise ToolError(f"Give one exact selector such as {example}.")
+    if not component:
+        get_symbol_source(parsed)
+    return parsed
 
 
 def references(selector: Nonempty, kind: Literal["all", "reads", "writes", "calls"] = "all") -> str:
     """List project uses of file.py::name."""
-    _require_symbol(selector)
-    rows = json.loads(find_references(selector, kind=kind))
+    rows = reference_rows(_require_symbol(selector), writes_only=kind == "writes",
+                          reads_only=kind == "reads", calls_only=kind == "calls")
     lines = []
     for row in rows:
         tags = [tag for tag in ("definition", "import", "write") if row.get(f"is_{tag}")]
-        lines.append(f"{row['file_path']}:{row['line']}:{row['column']} {' '.join(tags)}".rstrip())
+        lines.append(f"{display_path(row['file_path'])}:{row['line']}:{row['column']} {' '.join(tags)}".rstrip())
     return "\n".join(lines) or "No references."
 
 
@@ -88,7 +121,7 @@ def check(path: Nonempty = ".", rule: str = "") -> str:
     """Check project rules without fixing. Optionally select one rule."""
     rows = collect_checks([path], rule=rule or None, strict=True)
     counts = Counter(
-        f"{r.file_path}:{r.line}:{r.col} {r.severity} {r.rule_name} {r.message}"
+        f"{display_path(r.file_path)}:{r.line}:{r.col} {r.severity} {r.rule_name} {r.message}"
         for r in rows
     )
     return "\n".join(f"{n} × {line}" if n > 1 else line for line, n in counts.items()) or "No violations."
@@ -118,13 +151,21 @@ def edit(path: Nonempty, old: Nonempty, new: str, all_matches: StrictBool = Fals
 
 def set_component(selector: Nonempty, value: str, apply: StrictBool = False) -> str:
     """Preview replacing a component like file.py::name[body] with just its contents. Set apply to write."""
-    return transform("edit", selector=selector, value=value, apply=apply)
+    _require_symbol(selector, component=True)
+    diff = modify(selector, value, apply=apply)
+    if not diff:
+        return "No change."
+    return f"Edit applied to {selector}." if apply else diff
 
 
 def rename(selector: Nonempty, to: Nonempty, apply: StrictBool = False) -> str:
     """Preview renaming file.py::name and its references. Set apply to write."""
-    _require_symbol(selector)
-    return transform("rename", selector=selector, to=to, apply=apply)
+    from emend.cli_base import format_symbol_rename_move
+
+    diffs = rename_symbol(_require_symbol(selector), to, apply=apply)
+    if apply and diffs:
+        return f"Rename applied to {len(diffs)} file(s)."
+    return format_symbol_rename_move(diffs, apply=apply)
 
 
 def project_tools():
