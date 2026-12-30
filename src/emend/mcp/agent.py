@@ -13,10 +13,11 @@ from emend.component_selector import parse_extended_selector
 from emend.edit_session import _generate_diff, encode_like, literal_edit, publish_verified_source
 from emend.language_registry import is_source_file
 from emend.mcp.analyze import references as find_references
-from emend.mcp.checks import check as run_checks
+from emend.mcp.checks import collect_checks
 from emend.mcp.dispatch import EmendServer
 from emend.mcp.edit import replace, transform
 from emend.mcp.find import search as find
+from emend.transform import get_symbol_source
 
 Nonempty = Annotated[str, Field(min_length=1)]
 PAGE_SIZE = 3600
@@ -69,6 +70,7 @@ def _require_symbol(selector: str) -> None:
     parsed = parse_extended_selector(selector)
     if not parsed.file_path or not parsed.symbol_path or parsed.component:
         raise ToolError("Use the file.py::name selector from search, including the file path.")
+    get_symbol_source(parsed)
 
 
 def references(selector: Nonempty, kind: Literal["all", "reads", "writes", "calls"] = "all") -> str:
@@ -84,11 +86,9 @@ def references(selector: Nonempty, kind: Literal["all", "reads", "writes", "call
 
 def check(path: Nonempty = ".", rule: str = "") -> str:
     """Check project rules without fixing. Optionally select one rule."""
-    rows = json.loads(run_checks(paths=[path], rule=rule or None))
-    if isinstance(rows, dict):
-        return rows["error"]
+    rows = collect_checks([path], rule=rule or None, strict=True)
     counts = Counter(
-        f"{r['file']}:{r['line']}:{r['col']} {r['severity']} {r['rule']} {r['message']}"
+        f"{r.file_path}:{r.line}:{r.col} {r.severity} {r.rule_name} {r.message}"
         for r in rows
     )
     return "\n".join(f"{n} × {line}" if n > 1 else line for line, n in counts.items()) or "No violations."

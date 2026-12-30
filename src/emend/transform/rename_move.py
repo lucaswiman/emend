@@ -86,6 +86,9 @@ def rename_symbol(
         raise ValueError("Symbol path is required for rename_symbol")
 
     require_semantic_edits(selector.language)
+    from emend import emend_core
+    if emend_core.is_reserved_binding(selector.extension, new_name, len(selector.symbol_path) > 1):
+        raise ValueError(f"Invalid new name {new_name!r}: reserved word")
 
     # scan_root: where to collect files (respects --project for scope limiting)
     # module_root: project root for computing dotted module names (always git root)

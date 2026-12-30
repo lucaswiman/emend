@@ -1271,6 +1271,18 @@ fn is_identifier_like(name: &str) -> bool {
     chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
+/// Tree-sitter can accept reserved words in declaration slots (for example
+/// Python's `def class(x):`). Apply the same guard to both rename frontends.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn is_reserved_binding(ext: &str, name: &str, member: bool) -> bool {
+    let cfg = config_for_ext(ext);
+    if member && cfg.language.allow_keyword_members {
+        return false;
+    }
+    let reserved = cfg.language.reserved_bindings.as_ref().unwrap_or(&cfg.trace.keywords);
+    reserved.iter().any(|kw| kw == name)
+}
+
 /// The qualified name of the definition that `symbol_path` names in an
 /// indexed file: exactly `<module><sep><path>`, never a same-named member of
 /// another scope.
@@ -1326,9 +1338,7 @@ pub fn rename_symbol_in_project_rs(
     if cfg.language.compiler_references {
         return Err(format!("{} rename is unsupported by the native binary", cfg.language.name));
     }
-    // tree-sitter accepts some reserved words where an identifier is expected
-    // (`def class(x):` parses), so the syntax check below cannot catch these.
-    if cfg.trace.keywords.iter().any(|kw| kw == new_name) {
+    if is_reserved_binding(ext, new_name, symbol_path.len() > 1) {
         return Err(format!("Invalid new name {new_name:?}: reserved word"));
     }
     let source = std::fs::read_to_string(&abs_file)

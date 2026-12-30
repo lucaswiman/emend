@@ -116,6 +116,7 @@ def test_compact_project_tools_are_typed_and_preserve_general_tools():
 
 
 def test_project_agent_inspects_and_edits_via_existing_operations(tmp_path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".emend").mkdir()
     path = tmp_path / "sample.py"
@@ -130,7 +131,8 @@ def test_project_agent_inspects_and_edits_via_existing_operations(tmp_path, monk
     assert "greet(1)" in tools["search"](query="greet($A)", mode="code", path="sample.py")
     assert "greet" in tools["search"](query="sample.py", mode="summary")
     assert "sample.py" in tools["references"](selector)
-    assert "rules.yaml" in tools["check"]()
+    with pytest.raises(ToolError, match="rules.yaml"):
+        tools["check"]()
     assert "[body]" in tools["set_component"](selector, "return name", apply=True)
     assert "return name" in tools["set_component"](selector + "[body]", "return name")
     assert "welcome(1)" in tools["rename"](selector, "welcome")
@@ -228,6 +230,45 @@ def test_agent_keeps_check_counts_and_confirms_rewrite_without_repeating_preview
     assert "new(n) + new(n + 1)" in path.read_text()
     assert tools["check"]("client.py") == "No violations."
     assert "No matches" in tools["rewrite"](**args, apply=True)
+
+
+def test_project_agent_does_not_claim_to_have_checked_an_empty_scope(tmp_path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+    monkeypatch.chdir(tmp_path)
+    configure_profile("agent")
+    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / ".emend/rules.yaml").write_text(
+        "rules:\n  old-api:\n    find: old($X)\n    message: Upgrade old calls\n")
+    (tmp_path / "client.py").write_text("def greet(x):\n    return x\n")
+    for path in ("missing.py", "*.rs"):
+        with pytest.raises(ToolError, match="source"):
+            tools["check"](path)
+    with pytest.raises(ToolError, match="old-api"):
+        tools["check"]("client.py", "old_api")
+    assert tools["check"]("client.py", "old-api") == "No violations."
+    with pytest.raises(ToolError, match="missing"):
+        tools["references"]("client.py::missing")
+    with pytest.raises(ToolError, match="missing"):
+        tools["rename"]("client.py::missing", "fresh", apply=True)
+
+
+@pytest.mark.parametrize("name,source,reserved", [
+    ("client.py", "def greet(x):\n    return x\n", "class"),
+    ("client.rs", "fn greet(x: u32) -> u32 { x }\n", "match"),
+    ("client.ts", "function greet(x: number) { return x; }\n", "function"),
+])
+def test_agent_rejects_reserved_rename_before_preview_or_apply(tmp_path, monkeypatch, name, source, reserved):
+    from mcp.server.mcpserver.exceptions import ToolError
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / name
+    path.write_text(source)
+    configure_profile("agent")
+    rename = mcp_app._tool_manager.get_tool("rename").fn
+    for apply in (False, True):
+        with pytest.raises(ToolError, match="reserved"):
+            rename(name + "::greet", reserved, apply=apply)
+        assert path.read_text() == source
 
 
 def test_unknown_mcp_tool_is_a_cli_usage_error():

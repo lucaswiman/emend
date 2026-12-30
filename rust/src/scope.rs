@@ -878,6 +878,12 @@ pub struct LanguageSection {
     pub file_extensions: Vec<String>,
     #[serde(default)]
     pub keywords: Vec<String>,
+    /// Override the trace keyword list when it includes contextual words
+    /// which are legal binding names.
+    #[serde(default)]
+    pub reserved_bindings: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_keyword_members: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4305,6 +4311,8 @@ impl LanguageConfig {
         LanguageConfig {
             language: LanguageSection {
                 compiler_references: false,
+                reserved_bindings: None,
+                allow_keyword_members: false,
                 name: "python".to_string(),
                 tree_sitter_grammar: "tree-sitter-python".to_string(),
                 file_extensions: vec!["py".to_string(), "pyi".to_string()],

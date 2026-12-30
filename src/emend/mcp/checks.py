@@ -12,6 +12,25 @@ from pydantic import Field
 from emend.mcp.dispatch import mcp_app
 
 
+def collect_checks(paths, *, config=None, rule=None, kind=None, mode=None, fix=False,
+                   language=None, strict=False):
+    """Resolve the source scope once and return typed violations to both frontends."""
+    from emend.checks import run_checks
+    from emend.cli_base import resolve_file_scopes
+    from emend.language_registry import is_source_file
+
+    paths = paths or ["."]
+    resolved, _ = resolve_file_scopes(paths, language=language)
+    if strict and (not resolved or any(not f.is_file() or not is_source_file(f) for f in resolved)):
+        raise ValueError("Choose an existing source file or a scope containing supported source files.")
+    scopes = [Path(path).resolve() for path in paths]
+    project = os.path.commonpath([path if path.is_dir() else path.parent for path in scopes])
+    return run_checks(
+        [str(f) for f in resolved], config=config, rule_name=rule, kind=kind, mode=mode, fix=fix,
+        language=language, project_path=project, require_rule=strict,
+    )
+
+
 @mcp_app.tool()
 def check(
     paths: Annotated[list[str] | None, Field(description="File or directory scope(s) to check.")] = None,
@@ -28,24 +47,9 @@ def check(
     pattern/flow/deadcode rules, mode='policy' for structural/type/datalog/
     custom/sequence policies, or omit mode for all rules.
     """
-    from emend.checks import run_checks
-    from emend.cli_base import resolve_file_scopes
-
-    resolved, _ = resolve_file_scopes(paths or ["."], language=language)
-    file_paths = [str(f) for f in resolved]
-    scopes = [Path(path).resolve() for path in (paths or ["."])]
-    scope_roots = [path if path.is_dir() else path.parent for path in scopes]
-    project_path = os.path.commonpath(scope_roots)
     try:
-        violations = run_checks(
-            file_paths,
-            config=config,
-            rule_name=rule,
-            kind=kind,
-            mode=mode,
-            fix=fix,
-            language=language,
-            project_path=project_path,
+        violations = collect_checks(
+            paths, config=config, rule=rule, kind=kind, mode=mode, fix=fix, language=language,
         )
     except FileNotFoundError as e:
         return json.dumps({"error": str(e)})

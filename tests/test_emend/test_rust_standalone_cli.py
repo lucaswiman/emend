@@ -620,7 +620,7 @@ def test_rename_conflict_aborts_before_writing_anything(tmp_path: Path, new_name
 
 
 def test_rename_conflicts_match_the_python_cli(tmp_path: Path) -> None:
-    for new_name in ("existing", "zap"):
+    for new_name in ("existing", "zap", "class"):
         _rust_root, py_root, rust, py = _apply_both(
             tmp_path / new_name,
             RENAME_FILES,
@@ -630,6 +630,18 @@ def test_rename_conflicts_match_the_python_cli(tmp_path: Path) -> None:
         assert py.returncode != 0 and rust.returncode != 0
         for rel, text in RENAME_FILES.items():
             assert (py_root / rel).read_text(encoding="utf-8") == text, rel
+
+
+@pytest.mark.parametrize("replacement", ["get", "value", "type"])
+def test_contextual_typescript_names_are_valid_bindings(tmp_path, replacement):
+    source = "export function greet(x: number) { return x; }\n"
+    args = ["edit", "rename", "a.ts::greet"]
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, {"a.ts": source}, [*args, replacement, "--apply"], [*args, "--to", replacement, "--apply"],
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for root in (rust_root, py_root):
+        assert (root / "a.ts").read_text() == source.replace("greet", replacement)
 
 
 def test_rename_unknown_symbol_is_an_error(tmp_path: Path) -> None:
