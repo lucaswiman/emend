@@ -75,27 +75,25 @@ def _observed(session, tokens, success, status="ok"):
 
 
 def test_audit_enforces_isolation_metering_and_complete_pairs():
-    from copy import deepcopy
     from benchmarks.compare_results import validate
 
     plan = [{"id": "lean/routes/test", "order": ["after", "before"]}]
-    pair = dict(id=plan[0]["id"], order=plan[0]["order"], attempt=0,
-                before=_observed("B", 20, True), after=_observed("A", 30, False))
+    after = _observed("A", 30, False)
+    pair = dict(plan[0], attempt=0, before=_observed("B", 20, True), after=after)
     with pytest.raises(ValueError):
         validate([], plan, "low")
     assert validate([pair], plan, "low") == ([pair], [])
     for update in (dict(session="B"), dict(total_tokens=29), dict(reported_turns=0),
                    dict(provider_levels={"medium": 1}), dict(status="error"), dict(input=-1)):
-        broken = deepcopy(pair)
-        broken["after"].update(update)
         with pytest.raises(ValueError):
-            validate([broken], plan, "low")
-    replaced = dict(pair, attempt=1, before=_observed("C", 15, True), after=_observed("D", 20, True))
+            validate([dict(pair, after=after | update)], plan, "low")
+    retry = _observed("C", 15, True)
+    replaced = dict(pair, attempt=1, before=retry, after=_observed("D", 20, True))
     with pytest.raises(ValueError):
         validate([pair, replaced], plan, "low")
-    pair["after"]["status"] = "error"
+    after["status"] = "error"
     assert validate([pair, replaced], plan, "low") == ([replaced], [pair])
-    replaced["before"]["session"] = "A"
+    retry["session"] = "A"
     with pytest.raises(ValueError):
         validate([pair, replaced], plan, "low")
 
@@ -103,15 +101,18 @@ def test_audit_enforces_isolation_metering_and_complete_pairs():
 def test_savings_include_failed_episodes_and_distinguish_common_successes():
     from benchmarks.compare_results import summarize, intervals
 
-    rows = [dict(id=str(i), before=_observed(f"a{i}", a, va), after=_observed(f"b{i}", b, vb))
-            for i, (a, b, va, vb) in enumerate([
-                (50, 40, True, True), (50, 30, True, False), (100, 30, False, True),
-            ])]
-    rows[0]["after"]["actions"] = [
+    solved = _observed("b0", 40, True)
+    solved["actions"] = [
         dict(name="signatures", error=True), dict(name="signatures", error=True),
         dict(name="prove", error=False, rejected=True), dict(name="prove", error=False),
     ]
-    rows[1]["after"]["actions"] = [dict(name="prove", error=None)]
+    failed = _observed("b1", 30, False)
+    failed["actions"] = [dict(name="prove", error=None)]
+    rows = [
+        dict(id="0", before=_observed("a0", 50, True), after=solved),
+        dict(id="1", before=_observed("a1", 50, True), after=failed),
+        dict(id="2", before=_observed("a2", 100, False), after=_observed("b2", 30, True)),
+    ]
     result = summarize(rows)
     assert result["after"]["tools"] == {"signatures": 2, "prove": 3}
     assert result["after"]["tool_errors"] == {"signatures": 2}
@@ -151,10 +152,10 @@ def test_lean_progress_counts_all_calls_up_to_the_first_verified_submission():
     assert lean["after"]["verified_by_call"]["4"] == 0
     for side in ("before", "after"):
         assert lean[side]["verified_by_call"]["8"] == lean[side]["verified_by_call"]["40"] == 1
-    pairs[1]["after"] = dict(miss, actions=[
+    interrupted = dict(miss, actions=[
         dict(name="prove", error=True, client_interruption="review_unavailable", feedback=digest("Lost")),
     ])
-    revised = report(header, tasks, pairs, [])
+    revised = report(header, tasks, [pairs[0], dict(pairs[1], after=interrupted)], [])
     assert revised["all"]["pairs"] == 2
     assert revised["groups"]["uninterrupted"]["pairs"] == 1
     assert revised["groups"]["uninterrupted"]["before"]["total_tokens"] == 40
@@ -249,8 +250,9 @@ def test_export_checks_fixture_hashes_and_preserves_only_public_actions(tmp_path
 
     task = select(language="python", split="dev")[0]
     settings = dict(seed=123, model="m", thinking="low", budget=LONG, release=release())
+    runtime = {"implementation": "v"}
     manifest = dict(settings, jobs=1, schedule=[[task.name, "emend"]], suite=task.suite,
-                    runtime={"implementation": "v"}, index_sha256=None)
+                    runtime=runtime, index_sha256=None)
     header = dict(settings, implementations={"after": "v"}, runtimes={})
     row = dict(_observed("private-session", 30, False), model="m", thinking="low", arm="emend",
                split=task.split, language=task.language, task=task.name, budget=LONG, family=task.family,
@@ -273,7 +275,7 @@ def test_export_checks_fixture_hashes_and_preserves_only_public_actions(tmp_path
         (trial / "result.json").write_text(json.dumps({**row, key: "wrong"}))
         with pytest.raises(ValueError):
             read_trial(tmp_path, task, "after", header)
-    manifest["runtime"]["implementation"] = "stale"
+    runtime["implementation"] = "stale"
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     (trial / "result.json").write_text(json.dumps(row))
     with pytest.raises(ValueError):
@@ -284,23 +286,24 @@ def test_lower_effort_requires_confirmation_on_each_turn_of_the_correct_arm():
     from benchmarks.compare_results import validate
 
     plan = [{"id": "python/code/one", "order": ["after", "before"]}]
-    pair = dict(plan[0], attempt=0, before=_observed("A", 21, True), after=_observed("B", 20, True))
+    after = _observed("B", 20, True)
+    pair = dict(plan[0], attempt=0, before=_observed("A", 21, True), after=after)
     levels = {"before": "low", "after": "off"}
     with pytest.raises(ValueError, match="provider level"):
         validate([pair], plan, levels)
-    pair["after"]["provider_levels"] = {"none": 1}
+    after["provider_levels"] = {"none": 1}
     with pytest.raises(ValueError, match="provider level"):
         validate([pair], plan, levels)
-    pair["after"]["reasoning"] = 0
+    after["reasoning"] = 0
     assert validate([pair], plan, levels) == ([pair], [])
-    pair["after"]["proof_stop_requests"] = 2
+    after["proof_stop_requests"] = 2
     with pytest.raises(ValueError, match="provider"):
         validate([pair], plan, levels)
-    del pair["after"]["proof_stop_requests"]
+    del after["proof_stop_requests"]
     with pytest.raises(ValueError, match="provider level"):
         validate([pair], plan, {"before": "off", "after": "low"})
     for extra in ({"low": 1}, {"none": 1, "low": 1}, {}):
-        pair["after"].update(turns=2, reported_turns=2, provider_levels=extra)
+        after.update(turns=2, reported_turns=2, provider_levels=extra)
         with pytest.raises(ValueError, match="provider level"):
             validate([pair], plan, levels)
 
@@ -513,7 +516,9 @@ def test_each_selective_edit_has_a_single_structural_solution(tmp_path):
         if case.scope == "project":
             path = tmp_path / case.name
             path.write_text(case.source)
-            _, count = replace_pattern(*rules[detect_language(path)], str(path), strict=True, apply=True)
+            language = detect_language(path)
+            assert language is not None, case.name
+            _, count = replace_pattern(*rules[language], str(path), strict=True, apply=True)
             assert count == 2 and path.read_text() == case.expected, case.name
 
 
@@ -612,7 +617,8 @@ def test_pi_can_receive_a_refusal_after_the_last_gym_attempt_but_no_extra_grade(
     def event(text):
         return dict(name="prove", arguments={"proof": "by skip"}, error=False, feedback=digest(text))
 
-    row = dict(actions=[event(rejected), event(closed)], verified=False, submission=None)
+    actions = [event(rejected), event(closed)]
+    row = dict(actions=actions, verified=False, submission=None)
     factory = MagicMock()
     env = factory.return_value.__enter__.return_value
     env.reset.return_value = ({"tools": [dict(name="prove", inputSchema={})]}, {})
@@ -643,7 +649,7 @@ def test_pi_can_receive_a_refusal_after_the_last_gym_attempt_but_no_extra_grade(
     assert replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw") == (0, 1, False)
     env.step.assert_called_once()
     assert calls == [("prove", {"proof": "by skip"})] * 2
-    row["actions"][1] = event("VERIFIED")
+    actions[1] = event("VERIFIED")
     with pytest.raises(ValueError, match="call 2"):
         replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw")
     answers[1] = "VERIFIED"

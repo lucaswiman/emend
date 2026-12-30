@@ -51,11 +51,11 @@ def test_lean_paths_hide_project_and_reject_checkout_mounts(tmp_path, monkeypatc
 def test_public_lean_converter_rejects_unexpected_declaration_or_suffix():
     from benchmarks.agent.public_data import lean_entry
 
-    row = dict(split="lean_workbook", tags=["algebra"], proof=["rfl"],
-               formal_statement="theorem lean_workbook_1 (a : Nat) : a = a := by sorry")
+    statement = "theorem lean_workbook_1 (a : Nat) : a = a := by sorry"
+    row = dict(split="lean_workbook", tags=["algebra"], proof=["rfl"], formal_statement=statement)
     assert lean_entry(1, row)["statement"] == "theorem trial (a : Nat) : a = a :="
     assert lean_entry(2, row) is None
-    assert lean_entry(1, {**row, "formal_statement": row["formal_statement"] + "\n#check Nat"}) is None
+    assert lean_entry(1, {**row, "formal_statement": statement + "\n#check Nat"}) is None
     assert lean_entry(1, {**row, "proof": []}) is None
 
 
@@ -428,15 +428,14 @@ def test_comparison_replay_checks_each_observation_and_the_submission(simulated)
     from benchmarks.replay_mcp import play
 
     task = select(language="python", suite="migration")[0]
-    row = dict(verified=True, submission="answer", actions=[
-        dict(name="write", arguments={"source": "answer"}, error=False, feedback=digest("answer")),
-    ])
+    action = dict(name="write", arguments={"source": "answer"}, error=False, feedback=digest("answer"))
+    row = dict(verified=True, submission="answer", actions=[action])
     play(task, row, 5, LONG, {"example": "pinned"})
     with pytest.raises(ValueError, match="runtime"):
         play(task, row, 5, LONG, {})
     with pytest.raises(ValueError, match="submission"):
         play(task, dict(row, submission="incorrect"), 5, LONG, {"example": "pinned"})
-    row["actions"][0]["feedback"] = digest("altered")
+    action["feedback"] = digest("altered")
     with pytest.raises(ValueError, match="feedback at call 1"):
         play(task, row, 5, LONG, {"example": "pinned"})
 
@@ -474,13 +473,12 @@ def test_live_capture_reexecutes_every_public_action_and_checks_matching_environ
     run.mkdir()
     path = run / "result.json"
     last = {**task.files, "client.py": "answer"}
+    write = dict(tool="mcp__emend__write", args={"source": "answer"}, result="answer", error=False)
     result = dict(status="ok", task=task.name, language="python", arm="raw", split="train",
                   start=sha(task.files), task_hash=sha([task.prompt, task.tests]), end=sha(last),
                   files=last, system=system(task, LONG), budget=LONG, verified=True,
                   prompt_hash=sha(task_prompt(task, "raw")),
-                  text="extra model response",
-                  calls=[dict(tool="mcp__emend__write", args={"source": "answer"},
-                              result="answer", error=False)])
+                  text="extra model response", calls=[write])
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     path.write_text(json.dumps(result))
     record = capture(path)
@@ -489,14 +487,14 @@ def test_live_capture_reexecutes_every_public_action_and_checks_matching_environ
     assert replay(record) == record
     for field, change in [("status", "error"), ("verified", False), ("system", "other prompt"),
                           ("prompt_hash", "other observation"),
-                          ("calls", [dict(result["calls"][0], result="changed feedback")])]:
+                          ("calls", [dict(write, result="changed feedback")])]:
         path.write_text(json.dumps({**result, field: change}))
         with pytest.raises(ValueError):
             capture(path)
     for reason in ("Guardian could not review this call", "Validation failed for tool write"):
-        blocked = dict(result["calls"][0], error=True, result=reason)
+        blocked = dict(write, error=True, result=reason)
         # Reject the recording before starting the environment or replaying its prefix.
-        path.write_text(json.dumps(dict(result, calls=[*result["calls"], blocked])))
+        path.write_text(json.dumps(dict(result, calls=[write, blocked])))
         with pytest.raises(ValueError, match="did not dispatch call 2"):
             capture(path)
     path.write_text(json.dumps(result))
