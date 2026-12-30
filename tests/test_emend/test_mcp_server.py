@@ -99,12 +99,13 @@ def test_compact_project_tools_are_typed_and_preserve_general_tools():
     standard = json.loads(dump_schema())
     configure_profile("agent")
     schema = {t["name"]: t["inputSchema"] for t in json.loads(dump_schema("agent"))["tools"]}
-    assert set(schema) == {"search", "references", "rewrite", "edit", "rename", "check"}
+    assert set(schema) == {"search", "read", "references", "rewrite", "edit", "set_component", "rename", "check"}
     assert schema == {t.name: t.input_schema for t in asyncio.run(mcp_app.list_tools())}
-    assert sum(len(s["properties"]) for s in schema.values()) <= 18
+    assert sum(len(s["properties"]) for s in schema.values()) <= 24
     assert all(s["additionalProperties"] is False for s in schema.values())
     assert set(schema["rewrite"]["required"]) == {"path", "pattern", "replacement"}
-    assert set(schema["edit"]["required"]) == {"selector", "value"}
+    assert set(schema["edit"]["required"]) == {"path", "old", "new"}
+    assert set(schema["set_component"]["required"]) == {"selector", "value"}
     assert schema["rename"]["properties"]["apply"]["default"] is False
     assert "fix" not in schema["check"]["properties"]
     assert json.loads(dump_schema()) == standard
@@ -130,14 +131,37 @@ def test_project_agent_inspects_and_edits_via_existing_operations(tmp_path, monk
     assert "greet" in tools["search"](query="sample.py", mode="summary")
     assert "sample.py" in tools["references"](selector)
     assert "rules.yaml" in tools["check"]()
-    assert "[body]" in tools["edit"](selector, "return name", apply=True)
-    assert "return name" in tools["edit"](selector + "[body]", "return name")
+    assert "[body]" in tools["set_component"](selector, "return name", apply=True)
+    assert "return name" in tools["set_component"](selector + "[body]", "return name")
     assert "welcome(1)" in tools["rename"](selector, "welcome")
     rewrite = dict(path="sample.py", pattern="greet($X)", replacement="welcome($X)")
     assert "welcome(1)" in tools["rewrite"](**rewrite)
     assert path.read_text() == original
     tools["rewrite"](**rewrite, apply=True)
     assert path.read_text() == original.replace("greet(1)", "welcome(1)")
+
+
+def test_project_agent_reads_whole_pages_and_rejects_ambiguous_or_invalid_edits(tmp_path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+    monkeypatch.chdir(tmp_path)
+    configure_profile("agent")
+    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    path = tmp_path / "long.py"
+    source = 'title = "' + ("α" * 4800) + '"\nold(1)\nold(2)\n'
+    before = source.replace("\n", "\r\n").encode()
+    path.write_bytes(before)
+    first, marker = tools["read"](path.name).rsplit("\n", 1)
+    assert len(first) < 4000 and f"offset={len(first)}" in marker
+    assert first + tools["read"](path.name, offset=len(first)) == source
+    with pytest.raises(ToolError, match="supported source"):
+        tools["read"]("missing.py")
+    with pytest.raises(ToolError, match="2 occurrences"):
+        tools["edit"](path.name, "old", "fresh", apply=True)
+    with pytest.raises(ToolError, match="syntax"):
+        tools["edit"](path.name, "old(1)", "fresh(", apply=True)
+    assert path.read_bytes() == before
+    tools["edit"](path.name, "old", "fresh", all_matches=True, apply=True)
+    assert path.read_bytes() == before.replace(b"old", b"fresh")
 
 
 def test_project_agent_bounds_large_searches_and_rejects_ignored_scope(tmp_path, monkeypatch):
@@ -340,6 +364,12 @@ def test_project_and_file_tools_across_registered_extensions(tmp_path, monkeypat
     monkeypatch.setattr(pi, "_file_session", propose)
     for ext in get_extensions(language):
         path = tmp_path / ("example." + ext)
+        path.write_text(source)
+        assert project["read"](path.name) == source
+        assert new in project["edit"](path.name, old, new)
+        assert path.read_text() == source
+        assert "applied" in project["edit"](path.name, old, new, apply=True)
+        assert path.read_text() == expected
         path.write_text(source)
         assert path.name in project["search"](pattern, mode="code", path=path.name)
         assert new in project["rewrite"](path.name, pattern, replacement)

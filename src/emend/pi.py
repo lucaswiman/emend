@@ -16,15 +16,15 @@ import time
 
 
 DEFAULT_MODEL = "gpt-6-luna"
-DEFAULT_PROMPT = """Locate a name with search. Use the full file.py::name from the result
-for search, references and rename. Use rewrite for repeated expressions or edit for
-a component like file.py::name[body]. Limit path to the requested scope. Preview,
-then repeat with apply=true if authorized. Report what you verified."""
+DEFAULT_PROMPT = """If given a file, read it first. Use edit for exact text, including markup and data.
+Use rewrite for repeated expressions with varying arguments. For symbols use search,
+then the returned file.py::name for references or rename. Preview changes, then
+repeat with apply=true if authorized. Stay in scope and report what you verified."""
 CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
 FILE_PROMPT = """Read the file first. For repeated calls, try rewrite with a suggested pattern.
-Use parentheses around captured expressions in arithmetic. For local edits, replace
-unique literal text. Check feedback and correct errors. Report what you changed."""
+Preserve arguments verbatim. Add parentheses only when applying a new operator to a capture.
+For local edits replace unique text. Check feedback and correct errors. Report what changed."""
 
 
 def agent_args(model: str, thinking: str, system: str, task: str) -> list[str]:

@@ -8,7 +8,7 @@ from typing import Callable
 
 from pydantic import StrictBool
 
-from emend.edit_session import EditSession, encode_like, publish_verified_source
+from emend.edit_session import EditSession, encode_like, literal_edit, publish_verified_source
 from emend.language_registry import detect_language, load_config
 from emend.mcp.dispatch import EmendServer
 from emend.transform import find_pattern, replace_pattern
@@ -61,13 +61,11 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
     def edit(old: str, new: str, all_matches: StrictBool = False) -> str:
         """Replace unique literal text and check. Set all_matches for every occurrence."""
         before = path.read_bytes()
-        source = before.decode().replace("\r\n", "\n")
-        count = source.count(old)
-        if not old or not count or (count != 1 and not all_matches):
-            return f"No change. Found {count} occurrences. Use a unique nonempty fragment or all_matches."
-        if max_bytes and len(source.encode()) + count * (len(new.encode()) - len(old.encode())) > max_bytes:
-            return f"Edit exceeds the {max_bytes} byte limit."
-        return change(before, source.replace(old, new), f"Edited {count} sites.")
+        try:
+            source, count = literal_edit(before, old, new, all_matches=all_matches, max_bytes=max_bytes)
+        except ValueError as error:
+            return str(error)
+        return change(before, source, f"Edited {count} site{'s' if count != 1 else ''}.")
 
     @app.action()
     def write(source: str) -> str:

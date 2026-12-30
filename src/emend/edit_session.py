@@ -81,6 +81,25 @@ class EditSession:
         return output
 
 
+def literal_edit(original: bytes, old: str, new: str, *, all_matches: bool,
+                 max_bytes: int | None = None) -> tuple[str, int]:
+    """Plan a literal edit using the same line endings as the read action."""
+    source = original.decode().replace("\r\n", "\n")
+    old = old.replace("\r\n", "\n")
+    new = new.replace("\r\n", "\n")
+    if not old:
+        raise ValueError("No change. Give a nonempty fragment from read.")
+    count = source.count(old)
+    if count == 0:
+        raise ValueError("No change. Text not found. Copy the exact text from read, including whitespace.")
+    if count > 1 and not all_matches:
+        raise ValueError(f"No change. Found {count} occurrences. Use a unique fragment or all_matches.")
+    # Reject huge expansions before allocating them.
+    if max_bytes is not None and len(source.encode()) + count * (len(new.encode()) - len(old.encode())) > max_bytes:
+        raise ValueError(f"Edit exceeds the {max_bytes} byte limit.")
+    return source.replace(old, new), count
+
+
 def encode_like(original: bytes, source: str) -> bytes:
     """Encode replacement text with the original file's CRLF convention."""
     if b"\r\n" in original and original.count(b"\n") == original.count(b"\r\n"):
