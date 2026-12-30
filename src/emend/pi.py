@@ -88,7 +88,8 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
     """
     started = time.monotonic()
     calls = {}
-    row: dict = dict(status="error", text="", session="", input=0, cache_read=0, output=0,
+    row: dict = dict(status="error", text="", session="", input=0, cache_read=0, cache_write=0,
+                     output=0, reasoning=0, total_tokens=0, reported_turns=0, provider_levels={},
                      turns=0, calls=[], estimated_usd=0.0)
     stop = ""
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
@@ -143,6 +144,20 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
                     row["input"] += usage.get("input", 0)
                     row["output"] += usage.get("output", 0)
                     row["cache_read"] += usage.get("cacheRead", 0)
+                    row["cache_write"] += usage.get("cacheWrite", 0)
+                    # Reasoning is already included in output. Count cache hits
+                    # even though the provider may bill them at a lower price.
+                    row["reasoning"] += usage.get("reasoning", 0)
+                    if usage.get("totalTokens") is not None:
+                        row["total_tokens"] += usage["totalTokens"]
+                        row["reported_turns"] += 1
+                    else:
+                        row["total_tokens"] += sum(
+                            usage.get(key, 0) for key in ("input", "output", "cacheRead", "cacheWrite")
+                        )
+                    if level := msg.get("providerThinkingLevel"):
+                        levels = row["provider_levels"]
+                        levels[level] = levels.get(level, 0) + 1
                     row["estimated_usd"] += usage.get("cost", {}).get("total", 0)
                     if row["finish"] == "length" or (max_output and row["output"] > max_output):
                         halt("output_limit")
@@ -198,15 +213,15 @@ def _file_session(args, flags, folder):
 
 def edit_file(args, task, prompt):
     """Stage a single-file edit. A normal session and a parseable result permit publication."""
-    from emend.edit_session import _generate_diff, publish_verified_source
+    from emend.edit_session import _generate_diff, encode_like, publish_verified_source
     from emend.emend_core import validate_syntax
-    from emend.language_registry import detect_language
+    from emend.language_registry import is_source_file
 
     project = args.project.resolve(strict=True)
     path = (project / args.file).resolve(strict=True)
     relative = path.relative_to(project)
-    if path.name != args.file.name or detect_language(path) not in {"python", "rust", "typescript"}:
-        raise ValueError("Choose a Python, Rust or TypeScript source file in the project")
+    if path.name != args.file.name or not path.is_file() or not is_source_file(path):
+        raise ValueError("Choose a supported source file in the project")
     original = path.read_bytes()
     system = (prompt or FILE_PROMPT) + (
         "\nEdit the temporary copy with the tools. Checks cover syntax only. Do not claim tests ran.")
@@ -217,9 +232,7 @@ def edit_file(args, task, prompt):
         result = _file_session(args, flags, Path(folder))
         if staged.is_symlink() or not staged.is_file():
             raise ValueError("Invalid staged source")
-        edited = staged.read_bytes()
-    if b"\r\n" in original and original.count(b"\n") == original.count(b"\r\n"):
-        edited = edited.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        edited = encode_like(original, staged.read_bytes().decode())
     valid = validate_syntax(edited.decode(), path.suffix[1:], fragment=False)
     result.update(syntax_ok=valid, applied=False,
                   diff=_generate_diff(str(relative), original.decode(), edited.decode()))
@@ -244,7 +257,7 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--tools", help="Select standard MCP tools by name instead of the compact agent profile")
     scope.add_argument("--proof", metavar="SELECTOR", help="Focus on file.lean::theorem[proof]")
-    scope.add_argument("--file", type=Path, help="Stage a single-file Python, Rust or TypeScript edit")
+    scope.add_argument("--file", type=Path, help="Stage a syntax-checked edit to one supported source file")
     parser.add_argument("--attempts", type=int, default=16, help="Proof submissions in --proof mode")
     parser.add_argument("--apply", action="store_true", help="Allow project edits or publish a verified proof")
     parser.add_argument("--timeout", type=int, default=900, help="Pi wall-clock limit in seconds")

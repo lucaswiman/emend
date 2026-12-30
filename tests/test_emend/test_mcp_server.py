@@ -293,6 +293,66 @@ def test_project_rewrite_only_stages_matching_files(tmp_path, monkeypatch):
     assert (tmp_path / "near.py").read_text() == "old(2, 3)\n"
 
 
+_PROGRAM = ("old($X)", "new_api($X)", "old(x)", "new_api(x)")
+_LANGUAGE_EXAMPLES = {
+    "python": ("def run(x):\n    return old(x)\n", *_PROGRAM),
+    "rust": ("fn run(x: u32) -> u32 { old(x) }\n", *_PROGRAM),
+    "typescript": ("function run(x) { return old(x); }\n", *_PROGRAM),
+    "lean": ("def run (x : Nat) := old x\n", "old $X", "new_api $X", "old x", "new_api x"),
+    "css": ("main { color: red; }\n", "color: $X;", "background: $X;", "color:", "background:"),
+    "html": ("<main><p>Hello</p></main>\n", "<p>$X</p>", "<b>$X</b>", "<p>Hello</p>", "<b>Hello</b>"),
+    "jinja2": ("{% if user %}{{ old }}{% endif %}\n", "{{ $X }}", "{{ $X | upper }}", "old", "old | upper"),
+    "sql": ("SELECT name FROM users;\n", "SELECT $X FROM users;", "SELECT $X FROM members;", "users", "members"),
+    "datalog": (".decl old(n:number)\nold(1).\n", "old($X).", "old($X, 2).", "old(1)", "old(1, 2)"),
+}
+
+
+def test_all_registered_languages_have_agent_examples():
+    from emend.language_registry import get_all_languages
+    assert set(_LANGUAGE_EXAMPLES) == set(get_all_languages())
+
+
+@pytest.mark.parametrize("language", _LANGUAGE_EXAMPLES)
+def test_project_and_file_tools_across_registered_extensions(tmp_path, monkeypatch, language):
+    from argparse import Namespace
+    from emend import pi
+    from emend.language_registry import get_extensions
+    from emend.mcp.file import file_server
+
+    monkeypatch.chdir(tmp_path)
+    configure_profile("agent")
+    project = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    source, pattern, replacement, old, new = _LANGUAGE_EXAMPLES[language]
+    expected = source.replace(old, new)
+
+    def propose(args, flags, folder):
+        staged = folder / args.file
+        app = file_server(staged, lambda: "checked")
+        tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+        assert source in tools["read"]()
+        assert "checked" in tools["rewrite"](pattern, replacement)
+        assert staged.read_text() == expected
+        tools["undo"]()
+        assert staged.read_text() == source
+        tools["edit"](old, new)
+        return {"status": "ok", "model": "test"}
+
+    monkeypatch.setattr(pi, "_file_session", propose)
+    for ext in get_extensions(language):
+        path = tmp_path / ("example." + ext)
+        path.write_text(source)
+        assert path.name in project["search"](pattern, mode="code", path=path.name)
+        assert new in project["rewrite"](path.name, pattern, replacement)
+        assert path.read_text() == source
+        project["rewrite"](path.name, pattern, replacement, apply=True)
+        assert path.read_text() == expected
+        path.write_text(source)
+        args = Namespace(project=tmp_path, file=path.relative_to(tmp_path), apply=True,
+                         model="test", thinking="low")
+        result = pi.edit_file(args, "update", None)
+        assert result["syntax_ok"] and result["applied"] and path.read_text() == expected
+
+
 def test_dump_schema():
     """dump_schema() returns valid JSON with all tools and their inputSchema."""
     result = dump_schema()
@@ -510,6 +570,45 @@ def test_focused_structural_edits_and_undo(tmp_path, filename, source):
     updated = source.replace("old", "newer")
     assert "ok" in tools["write"](updated) and target.read_text() == updated
     assert checks == [1, 1]
+
+
+def test_focused_servers_reject_stray_fields_and_coerced_flags_before_work(tmp_path):
+    from emend.mcp.file import file_server
+    from emend.mcp.proof import proof_server
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    target = tmp_path / "target.py"
+    source = "old(1)\nold(2)\n"
+    target.write_text(source)
+    files = file_server(target, lambda: "checked")
+    proofs = proof_server("Example.lean::test[proof]", [], inspect=True)
+    for server in (files, proofs):
+        for spec in asyncio.run(server.list_tools()):
+            assert spec.input_schema["additionalProperties"] is False
+            assert spec.output_schema is None
+            with pytest.raises(ToolError, match="unexpected"):
+                asyncio.run(server.call_tool(spec.name, {"unexpected": True}))
+    with pytest.raises(ToolError):
+        asyncio.run(files.call_tool("edit", dict(old="old", new="new_api", all_matches="yes")))
+    assert target.read_text() == source
+
+
+def test_file_edits_preserve_line_endings_and_reject_blank_matches(tmp_path):
+    from emend.mcp.file import file_server
+    target = tmp_path / "sample.py"
+    source = b"def f(x):\r\n    return old(x)\r\n"
+    target.write_bytes(source)
+    app = file_server(target, lambda: "checked")
+    tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    assert "No change" in tools["edit"]("", "new_api", True)
+    assert "checked" in tools["edit"]("old", "new_api")
+    assert target.read_bytes() == source.replace(b"old", b"new_api")
+    tools["undo"]()
+    assert "checked" in tools["rewrite"]("old($X)", "new_api($X)")
+    assert target.read_bytes() == source.replace(b"old", b"new_api")
+    tools["undo"]()
+    assert "No change" in tools["write"](tools["read"]())
+    assert target.read_bytes() == source
 
 
 def test_focused_edits_respect_the_workspace_limit_before_publication(tmp_path):

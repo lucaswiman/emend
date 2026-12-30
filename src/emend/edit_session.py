@@ -81,6 +81,13 @@ class EditSession:
         return output
 
 
+def encode_like(original: bytes, source: str) -> bytes:
+    """Encode replacement text with the original file's CRLF convention."""
+    if b"\r\n" in original and original.count(b"\n") == original.count(b"\r\n"):
+        source = source.replace("\r\n", "\n").replace("\n", "\r\n")
+    return source.encode()
+
+
 def publish_verified_source(path: Path, original: bytes, candidate: bytes) -> None:
     """Publish one verified file atomically, retaining its permission bits."""
     from contextlib import nullcontext

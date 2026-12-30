@@ -6,13 +6,12 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.mcpserver.tools import Tool
-from mcp.types import ToolAnnotations
 from pydantic import Field, StrictBool
 
 from emend.component_selector import parse_extended_selector
 from emend.mcp.analyze import references as find_references
 from emend.mcp.checks import check as run_checks
+from emend.mcp.dispatch import EmendServer
 from emend.mcp.edit import replace, transform
 from emend.mcp.find import search as find
 
@@ -88,8 +87,7 @@ def rename(selector: Nonempty, to: Nonempty, apply: StrictBool = False) -> str:
 
 
 def project_tools():
+    server = EmendServer("emend")
     for fn in (search, references, check, rewrite, edit, rename):
-        yield Tool.from_function(
-            _bounded(fn), structured_output=False,
-            annotations=ToolAnnotations(readOnlyHint=fn in (search, references, check)),
-        )
+        server.action(read_only=fn in (search, references, check))(_bounded(fn))
+    return server._tool_manager.list_tools()

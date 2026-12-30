@@ -7,11 +7,21 @@ from typing import Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 
-class _ProjectServer(MCPServer):
+class EmendServer(MCPServer):
+    def action(self, *, read_only: bool = False):
+        """Register a text-only action with a closed argument schema."""
+        def register(fn):
+            self.add_tool(fn, structured_output=False, annotations=ToolAnnotations(readOnlyHint=read_only))
+            tool = self._tool_manager.get_tool(fn.__name__)
+            tool.parameters["additionalProperties"] = False
+            return fn
+        return register
+
     async def call_tool(self, name, arguments, context=None):
-        # The SDK normally drops extra fields. In the agent profile that could
+        # The SDK normally drops extra fields. In an agent action that could
         # silently turn a request with an unsupported filter into a broad edit.
         tool = self._tool_manager.get_tool(name)
         if tool and tool.parameters.get("additionalProperties") is False:
@@ -21,7 +31,7 @@ class _ProjectServer(MCPServer):
         return await super().call_tool(name, arguments, context)
 
 
-mcp_app = _ProjectServer(
+mcp_app = EmendServer(
     "emend",
     instructions="Use project-relative paths. Refactorings preview changes unless apply=true.",
 )
@@ -81,10 +91,7 @@ def _snapshot_all_tools() -> None:
     _ALL_TOOLS.clear()
     _ALL_TOOLS.update({t.name: t for t in mcp_app._tool_manager.list_tools()})
     _AGENT_TOOLS.clear()
-    for tool in project_tools():
-        tool.parameters = _compress_schema(tool.parameters)
-        tool.parameters["additionalProperties"] = False
-        _AGENT_TOOLS[tool.name] = tool
+    _AGENT_TOOLS.update({t.name: t for t in project_tools()})
     PROFILES["agent"] = set(_AGENT_TOOLS)
 
 

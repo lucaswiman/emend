@@ -6,15 +6,22 @@ from pathlib import Path
 from string import ascii_uppercase
 from typing import Callable
 
-from mcp.server import MCPServer
-from mcp.types import ToolAnnotations
+from pydantic import StrictBool
 
-from emend.edit_session import EditSession, publish_verified_source
+from emend.edit_session import EditSession, encode_like, publish_verified_source
+from emend.language_registry import detect_language, load_config
+from emend.mcp.dispatch import EmendServer
 from emend.transform import find_pattern, replace_pattern
 
 
 def call_patterns(path: Path) -> list[str]:
     """Suggest patterns for repeated calls, counting nested arguments structurally."""
+    language = detect_language(path)
+    if not language:
+        return []
+    syntax = load_config(language).get("pattern_matching", {})
+    if not syntax.get("call") or syntax.get("concrete_syntax"):
+        return []
     counts = Counter()
     for match in find_pattern("$F($...ARGS)", str(path)):
         fn = match.captures["F"]
@@ -27,11 +34,10 @@ def call_patterns(path: Path) -> list[str]:
 
 def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes: int | None = None):
     """Bind the path once. The caller supplies a checker appropriate for this task."""
-    app = MCPServer("emend")
+    app = EmendServer("emend")
     history: list[tuple[bytes, bytes]] = []
-    readonly = ToolAnnotations(readOnlyHint=True)
 
-    @app.tool(annotations=readonly)
+    @app.action(read_only=True)
     def read() -> str:
         """Read the current editable source."""
         source = path.read_text()
@@ -42,7 +48,7 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
         return source
 
     def change(before: bytes, source: str, details: str):
-        after = source.encode()
+        after = encode_like(before, source)
         if max_bytes is not None and len(after) > max_bytes:
             return f"Edit exceeds the {max_bytes} byte limit."
         if after == before:
@@ -51,8 +57,8 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
         history.append((before, after))
         return f"{details}\n{check()}"
 
-    @app.tool()
-    def edit(old: str, new: str, all_matches: bool = False) -> str:
+    @app.action()
+    def edit(old: str, new: str, all_matches: StrictBool = False) -> str:
         """Replace unique literal text and check. Set all_matches for every occurrence."""
         before = path.read_bytes()
         source = before.decode().replace("\r\n", "\n")
@@ -63,12 +69,12 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
             return f"Edit exceeds the {max_bytes} byte limit."
         return change(before, source.replace(old, new), f"Edited {count} sites.")
 
-    @app.tool()
+    @app.action()
     def write(source: str) -> str:
         """Replace the editable file with this complete source and run the check."""
         return change(path.read_bytes(), source, "File updated.")
 
-    @app.tool()
+    @app.action()
     def undo() -> str:
         """Undo the last change to this file."""
         if not history or path.read_bytes() != history[-1][1]:
@@ -79,7 +85,7 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
         return "Reverted the last change."
 
     if assist:
-        @app.tool()
+        @app.action()
         def rewrite(pattern: str, replacement: str) -> str:
             """Rewrite all matches and check. E.g. old($X, $Y) to new($Y, ($X) * 2)."""
             before = path.read_bytes()

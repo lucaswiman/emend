@@ -10,7 +10,7 @@ import tempfile
 
 from emend import emend_core
 from emend.component_selector import parse_extended_selector
-from emend.edit_session import publish_verified_source
+from emend.edit_session import encode_like, publish_verified_source
 from emend.pi import agent_args, run_agent
 from emend.pi_sandbox import compiler_box, connection, python_command
 from emend.project_config import LAKEFILES
@@ -60,9 +60,7 @@ class Target:
         return self.splice("by sorry")
 
     def splice(self, proof: str) -> bytes:
-        if b"\r\n" in self.original and self.original.count(b"\n") == self.original.count(b"\r\n"):
-            proof = proof.replace("\r\n", "\n").replace("\n", "\r\n")
-        return self.original[:self.start] + proof.encode() + self.original[self.end:]
+        return self.original[:self.start] + encode_like(self.original, proof) + self.original[self.end:]
 
     def publish(self, proof: str):
         publish_verified_source(self.path, self.original, self.splice(proof))

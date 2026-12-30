@@ -38,7 +38,9 @@ def test_capture_observable_messages_only():
         {"type": "message_end", "message": {
             "role": "assistant", "model": "gpt-6-luna",
             "content": [{"type": "thinking", "thinking": "private"}, {"type": "text", "text": "yes"}],
-            "stopReason": "stop", "usage": {"output": 3, "input": 8, "cacheRead": 7}}},
+            "providerThinkingLevel": "low", "stopReason": "stop",
+            "usage": {"output": 3, "input": 8, "cacheRead": 7, "cacheWrite": 2,
+                      "reasoning": 1, "totalTokens": 20}}},
         {"type": "agent_settled", "aborted": False}]
     import json
     stream = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines)
@@ -48,9 +50,29 @@ def test_capture_observable_messages_only():
     assert r["status"] == "ok" and r["session"] == "test"
     assert r["text"] == "yes" and r["output"] == 3
     assert r["input"] == 8 and r["cache_read"] == 7
+    assert r["cache_write"] == 2 and r["reasoning"] == 1
+    assert r["total_tokens"] == 20 and r["reported_turns"] == 1
+    assert r["provider_levels"] == {"low": 1}
     assert r["calls"][0]["args"] == lines[1]["args"]
     assert r["calls"][0]["result"] == "done"
     assert "private" not in str(r)
+
+
+def test_meter_preserves_provider_totals_and_handles_partial_usage():
+    import json
+    events = [{"type": "session", "id": "test"}]
+    for usage in ({"input": 5, "output": 2, "totalTokens": 9},
+                  {"input": 7, "output": 3, "cacheRead": 4, "reasoning": 2}):
+        events.append({"type": "message_end", "message": {
+            "role": "assistant", "providerThinkingLevel": "none", "stopReason": "stop",
+            "usage": usage}})
+    events.append({"type": "agent_settled", "aborted": False})
+    stream = "\n".join(map(json.dumps, events))
+    row = run_agent([sys.executable, "-c", f"print({stream!r})"], timeout=3)
+    assert row["status"] == "ok"
+    assert row["reported_turns"] == 1 and row["turns"] == 2
+    assert row["total_tokens"] == 9 + 7 + 3 + 4
+    assert row["provider_levels"] == {"none": 2}
 
 
 @pytest.mark.parametrize("code", ["pass", "print('bad')", "raise SystemExit(1)"])

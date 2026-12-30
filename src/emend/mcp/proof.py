@@ -7,8 +7,6 @@ import json
 import subprocess
 from typing import Annotated
 
-from mcp.server import MCPServer
-from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from emend.cli_output import format_proof_state
@@ -17,6 +15,7 @@ from emend.language_plugins import VerificationError
 from emend.languages.lean.premises import (
     format_signatures, joint_plan, library_index, plan, relevant, search_library, simple_name,
 )
+from emend.mcp.dispatch import EmendServer
 from emend.transform import initial_proof_state, verify_component_edit
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -86,12 +85,12 @@ def check_names(path: Path, names: list[str]) -> str:
 def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False):
     """All proposals are in-memory. The controller decides what to publish."""
     selector = parse_extended_selector(target)
-    app = MCPServer("emend")
+    app = EmendServer("emend")
     remaining = attempts
     state = None
     imported = None
 
-    @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @app.action(read_only=True)
     def lookup(query: str) -> str:
         """Find theorems by name or type. Separate required fragments with spaces, e.g. "IsCompact image"."""
         nonlocal imported
@@ -119,7 +118,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
         return result or "No matching signature. Try a shorter name fragment."
 
     if inspect:
-        @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        @app.action(read_only=True)
         def signatures(names: Annotated[list[str], Field(min_length=1, max_length=MAX_NAMES)]) -> str:
             """Run Lean #check on 1–8 exact names, including Mathlib lemmas outside lookup."""
             try:
@@ -128,7 +127,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                 return str(error)
 
     if assist:
-        @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        @app.action(read_only=True)
         def goals() -> str:
             """Get full hypotheses, goals and suggested lemmas, initially or after a failed proof."""
             nonlocal state
@@ -136,7 +135,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                 state = opening_state(selector)
             return recommendations(state, catalog)
 
-    @app.tool()
+    @app.action()
     def prove(proof: str) -> str:
         """Test a complete proof term, e.g. 'by simp'. First verified success wins. Do not include the declaration."""
         nonlocal remaining, state
