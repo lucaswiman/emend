@@ -78,6 +78,9 @@ def test_concrete_language_pattern_matches_python_cli(tmp_path, file, source, pa
      "SELECT $X FROM members;", "SELECT name FROM members;\nSELECT age FROM members ;\n"),
     ("a.sql", "SELECT age FROM users;\n", "SELECT $X FROM users",
      "SELECT $X FROM members", "SELECT age FROM members;\n"),
+    ("a.sql", "SELECT a FROM users /* keep */;\nSELECT b FROM users -- note\n;\n",
+     "SELECT $X FROM users;", "SELECT $X FROM members;",
+     "SELECT a FROM members /* keep */;\nSELECT b FROM members -- note\n;\n"),
     ("page.html", "<div>Hello <em>world</em></div>", "<div>$...X</div>",
      "<section>$...X</section>", "<section>Hello <em>world</em></section>"),
     ("page.j2", "{{ user.name }}", "{{ $...X }}", "{{ $...X | upper }}", "{{ user.name | upper }}"),
@@ -588,6 +591,20 @@ def test_rename_targets_the_selected_definition(tmp_path: Path) -> None:
     assert "def renamed(x):" in a and "return renamed(1)" in a
     assert "from pkg.a import renamed" in (rust_root / "pkg/b.py").read_text(encoding="utf-8")
     assert (rust_root / "pkg/c.py").read_text(encoding="utf-8") == RENAME_C
+
+
+@pytest.mark.parametrize(("file", "source"), [
+    ("app.ts", "class A { run() {} }\nconst a = new A(); a.run();\n"),
+    ("app.py", "class A:\n    def run(self): pass\nA().run()\n"),
+    ("app.rs", "struct A;\nimpl A { fn run(&self) {} }\nfn f() { let a = A; a.run(); }\n"),
+])
+def test_rename_local_method_uses_owner_at_the_call(tmp_path, file, source):
+    command = ["edit", "rename", file + "::A.run"]
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, {file: source}, command + ["start", "--apply"], command + ["--to", "start", "--apply"])
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for root in (rust_root, py_root):
+        assert (root / file).read_text() == source.replace("run(", "start(")
 
 
 def test_rename_method_selector_targets_the_method(tmp_path: Path) -> None:

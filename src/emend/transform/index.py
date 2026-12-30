@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 def _scope_cache_hash(content_hash: bytes, file_path: str, project_root: str) -> bytes:
     """Key QN-derived data without changing content-addressed syntax keys."""
+    from emend.analysis_store import EXTRACTION_ARTIFACT_VERSION
     from emend.language_registry import detect_language
     from emend.project_config import module_resolution_context
 
@@ -32,6 +33,7 @@ def _scope_cache_hash(content_hash: bytes, file_path: str, project_root: str) ->
     )
     root = Path(project_root).resolve()
     identity = (
+        EXTRACTION_ARTIFACT_VERSION,
         os.path.relpath(module_root, root),
         os.path.relpath(root_module, root) if root_module else "",
     )
