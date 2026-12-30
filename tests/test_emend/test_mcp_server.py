@@ -784,6 +784,30 @@ def test_lookup_caps_combined_results_and_keeps_local_hits_on_timeout(monkeypatc
     assert "timed out" in lookup("Imported.match")
 
 
+def test_lean_lookup_spelling_ranking_and_labelled_fallback(monkeypatch):
+    from emend.mcp import proof
+
+    local = [
+        dict(name="IsCompact.preimage", type="IsCompact s → IsCompact (f ⁻¹' s)"),
+        dict(name="IsCompact.image", type="IsCompact s → Continuous f → IsCompact (f '' s)"),
+    ]
+    library = {"Continuous.prodMk": "continuous.prodmk continuous prod.mk",
+               "IsCompact.image": "iscompact.image continuous set.image",
+               "IsClosed.preimage": "isclosed.preimage continuous set.preimage"}
+    monkeypatch.setattr(proof, "library_index", lambda p: library)
+    monkeypatch.setattr(proof, "check_names", lambda p, names: "\n".join(names))
+    lookup = proof.proof_server("Task.lean::trial[proof]", local, inspect=True)._tool_manager.get_tool("lookup").fn
+    assert lookup("iscompact image").startswith("IsCompact.image :")
+    assert lookup("continuous_prod_mk") == "Continuous.prodMk"
+    result = lookup("Continuous IsCompact image projection")
+    assert "3/4" in result and result.count("IsCompact.image") == 1
+    assert "signatures" in result and " → " not in result
+    assert "IsClosed.preimage" not in result
+    assert lookup("Continuous IsCompact image projection projection") == result
+    assert "No matching" in lookup("Fake.Name Missing")
+    assert "short" in lookup("x" * 201)
+
+
 def test_rejected_proof_keeps_full_context_on_demand(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from emend.mcp import proof
@@ -809,6 +833,25 @@ def test_rejected_proof_keeps_full_context_on_demand(tmp_path, monkeypatch):
     report.details = {"axioms": ["sorryAx"]}
     assert "Rejected" in tools["prove"]("by sorry")
     assert "No submissions" in tools["prove"]("by trivial")
+
+
+def test_repair_feedback_omits_only_hypotheses_already_shown(monkeypatch):
+    from types import SimpleNamespace
+    from emend.mcp import proof
+
+    goal = dict(goal="P x", hypotheses={"x": "Nat", "h": "Q x"})
+    state = dict(phase="before", goals=[goal])
+    error = dict(severity="error", line=1, column=2, message="unsolved goals\nx : Nat\nh : Q x\n⊢ P x")
+    report = SimpleNamespace(verified=False, details={"proof_state": state}, diagnostics=[error])
+    monkeypatch.setattr(proof, "verify_component_edit", lambda *a, **kw: report)
+    app = proof.proof_server("Task.lean::trial[proof]", [])
+    tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    assert "x : Nat" in tools["prove"]("by skip")
+    goal["hypotheses"]["h"] = "R x"
+    error["message"] = "unsolved goals\nx : Nat\nh : R x\n⊢ P x"
+    feedback = tools["prove"]("by intro")
+    assert "x : Nat" not in feedback and "h : R x" in feedback and "⊢ P x" in feedback
+    assert "x : Nat" in tools["goals"]()
 
 
 def test_proof_feedback_caps_diagnostics_and_preserves_the_live_goal(tmp_path, monkeypatch):

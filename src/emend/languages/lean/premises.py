@@ -34,18 +34,37 @@ def library_index(source: Path) -> dict[str, str]:
     return index
 
 
-def search_library(index: dict[str, str], query: str, limit=6) -> list[str]:
-    """Prefer matches in a name, then short signatures mentioning the requested constants."""
-    words = query.casefold().split()
-    if not words or len(words) > 6 or len(query) > 200:
-        raise ValueError("Give one to six short name fragments")
+def search_library(index: dict[str, str], words: tuple[str, ...], limit=6) -> tuple[list[str], int]:
+    """Best-covered terms first, then prefer whole name segments to substrings.
+
+    Index values include the case-folded name and signature or type constants.
+    Only multi-concept queries can fall back to fewer than all the terms.
+    """
+    def compact(text):
+        return text.replace("_", "").replace(".", "")
+
+    phrase = compact("".join(words))
+    alternative = len(words) == 1 and phrase and phrase != words[0]
+    best = min(len(words), max(2, (len(words) + 1) // 2))
+    hits = []
+    for name, text in index.items():
+        score = sum(word in text for word in words)
+        if alternative and score == 0 and phrase in compact(name.casefold()):
+            score = 1
+        if score < best:
+            continue
+        if score > best:
+            best = score
+            hits.clear()
+        hits.append(name)
 
     def rank(name):
         folded = name.casefold()
-        return (-sum(word in folded for word in words), len(index[name]), len(name), name)
+        segments = folded.replace(".", "_").split("_")
+        return (compact(folded) != phrase, -sum(word in segments for word in words),
+                -sum(word in folded for word in words), len(index[name]), len(name), name)
 
-    hits = (name for name, text in index.items() if all(word in text for word in words))
-    return nsmallest(limit, hits, key=rank)
+    return nsmallest(limit, hits, key=rank), best if hits else 0
 
 
 def signatures(modules: list[str], *, lake: bool = True, cwd=None) -> list[dict]:

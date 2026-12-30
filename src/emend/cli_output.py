@@ -110,17 +110,22 @@ def print_pattern_matches(matches, output: str, *, dedent: bool = False, is_tty:
     return count
 
 
+def hypothesis_lines(goal: dict) -> list[str]:
+    context = []
+    for name, typ in goal["hypotheses"].items():
+        value = goal.get("values", {}).get(name)
+        suffix = f" := {value}" if value is not None else ""
+        context.append(f"{name} : {typ}{suffix}")
+    return context
+
+
 def format_proof_state(state: dict, *, compact: bool = False) -> str:
     """Display each goal with its own hypotheses, preserving Lean's case names."""
     blocks = []
     previous = None
     for goal in state["goals"]:
         lines = [f"case {goal['case']}"] if goal.get("case") else []
-        context = []
-        for name, typ in goal["hypotheses"].items():
-            value = goal.get("values", {}).get(name)
-            suffix = f" := {value}" if value is not None else ""
-            context.append(f"{name} : {typ}{suffix}")
+        context = hypothesis_lines(goal)
         if compact and context and context == previous:
             lines.append("(same hypotheses)")
         else:

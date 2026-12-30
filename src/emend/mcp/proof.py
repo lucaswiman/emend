@@ -9,7 +9,7 @@ from typing import Annotated
 
 from pydantic import Field
 
-from emend.cli_output import format_proof_state
+from emend.cli_output import format_proof_state, hypothesis_lines
 from emend.component_selector import parse_extended_selector
 from emend.language_plugins import VerificationError
 from emend.languages.lean.verification import lean_command
@@ -89,7 +89,7 @@ def check_names(path: Path, names: list[str]) -> str:
     return "\n".join(answers)
 
 
-def _diagnostics(report, proof):
+def _diagnostics(report, proof, *, shown, state):
     """Use coordinates in the submitted text. Lean's columns are zero based."""
     start = report.details.get("proof_start")
     lines = proof.replace("\r\n", "\n").split("\n")
@@ -106,7 +106,15 @@ def _diagnostics(report, proof):
 
     errors = (f'{location(d)} {d["message"]}' for d in report.diagnostics if d["severity"] == "error")
     message = "\n".join(dict.fromkeys(errors))
-    return message if len(message) <= 1200 else message[:1199] + "…"
+    # Lean can reprint every binder on each failure. Only elide complete
+    # hypothesis lines confirmed by the current state and already displayed.
+    context = {s for g in state["goals"] for s in hypothesis_lines(g)} if state else set()
+    repeated = context & shown
+    message = "\n".join(line for line in message.split("\n") if line not in repeated)
+    if len(message) > 1200:
+        message = message[:1199] + "…"
+    shown.update(context.intersection(message.split("\n")))
+    return message
 
 
 def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False):
@@ -116,41 +124,51 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
     remaining = attempts
     state = None
     imported = None
+    shown = set()
+
+    declarations = {item["name"]: item for item in catalog}
+    local_index = {name: (name + " " + item["type"]).casefold() for name, item in declarations.items()}
 
     @app.action(read_only=True)
     def lookup(query: str) -> str:
-        """Find theorems by name or type. Separate required fragments with spaces, e.g. "IsCompact image"."""
+        """Find theorems by name or type. Use 1–3 fragments, e.g. "IsCompact image"."""
         nonlocal imported
         query = query.strip()
-        words = query.casefold().split()
-        if not words:
+        if query in declarations:
+            return format_signatures([declarations[query]])
+        words = tuple(dict.fromkeys(query.casefold().split()))
+        if not words or len(words) > 8 or len(query) > 200:
             return "Give a short name or a few concept names."
-        for item in catalog:
-            if item["name"] == query:
-                return format_signatures([item])
-        matches = [d for d in catalog if all(w in (d["name"] + " " + d["type"]).casefold() for w in words)]
-        matches.sort(key=lambda i: (query.casefold() not in i["name"].casefold(), len(i["type"])))
+
+        local, score = search_library(local_index, words, MAX_RESULTS)
         extra = ""
-        take = MAX_RESULTS
-        if inspect and assist and len(words) <= 6 and len(query) <= 200:
+        if inspect and assist:
             path = Path(selector.file_path)
             try:
                 if imported is None:
                     imported = library_index(path)
-                seen = {d["name"] for d in matches}
-                capacity = MAX_RESULTS - min(len(matches), MAX_RESULTS // 2)
-                names = [s for s in search_library(imported, query) if s not in seen][:capacity]
-                if names:
-                    extra = check_names(path, names)
-                    take -= len(names)
+                candidates, coverage = search_library(imported, words, MAX_RESULTS)
+                best = max(score, coverage)
+                if 0 < best < len(words):
+                    nearest = (local if score == best else []) + (candidates if coverage == best else [])
+                    names = ", ".join(list(dict.fromkeys(nearest))[:3])
+                    return f"Closest names ({best}/{len(words)} terms). Use signatures for types.\n{names}"
+                if candidates and coverage >= score:
+                    # Reserve at least half the slots for equally relevant local hits.
+                    keep = min(len(local), MAX_RESULTS // 2) if coverage == score else 0
+                    names = [s for s in candidates if s not in local][:MAX_RESULTS - keep]
+                    if names:
+                        extra = check_names(path, names)
+                        local = local[:MAX_RESULTS - len(names)] if coverage == score else []
+                        score = coverage
             except subprocess.TimeoutExpired:
                 extra = "Imported lookup timed out. Try signatures with a specific name."
             except (ValueError, OSError) as error:
                 extra = f"Imported lookup unavailable. {error}"
-        result = format_signatures(matches[:take])
-        if take < len(matches):
-            result += f"\nShowing {take} of {len(matches)} local matches. Narrow the query for more."
-        result = "\n".join(filter(None, [result, extra]))
+
+        result = format_signatures([declarations[name] for name in local])
+        notice = f"Closest matches ({score}/{len(words)} terms)." if 0 < score < len(words) else ""
+        result = "\n".join(filter(None, [notice, result, extra]))
         return result or "No matching signature. Try a shorter name fragment."
 
     if inspect:
@@ -171,6 +189,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
             nonlocal state
             if state is None:
                 state = opening_state(selector)
+            shown.update(line for g in state["goals"] for line in hypothesis_lines(g))
             return recommendations(state, catalog)
 
     @app.action()
@@ -197,7 +216,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                 return "VERIFIED"
             return f"{rejected} Disallowed dependencies: {sorted(extra)}"
         state = report.details.get("proof_state")
-        feedback = _diagnostics(report, proof)
+        feedback = _diagnostics(report, proof, shown=shown, state=state if assist else None)
         if assist and state:
             goal = "⊢ " + state["goals"][0]["goal"]
             if goal not in feedback:
