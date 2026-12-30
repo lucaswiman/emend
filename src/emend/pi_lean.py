@@ -16,12 +16,16 @@ from emend.pi_sandbox import compiler_box, connection, python_command
 from emend.project_config import LAKEFILES
 
 
-PROOF_PROMPT = """Fill the selected proof using the available Lean tools.
-Inspect goals first. Prefer imported results to re-proving them. Use lookup to
-search imports by fragments of theorem names and constants in their types.
-Use have to establish intermediate typeclass instances.
-Check implicit arguments. Correct errors using the compiler feedback.
-Use ordinary proof terms only. No sorry, admit, native_decide, commands, IO or new axioms."""
+PROOF_PROMPT = """Try a short direct proof first if clear. For missing context use goals if available.
+Use lookup for 1–3 name fragments and signatures for exact names.
+Repair the first error. If stuck, switch tactics or prove a smaller fact.
+Use ordinary Lean. No sorry, admit, native_decide, commands, IO or new axioms."""
+
+
+def proof_instructions(max_calls: int, attempts: int, prompt: str | None = None) -> str:
+    return (prompt or PROOF_PROMPT) + (
+        "\nUse prove with the entire proof starting with by. Stop on VERIFIED."
+        f"\nYou have {max_calls} tool calls including up to {attempts} proof submissions.")
 
 
 @dataclass(frozen=True)
@@ -109,9 +113,7 @@ def solve(args, task: str, prompt: str | None):
     project = args.project.resolve(strict=True)
     target = Target.read(project, args.proof)
     tool = Path(__file__).parent / "languages/lean/Premises.lean"
-    system = (prompt or PROOF_PROMPT) + (
-        f"\nUse prove with the entire proof beginning with by. Stop on VERIFIED. "
-        f"Budget is {args.max_calls} calls including up to {args.attempts} submissions.")
+    system = proof_instructions(args.max_calls, args.attempts, prompt)
     flags = agent_args(args.model, args.thinking, system, task + "\n\n" + target.statement + " by sorry")
     with tempfile.TemporaryDirectory(prefix="emend-proof-") as tmp:
         folder = Path(tmp) / "work"

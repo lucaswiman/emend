@@ -500,3 +500,24 @@ def test_direct_submission_prompt_matches_the_public_checker():
     assert system(program, LONG, presentation="read").startswith("You are")
     assert "Use read to inspect" in system(program, LONG, presentation="read")
     assert "The starter is below" in system(program, LONG, presentation="inline")
+
+
+def test_brief_proof_prompt_shares_limits_with_pi_and_preserves_the_historical_study():
+    from benchmarks.agent.curriculum import select
+    from benchmarks.agent.run import LONG, system
+    from emend.pi_lean import proof_instructions
+
+    example = select(language="lean", suite="practice", split="train")[0]
+    original = system(example, LONG, presentation="direct")
+    prompt = system(example, LONG, presentation="brief")
+    assert "If a direct proof is apparent" in original
+    assert prompt == proof_instructions(LONG["max_calls"], LONG["attempts"])
+    assert len(prompt) < len(original)
+    for phrase in ("40 tool calls", "16 proof submissions", "prove", "VERIFIED", "sorry", "native_decide"):
+        assert phrase in prompt
+    custom = proof_instructions(11, 3, "Use only exact.")
+    assert custom.startswith("Use only exact.")
+    assert "11 tool calls" in custom and "3 proof submissions" in custom and "lookup" not in custom
+    for suite, split in [("rlvr", "train"), ("routes", "test")]:
+        task = select(suite=suite, split=split)[0]
+        assert system(task, LONG, presentation="brief") == system(task, LONG, presentation="direct")

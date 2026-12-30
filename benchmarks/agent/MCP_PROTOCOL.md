@@ -32,6 +32,10 @@ Code pilots use `--split train --languages python rust typescript --per-suite 3`
 
 Within a study the controller shares the after revision's passive Pi event reader across sides. Each side's prompt, worker, tool definitions, language plugins and native extension come from its own checkout. The shared reader lets the old revision report all usage fields. The reader hash is in each header. Starting with `lookup-train`, headers also record the Pi and launcher executable hashes, Pi version and retry limit. Archives contain hashed session ids, action arguments, feedback digests, submissions, rewards and usage. Keep raw event logs private.
 
+### Follow-up on proof prompts
+
+After the first complete `low` run, we planned one more prompt comparison. Many training sessions fetched a second copy of the hypotheses before trying a direct proof. `brief-train` pairs `d83840f` and a shorter prompt on all 164 Lean training tasks with the same tools, compiler, task prompts and limits. Both sides use `--thinking off --split train --languages lean --jobs 2 --seed 30011 --retries 2`. Retain the change for further evaluation if the verified count holds or rises, no training suite drops by more than one solve, and total and common-success savings each reach 5%. This is a tuning rule. A separate comparison is needed to assess performance outside training.
+
 For uncertainty estimates, resample whole `(suite, family)` clusters, retaining translations, variants and both sides of each pair. Each of 10,000 draws samples as many clusters as in the original set with replacement. Report the 2.5th and 97.5th percentiles of total percentage savings and task-weighted pass-rate differences. Compute common-success savings only for draws with common successes. Intervals describe variability over these task families. They cannot capture future provider drift or establish equivalence of two policies.
 
 ## Audit an archive

@@ -72,7 +72,7 @@ Keep signatures unchanged. Edits run two public tests. Consider edge cases."""
 STDIO = """Submit the entire program with write. Follow the I/O format exactly.
 Use only the standard library. Check edge cases. If either public test fails, send
 the full corrected program with write."""
-PRESENTATION = "direct"
+PRESENTATION = "brief"
 
 
 def sha(data):
@@ -126,6 +126,12 @@ def task_prompt(task, arm):
 
 
 def system(task, budget, *, presentation=PRESENTATION):
+    if presentation == "brief":
+        if task.mathlib_only:
+            from emend.pi_lean import proof_instructions
+
+            return proof_instructions(budget["max_calls"], budget["attempts"])
+        presentation = "direct"
     if task.language != "lean":
         code, stdio = {"read": (READ_FIRST, READ_STDIO),
                        "inline": (INLINE_CODE, INLINE_STDIO),
