@@ -1305,7 +1305,7 @@ def test_facts_query_guided_symbols(tmp_path):
     configure_profile(profile="expert")
     (tmp_path / ".emend").mkdir()
     p = tmp_path / "example.py"
-    p.write_text("def foo():\n    pass\n\ndef bar():\n    foo()\n")
+    p.write_text("def foo(): pass\ndef bar(): foo()\ndef baz(): foo()\n")
 
     result = facts_query(
         fact_type="symbols",
@@ -1316,6 +1316,9 @@ def test_facts_query_guided_symbols(tmp_path):
     names = {entry["name"] for entry in data}
     assert "foo" in names
     assert "bar" in names
+    results = facts_query(project=str(tmp_path), fact_type="calls", symbol="example.foo",
+                          transitive=True, limit=1)
+    assert json.loads(results)["transitive_callers"] == ["example.bar"]
 
 
 def test_mappings_read_write(monkeypatch, tmp_path):
@@ -1334,6 +1337,54 @@ def test_mappings_read_write(monkeypatch, tmp_path):
     read_result = mappings(operation="read", kind="mapping", query="UserService")
     read_data = json.loads(read_result)
     assert len(read_data) >= 1
+
+
+def test_mapping_filters_apply_to_exact_identifiers_and_deletes(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    entry = dict(source_project="src", source_identifier="Client.send", target_identifier="POST /send")
+    for target in ("a", "b"):
+        mappings("write", op="add", entry={**entry, "target_project": target})
+
+    def read(**options):
+        return json.loads(mappings("read", query="Client.send", options=options))
+
+    assert len(read(limit=1)) == 1
+    assert [m["target_project"] for m in read(target_project="b")] == ["b"]
+    assert read(direction="target") == []
+    assert read(relationship="calls") == []
+    assert read(project="other") == []
+    assert "error" in read(projet="typo")
+    for extra in ({"target_projet": "b"}, {"target_project": ""}):
+        assert "error" in json.loads(mappings("write", op="delete", entry={**entry, **extra}))
+    assert "error" in json.loads(mappings("write", op="delete", entry=entry, options={"target_project": "b"}))
+    assert "error" in json.loads(mappings("write", op="add", entry={**entry, "target_project": "c", "confidence": 2}))
+    assert len(read()) == 2
+    result = mappings("write", op="delete", entry={**entry, "target_project": "b"})
+    assert json.loads(result)["deleted"]
+    assert [m["target_project"] for m in read()] == ["a"]
+    again = {**read()[0], "target_project": "c", "confidence": 0}
+    assert json.loads(mappings("write", op="add", entry=again)) == again
+
+
+def test_module_mapping_rejects_extra_deletion_filters(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    key = {"module_prefix": "app"}
+    record = {**key, "local_path": str(tmp_path), "metadata": {"test": 1}}
+    assert json.loads(mappings("write", "module", op="add", entry=record))["metadata"] == {"test": 1}
+    assert "error" in json.loads(mappings("write", "module", op="delete", entry=record))
+    assert json.loads(mappings("write", "module", op="delete", entry=key))["deleted"]
+
+
+def test_module_read_resolves_local_paths_without_fetching_repositories(tmp_path, monkeypatch):
+    from emend import knowledge
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(knowledge, "_ensure_repo_cloned", lambda *a, **kw: pytest.fail("unexpected checkout"))
+    mappings("write", "module", op="add", entry={"module_prefix": "net", "repo": "org/name"})
+    assert json.loads(mappings("read", "module", query="net.api"))["repo"] == "org/name"
+    mappings("write", "module", op="add", entry={"module_prefix": "app", "local_path": str(tmp_path)})
+    (tmp_path / "api.py").write_text("")
+    assert json.loads(mappings("read", "module", query="app.api"))["resolved_path"] == str(tmp_path / "api.py")
 
 
 def test_grammar_and_cookbook_default_returns_toc():

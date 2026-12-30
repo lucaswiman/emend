@@ -437,6 +437,7 @@ class MappingStore:
         *,
         source_project: str | None = None,
         target_identifier: str | None = None,
+        target_project: str | None = None,
     ) -> bool:
         """Delete identifier mappings matching the given criteria.
 
@@ -450,6 +451,7 @@ class MappingStore:
                 m.get("source_identifier") != source_identifier
                 or (source_project and m.get("source_project") != source_project)
                 or (target_identifier and m.get("target_identifier") != target_identifier)
+                or (target_project and m.get("target_project") != target_project)
             ):
                 filtered.append(m)
         self._data["identifier_mappings"] = filtered
@@ -611,13 +613,14 @@ class MappingStore:
         return best
 
     def resolve_module_to_path(
-        self, module_name: str, *, cache_dir: str | None = None
+        self, module_name: str, *, cache_dir: str | None = None, checkout: bool = True,
     ) -> str | None:
         """Resolve a module name to a local file path.
 
         If the mapping points to a GitHub repo and it hasn't been cloned yet,
         clones it via ``gh repo clone`` into *cache_dir* (defaults to
         ``~/.cache/emend/repo-checkouts/{repo_id}/``).
+        Set *checkout* to False to resolve only mappings with a local path.
 
         Returns the resolved directory/file path, or None if no mapping found.
         """
@@ -628,7 +631,7 @@ class MappingStore:
         # Determine the local root for this mapping.
         if mm.local_path:
             local_root = mm.local_path
-        elif mm.repo:
+        elif mm.repo and checkout:
             local_root = _ensure_repo_cloned(
                 mm.repo, branch=mm.branch, cache_dir=cache_dir,
             )
