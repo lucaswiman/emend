@@ -40,7 +40,8 @@ def related_names(index: dict[str, str], focus: dict, limit: int) -> list[str]:
 
     Match on the compiler's qualified names, never the text of a proof. Weight
     by inverse document frequency so that shared logical connectives carry
-    little weight. Prefer target overlap and short signatures.
+    little weight. Prefer lemmas that connect hypotheses to the target. Give
+    different combinations of concepts a chance before repeating one.
     """
     target = {name.casefold() for name in focus["target"]}
     keys = target | {name.casefold() for name in focus["context"]}
@@ -56,15 +57,45 @@ def related_names(index: dict[str, str], focus: dict, limit: int) -> list[str]:
 
     # A ubiquitous constant such as Eq should never qualify a theorem by
     # itself. Allow singletons even in a very small import closure.
-    weights = {k: (1 + log(len(index) / count)) ** 2 * (2 if k in target else 1)
+    weights = {k: (1 + log(len(index) / count)) ** 2
                for k, count in counts.items() if count <= max(1, len(index) // 20)}
+    buckets = defaultdict(list)
+    for name, shared, size in matches:
+        terms = tuple(k for k in shared if k in weights)
+        if terms:
+            buckets[terms].append((size, len(name), name))
 
-    def rank(row):
-        name, shared, size = row
-        return (-sum(weights.get(k, 0) for k in shared) / sqrt(1 + size), len(name), name)
+    def candidates():
+        for terms, rows in buckets.items():
+            overlap = target.intersection(terms)
+            boost = 2 if 0 < len(overlap) < len(terms) else 1
+            score = boost * sum(weights[k] for k in terms)
+            for i, (size, length, name) in enumerate(nsmallest(limit, rows)):
+                yield -score / ((1 + i) * sqrt(3 + size)), length, name
 
-    candidates = (row for row in matches if not weights.keys().isdisjoint(row[1]))
-    return [name for name, _, _ in nsmallest(limit, candidates, key=rank)]
+    return [name for _, _, name in nsmallest(limit, candidates())]
+
+
+def nearby_names(index: dict[str, str], missing: str, limit=3) -> list[str]:
+    """Check common namespace, separator and word-order mistakes against real imports."""
+    def parts(name):
+        return tuple(filter(None, name.casefold().replace(".", "_").split("_")))
+
+    words = parts(missing)
+    wanted = set(words)
+    compact = "".join(words)
+
+    def matches():
+        for name in index:
+            if name == missing:
+                continue
+            terms = parts(name)
+            exact = "".join(terms) == compact
+            shared = len(wanted.intersection(terms))
+            if exact or (shared >= 2 and shared * 2 >= len(wanted)):
+                yield not exact, -shared, len(terms), len(name), name
+
+    return [row[-1] for row in nsmallest(limit, matches())]
 
 
 def search_library(index: dict[str, str], words: tuple[str, ...], limit=6) -> tuple[list[str], int]:

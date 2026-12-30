@@ -31,14 +31,19 @@ private def predicateInfo? (name : Name) : MetaM (Option String) := do
 
 private def goalFocus (id : MVarId) (type : Expr) : MetaM Json := id.withContext do
   let env ← getEnv
-  let publicNames := fun (e : Expr) => e.getUsedConstants.filter fun n =>
+  let visible := fun (n : Name) =>
     !n.isInternal && !n.isInternalDetail && !isPrivateName n && !Meta.isInstanceCore env n &&
       !(env.getProjectionFnInfo? n).any (·.fromClass)
+  let publicNames := fun (e : Expr) => e.getUsedConstants.filter visible
   let target := publicNames type
   let mut names := #[]
   for decl in ← getLCtx do
     if !decl.isImplementationDetail && (← Meta.isProp decl.type) then
       names := names ++ publicNames decl.type
+  -- A proof of a stronger structure can use lemmas about its parents.
+  for n in names.toList.eraseDups do
+    if isStructure env n then
+      names := names ++ (← getAllParentStructures n).filter visible
   let context := names.toList.eraseDups
   let mut definitions := #[]
   for n in (target.toList ++ context).eraseDups do

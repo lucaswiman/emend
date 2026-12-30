@@ -28,6 +28,15 @@ def run_set(path, value, *args, symbol="Demo.eq₁[proof]"):
     ])
 
 
+def test_premise_search_respects_implicit_init_and_explicit_prelude(demo, lean):
+    from emend.languages.lean.premises import library_index, nearby_names
+
+    index = library_index(demo)
+    assert nearby_names(index, "Nat.comm_add")[0] == "Nat.add_comm"
+    demo.write_text("prelude\n")
+    assert library_index(demo) == {}
+
+
 def test_batch_rejects_unsupported_verification(demo):
     before = demo.read_bytes()
     ops = demo.with_suffix(".json")
@@ -310,7 +319,9 @@ def test_explained_goal_uses_declaration_types_and_keeps_proofs_masked(demo, lea
     demo.write_text("""def Unchanged (n : Nat) : Prop := n + 0 = n
 structure Accepted (n : Nat) : Prop where
   ok : Unchanged n
-theorem trial (n : Nat) (h : Accepted n) : Unchanged n := by exact h.ok
+structure Certified (n : Nat) : Prop extends Accepted n where
+  nonnegative : 0 ≤ n
+theorem trial (n : Nat) (h : Certified n) : Unchanged n := by exact h.ok
 """)
     target = parse_extended_selector(f"{demo}::trial[proof]")
     plain = initial_proof_state(target)
@@ -318,7 +329,7 @@ theorem trial (n : Nat) (h : Accepted n) : Unchanged n := by exact h.ok
     explained = initial_proof_state(target, explain=True)
     focus = explained["goals"][0].pop("focus")
     assert plain == explained
-    assert "Unchanged" in focus["target"] and "Accepted" in focus["context"]
+    assert "Unchanged" in focus["target"] and {"Accepted", "Certified"} <= set(focus["context"])
     assert any("n + 0 = n" in item for item in focus["definitions"])
     assert any("Accepted" in item and "ok" in item for item in focus["definitions"])
     assert "h.ok" not in str(focus)

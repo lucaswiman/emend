@@ -1422,6 +1422,69 @@ def test_goal_names_also_cover_non_predicate_constants(monkeypatch):
     assert "map_id" in text and "eq_0" not in text and "Definitions" not in text
 
 
+def test_related_names_connect_hypotheses_to_target_before_filling_remaining_slots():
+    from emend.languages.lean.premises import related_names
+
+    index = {f"generic_{i}": f"generic_{i} eq" for i in range(350)}
+    index.update({f"short_{i}": f"short_{i} t.closed" for i in range(7)})
+    index["map_closed"] = "map_closed t.map t.closed t.a t.b t.c t.d"
+    index["map_image"] = "map_image t.map t.image t.a t.b t.c t.d"
+    focus = dict(target=["T.Closed", "T.Image"], context=["T.Map"])
+    for catalog in (index, dict(reversed(index.items()))):
+        names = related_names(catalog, focus, 4)
+        assert set(names[:2]) == {"map_closed", "map_image"}
+        assert names[2:] == ["short_0", "short_1"]
+    index.update({f"near_{i}": f"near_{i} t.map t.closed" for i in range(3)})
+    index.update({f"image_{i}": f"image_{i} t.image t.x t.y" for i in range(10)})
+    assert "map_image" in related_names(index, focus, 2)
+
+
+@pytest.mark.parametrize(("message", "expected"), [
+    ("No goals to be solved", "Remove the extra tactic"),
+    ("Unknown identifier `isClosed_preimage`", "IsClosed.preimage"),
+    ("Invalid field `image_closure_eq`: The environment does not contain "
+     "`Space.Embedding.image_closure_eq`, so it is not possible to project the field",
+     "Space.Embedding.closure_image_eq"),
+])
+def test_lean_repair_hints_leave_the_current_attempt_rejected(monkeypatch, message, expected):
+    from types import SimpleNamespace
+    from emend.mcp import proof
+
+    diag = dict(severity="error", line=4, column=2, message=message)
+    report = SimpleNamespace(verified=False, details={}, diagnostics=[diag])
+    monkeypatch.setattr(proof, "verify_component_edit", lambda *a, **kw: report)
+    names = ["IsClosed.preimage", "Space.Embedding.closure_image_eq", "T.unrelated"]
+    index = Mock(return_value={name: name.casefold() for name in names})
+    monkeypatch.setattr(proof, "library_index", index)
+    for assist in (False, True):
+        app = proof.proof_server("Task.lean::trial[proof]", [], assist=assist, attempts=2, inspect=True)
+        prove = app._tool_manager.get_tool("prove").fn
+        text = prove("by rfl\n  done")
+        assert text.startswith("Rejected. 1 attempt left.") and message in text
+        assert (expected in text) == assist and "T.unrelated" not in text
+        assert prove("by rfl").startswith("Rejected. 0 attempts left.")
+        assert prove("by rfl") == "No submissions remaining."
+    assert index.call_count == (0 if message == "No goals to be solved" else 1)
+
+
+def test_repair_hints_do_not_guess_locals_or_mask_import_failures(monkeypatch):
+    from types import SimpleNamespace
+    from emend.mcp import proof
+
+    diag = dict(severity="error", line=3, column=0, message="Unknown identifier `h`")
+    report = SimpleNamespace(verified=False, details={}, diagnostics=[diag])
+    monkeypatch.setattr(proof, "verify_component_edit", lambda *a, **kw: report)
+    index = Mock(side_effect=subprocess.TimeoutExpired("lean", 40))
+    monkeypatch.setattr(proof, "library_index", index)
+    app = proof.proof_server("Task.lean::trial[proof]", [], attempts=3, inspect=True)
+    prove = app._tool_manager.get_tool("prove").fn
+    assert "Unknown identifier `h`" in prove("by exact h")
+    index.assert_not_called()
+    diag["message"] = "Unknown identifier `type_isClosed`"
+    assert diag["message"] in prove("by exact type_isClosed")
+    index.assert_called_once()
+
+
 def test_rejected_proof_keeps_full_context_on_demand(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from emend.mcp import proof

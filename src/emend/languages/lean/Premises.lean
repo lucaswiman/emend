@@ -97,7 +97,9 @@ def main (args : List String) : IO Unit := do
     let source ← (← IO.getStdin).readToEnd
     let (header, _, messages) ← Parser.parseHeader (Parser.mkInputContext source "<task>")
     if messages.hasErrors then throw <| IO.userError "Invalid Lean import header"
-    pure ((Elab.headerToImports header false).map Import.module |>.toList.eraseDups.toArray)
+    -- The full library includes implicit Init (unless the file says prelude).
+    -- The small catalog built with --stdin covers explicit imports only.
+    pure ((Elab.headerToImports header library).map Import.module |>.toList.eraseDups.toArray)
   else pure (args.toArray.map String.toName)
   if modules.isEmpty then return
   let env ← importModules (modules.map fun m => { module := m }) {}

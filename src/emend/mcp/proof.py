@@ -14,7 +14,8 @@ from emend.component_selector import parse_extended_selector
 from emend.language_plugins import VerificationError
 from emend.languages.lean.verification import lean_command
 from emend.languages.lean.premises import (
-    format_signatures, joint_plan, library_index, plan, related_names, relevant, search_library, simple_name,
+    format_signatures, joint_plan, library_index, nearby_names, plan, related_names, relevant,
+    search_library, simple_name,
 )
 from emend.mcp.dispatch import EmendServer
 from emend.transform import initial_proof_state, verify_component_edit
@@ -127,6 +128,26 @@ def _diagnostics(report, proof, *, shown, state):
     return message
 
 
+def _repair_hint(diagnostics, library):
+    """Use compiler diagnostics, never a guess about the submitted source."""
+    message = next((d["message"] for d in diagnostics if d["severity"] == "error"), "")
+    if message.startswith("No goals to be solved"):
+        return "Remove the extra tactic at this location and resubmit with prove."
+    if message.startswith("Invalid field `"):
+        # Lean gives the missing qualified name after the field itself.
+        message = message.partition("The environment does not contain ")[2]
+    elif not message.startswith(("Unknown identifier `", "Unknown constant `")):
+        return ""
+    name = message.partition("`")[2].partition("`")[0]
+    if len(name) < 4 or not simple_name(name):
+        return ""
+    try:
+        names = nearby_names(library(), name)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return ""
+    return ("Check these names with signatures: " + ", ".join(names)) if names else ""
+
+
 def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False):
     """All proposals are in-memory. The controller decides what to publish."""
     selector = parse_extended_selector(target)
@@ -234,6 +255,8 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
             goal = "⊢ " + state["goals"][0]["goal"]
             if goal not in feedback:
                 feedback += "\n" + (goal if len(goal) <= 400 else goal[:399] + "…")
+        if remaining and assist and inspect and (hint := _repair_hint(report.diagnostics, library)):
+            feedback += "\n" + hint
         return f"{rejected}\n{feedback}"
 
     return app

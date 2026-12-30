@@ -61,12 +61,26 @@ Completion takes priority here. Keep the same verification, limits and token acc
   proof prompt together. Advance the combination if it at least matches total
   training solves and neither suite loses more than one solve. Otherwise inspect
   training failures before freezing another candidate. Keep all pilot results.
+* The first variant lost at least two practice solves. In particular, several
+  unsuccessful proofs used nonexistent names or a lemma whose assumptions
+  were stronger than the available hypotheses. One algebra proof ended on
+  an extra tactic. For `feedback-train`, add a repair hint for these naming
+  and extra-tactic errors and vary suggestions across the goal and hypotheses,
+  including inherited properties. Compare with `f410a29` again, on all 144
+  eligible training tasks with `--split train --suites practice workbook --seed 922021`.
+  Require at least as many verified submissions overall and on practice,
+  with at most one lost workbook solve, before promoting this variant.
 * Run `completion-low` with `--split all --seed 921437` once on the selected
   configuration. Count verified tasks across all 855 pairs, then compare tokens
   and the outcomes on editing, practice, standalone, checkpoints and workbook.
   Report even a null or negative result. This tests reproducibility on a
   previously studied distribution. Independent sessions do not make these
   exercises unseen.
+* Separately, evaluate the selected policy on the new [challenge split](README.md#harder-challenges)
+  with `--split challenge --seed 931409`. Freeze the selected version before
+  the first model run on those 73 tasks. Report Lean and programming results
+  separately and keep all failures. Do not use challenge results to choose
+  a policy for these comparisons.
 
 Use the [snapshot builder](#rebuild-and-replay-both-sides) and run the paired controller
 from the corresponding after revision. For example, after building both snapshots,
