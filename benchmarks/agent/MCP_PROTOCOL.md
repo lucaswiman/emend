@@ -146,7 +146,7 @@ python -m benchmarks.mcp_examples "$d/extensions-06766bf.jsonl"
 python -m benchmarks.mcp_examples "$d/extensions-off-d83840f.jsonl" --thinking off
 ```
 
-To verify session isolation across **all** paired archives, training runs, superseded attempts, extension checks and multi-file probes, pass the directory. The report identifies missed edits separately from invalid measurements. A failed model attempt still counts toward usage.
+To verify session isolation across **all** paired archives, training runs, superseded attempts, extension checks and multi-file probes, pass the directory. The report identifies missed edits separately from invalid measurements. Each extension archive includes `by_language` with sessions, exact edits and total tokens. A failed model attempt still counts toward usage.
 
 ```bash
 python -m benchmarks.compare_results benchmarks/agent/results/mcp

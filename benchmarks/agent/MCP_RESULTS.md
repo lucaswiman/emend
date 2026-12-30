@@ -270,6 +270,24 @@ In the separate [discovery check](MCP_PROTOCOL.md#project-discovery) the prompt 
 
 On the missed `.htm` task Luna located the file, read it and changed the comment as well as the visible text. The separate `.html` session passed. Automatic bare-name search now returns code uses if no declaration is found. A deterministic check found both uses in all 19 files of a mixed project. These few sessions give no evidence that the fallback improved model performance.
 
+### Results by language
+
+Luna ran the five [extension checks](MCP_PROTOCOL.md#extension-checks) on `0905cb3` in separate sessions. The two basic and two selective columns each count the project and focused file modes together. Selective tasks contain text that looks like a target but must stay unchanged. Discovery uses the project tools only and omits the filename. Each entry counts exact edits over attempts.
+
+| Language | Extensions | Basic low | Basic off | Selective low | Selective off | Discovery off |
+|---|---|---:|---:|---:|---:|---:|
+| CSS | .css | 2/2 | 2/2 | 2/2 | 0/2 | 1/1 |
+| Datalog | .dl, .datalog | 4/4 | 4/4 | 4/4 | 4/4 | 2/2 |
+| HTML | .html, .htm | 4/4 | 4/4 | 4/4 | 4/4 | 1/2 |
+| Jinja | .jinja, .jinja2, .j2 | 6/6 | 6/6 | 4/6 | 3/6 | 3/3 |
+| Lean | .lean | 2/2 | 2/2 | 2/2 | 2/2 | 1/1 |
+| Python | .py, .pyi | 4/4 | 4/4 | 4/4 | 4/4 | 2/2 |
+| Rust | .rs | 2/2 | 2/2 | 2/2 | 2/2 | 1/1 |
+| SQL | .sql | 2/2 | 2/2 | 2/2 | 1/2 | 1/1 |
+| TypeScript / JavaScript | .ts, .tsx, .js, .jsx, .mjs, .cjs | 12/12 | 12/12 | 12/12 | 11/12 | 6/6 |
+
+Both selective misses at low changed a Jinja comment. At off the misses also included editing a longer CSS class name and changing string literals in SQL and JavaScript. All ten misses across these five checks produced parseable code. For repeatable migrations, test the [structural pattern](../../docs/commands.rst#work-with-the-agent-profile) against both wanted and unwanted examples before running it across a project.
+
 ## Multi-file and proof probes
 
 The original Pi default (`search`, `references`, `transform`, `check`) had 48 top-level input properties. The new `agent` profile has eight actions with 24 properties. Serializing the tools array from `--schema` as compact UTF-8 JSON took 6,135 bytes originally, 2,848 at `06766bf`, 2,883 at `3b1552f` and **2,894 bytes** at `0905cb3`. These sizes describe the project interface. The gym uses focused tools.

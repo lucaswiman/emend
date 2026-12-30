@@ -285,10 +285,18 @@ def _probe_summary(header, rows):
     from emend.pi import DEFAULT_MODEL
 
     if "plan" in header:
+        from emend.language_registry import detect_language
+
         suite, thinking = settings(header)
         misses = check_cases(rows, thinking, suite=suite)
+        by_language = defaultdict(Counter)
+        for row in rows:
+            totals = by_language[detect_language(row["name"])]
+            totals["sessions"] += 1
+            totals["exact_edits"] += (row["scope"], row["name"]) not in misses
+            totals["total_tokens"] += row["total_tokens"]
         result = dict(suite=suite, thinking=thinking, exact_edits=len(rows) - len(misses), misses=misses,
-                      calls=sum(len(row["calls"]) for row in rows))
+                      calls=sum(len(row["calls"]) for row in rows), by_language=dict(by_language))
         if all("mixed_edits" in row for row in rows):
             result["mixed_edits"] = sum(row["mixed_edits"] for row in rows)
     else:

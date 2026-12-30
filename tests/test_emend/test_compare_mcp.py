@@ -224,6 +224,11 @@ def test_directory_audit_includes_probes_and_reports_real_model_misses(tmp_path)
     result = audit_directory(tmp_path)
     assert result["unique_sessions"] == 34 + 38 + 7
     assert result["archives"][probes]["exact_edits"] == 36
+    languages = result["archives"][probes]["by_language"]
+    assert languages["jinja2"]["exact_edits"] == 4
+    assert languages["jinja2"]["sessions"] == 6
+    for metric in ("sessions", "exact_edits", "total_tokens"):
+        assert sum(group[metric] for group in languages.values()) == result["archives"][probes][metric]
     assert result["archives"][projects]["sessions"] == 7
     assert result["archives"][paired]["pairs"] == 17
 
