@@ -413,6 +413,11 @@ core. If every name is shared, ``emend tool mcp`` defaults to core and
 ``emend-pi`` defaults to agent. An explicit ``--profile`` limits which tools
 can be selected. Inspect ``--schema`` for the selected profile.
 
+Each server processes tool calls one at a time, in arrival order. An edit
+and its check finish before the next call reads the file. If a call needs
+an earlier result, wait for that result before sending the next request.
+Separate servers can run in parallel.
+
 All profiles reject unrecognized arguments. Use JSON booleans for write
 flags. In the standard profile, ``transform`` also rejects filters for a
 different operation. To narrow a ``replace``, use ``where``.
