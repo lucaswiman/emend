@@ -326,6 +326,17 @@ def verified_by_call(trials):
     return {str(k): sum(i <= k for i in first) for k in (1, 4, 8, 16, 32, LONG["max_calls"])}
 
 
+def retry_sensitivity(rows, excluded):
+    """Show both the observed cost of replacing pairs and the no-retry score."""
+    attempts = rows + excluded
+    first = [p for p in attempts if p["attempt"] == 0]
+    solved = {a: sum(p[a]["status"] != "error" and p[a]["verified"] for p in first) for a in ARMS}
+    tokens = {a: sum(p[a]["total_tokens"] or 0 for p in attempts) for a in ARMS}
+    return dict(replaced_tasks=len({p["id"] for p in excluded}), first_solved=solved,
+                all_recorded_tokens=tokens,
+                all_recorded_savings_pct=_savings(tokens["before"], tokens["after"]))
+
+
 def report(header, tasks, rows, excluded):
     groups = defaultdict(list)
     families = {}
@@ -351,6 +362,7 @@ def report(header, tasks, rows, excluded):
                 environments=header.get("environments", dict.fromkeys(ARMS, "emend")),
                 excluded_pairs=len(excluded), all=summarize(rows), ci95=intervals(rows, families),
                 discarded_tokens={a: sum(p[a]["total_tokens"] or 0 for p in excluded) for a in ARMS},
+                retry_sensitivity=retry_sensitivity(rows, excluded),
                 groups=summaries)
 
 

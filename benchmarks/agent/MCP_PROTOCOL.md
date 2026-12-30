@@ -95,6 +95,8 @@ The report includes `tools` (calls by name), `tool_errors` (responses marked as 
 
 For Lean, `groups.lean.before.verified_by_call` and its `after` counterpart show how many independently verified proofs arrived by calls 1, 4, 8, 16, 32 and 40. Count every call in order, including errors and searches. Use the first successful `prove` response and check its argument against the graded term. This is a descriptive analysis of the long runs, added after the direct comparisons. An agent told it had only four calls might have chosen different actions.
 
+The separate `retry_sensitivity` section gives two descriptive checks added after the direct comparisons. For `first_solved`, score only attempt zero, assigning no credit for an infrastructure error and retaining the opposite session's outcome. For `all_recorded_tokens` and `all_recorded_savings_pct`, include every metered token from both arms of every attempt. An interrupted provider response may lack usage. These checks leave the original matched-pair results unchanged.
+
 ## Audit an archive
 
 From the repository root, use the [pinned build and toolchain](REPRODUCE.md). Summary, metering and session checks run without model access. Regrading needs the pinned compilers. Never run untrusted checkout code on the host.

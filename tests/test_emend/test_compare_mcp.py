@@ -141,7 +141,8 @@ def test_lean_progress_counts_all_calls_up_to_the_first_verified_submission():
     early = dict(_observed("a", 40, True), submission="by rfl", actions=[query] * 3 + [accepted, query])
     late = dict(_observed("b", 50, True), submission="by rfl", actions=[query] * 3 + [failed, accepted])
     miss = dict(_observed("c", 30, False), submission=None, actions=[failed])
-    pairs = [dict(id="i", before=early, after=late), dict(id="j", before=miss, after=miss)]
+    pairs = [dict(id="i", attempt=0, before=early, after=late),
+             dict(id="j", attempt=0, before=miss, after=miss)]
     tasks = {i: SimpleNamespace(id=i, language="lean", suite="routes", family=i, split="test")
              for i in ("i", "j")}
     header = dict(model="m", thinking="low", release="r")
@@ -162,8 +163,8 @@ def test_reports_keep_retry_costs_and_check_session_isolation_across_studies():
     header = dict(model="m", thinking="low", release="r")
     tasks = {"i": SimpleNamespace(id="i", suite="migration", language="rust", family="f",
                                   split="test", files={"public.json": "{}"})}
-    active = dict(id="i", before=_observed("a", 40, True), after=_observed("b", 30, True))
-    retry = dict(id="i", before=_observed("x", 11, False, "error"), after=_observed("y", 28, False))
+    active = dict(id="i", attempt=1, before=_observed("a", 40, True), after=_observed("b", 30, True))
+    retry = dict(id="i", attempt=0, before=_observed("x", 11, False, "error"), after=_observed("y", 28, False))
     study = header, tasks, [active], [retry]
     result = report(*study)
     assert result["groups"]["test/rust"]["savings_pct"] == 25
@@ -174,10 +175,32 @@ def test_reports_keep_retry_costs_and_check_session_isolation_across_studies():
     assert second["groups"]["stdio"] == result["groups"]["programs"]
     assert result["groups"]["rust"]["ci95"]["common_savings_pct"] == [25, 25]
     assert result["discarded_tokens"] == {"before": 11, "after": 28}
+    assert result["retry_sensitivity"] == {
+        "replaced_tasks": 1, "first_solved": {"before": 0, "after": 0},
+        "all_recorded_tokens": {"before": 51, "after": 58}, "all_recorded_savings_pct": -13.73,
+    }
     assert session_count([study]) == 4
     another = dict(id="i", before=_observed("y", 12, True), after=_observed("z", 44, True))
     with pytest.raises(ValueError, match="session"):
         session_count([study, (header, tasks, [another], [])])
+
+
+def test_retry_cost_counts_every_pair_but_first_solve_uses_only_attempt_zero():
+    from benchmarks.compare_results import retry_sensitivity
+
+    def pair(name, attempt, ok_a, ok_b):
+        a = _observed("a", 100, ok_a, "ok" if ok_a else "error")
+        b = _observed("b", 80, ok_b, "ok" if ok_b else "error")
+        return dict(id=name, attempt=attempt, before=a, after=b)
+
+    rows = [pair("i", 2, True, True), pair("j", 0, True, True)]
+    excluded = [pair("i", 0, True, False), pair("i", 1, False, True)]
+    excluded[0]["after"]["total_tokens"] = None
+    result = retry_sensitivity(rows, excluded)
+    assert result["replaced_tasks"] == 1
+    assert result["first_solved"] == {"before": 2, "after": 1}
+    assert result["all_recorded_tokens"] == {"before": 400, "after": 240}
+    assert result["all_recorded_savings_pct"] == 40
 
 
 def test_directory_audit_includes_probes_and_reports_real_model_misses(tmp_path):
