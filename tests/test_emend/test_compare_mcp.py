@@ -151,3 +151,63 @@ def test_export_checks_fixture_hashes_and_preserves_only_public_actions(tmp_path
     (trial / "result.json").write_text(json.dumps(row))
     with pytest.raises(ValueError):
         read_trial(tmp_path, task, "after", header)
+
+
+def test_lower_effort_requires_confirmation_on_each_turn_of_the_correct_arm():
+    from benchmarks.compare_results import validate
+
+    plan = [{"id": "python/code/one", "order": ["after", "before"]}]
+    pair = dict(plan[0], attempt=0, before=_observed("A", 21, True), after=_observed("B", 20, True))
+    levels = {"before": "low", "after": "off"}
+    with pytest.raises(ValueError, match="provider level"):
+        validate([pair], plan, levels)
+    pair["after"]["provider_levels"] = {"none": 1}
+    with pytest.raises(ValueError, match="provider level"):
+        validate([pair], plan, levels)
+    pair["after"]["reasoning"] = 0
+    assert validate([pair], plan, levels) == ([pair], [])
+    with pytest.raises(ValueError, match="provider level"):
+        validate([pair], plan, {"before": "off", "after": "low"})
+    for extra in ({"low": 1}, {"none": 1, "low": 1}, {}):
+        pair["after"].update(turns=2, reported_turns=2, provider_levels=extra)
+        with pytest.raises(ValueError, match="provider level"):
+            validate([pair], plan, levels)
+
+
+def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, monkeypatch):
+    import json
+    import sys
+    from benchmarks import compare_mcp
+
+    monkeypatch.setattr(compare_mcp, "launcher", lambda: {"pi": "a", "pi-sandbox": "b"})
+    monkeypatch.setattr(compare_mcp, "identity", lambda p: p.name)
+    for side in compare_mcp.ARMS:
+        target = tmp_path / side / "src/emend"
+        target.mkdir(parents=True)
+        (target / "pi.py").write_text("# observer")
+    root = tmp_path / "study"
+    args = ["compare", "--before", str(tmp_path / "before"), "--after", str(tmp_path / "after"),
+            "--out", str(root), "--limit", "1", "--after-thinking", "off", "--retries", "2"]
+    monkeypatch.setattr(sys, "argv", args)
+    sent = {}
+
+    def fake_runner(path, code, *flags):
+        from subprocess import CompletedProcess
+        sent[path.name] = flags[flags.index("--thinking") + 1]
+        directory = Path(flags[flags.index("--out") + 1]) / (flags[flags.index("--tasks") + 1] + "-emend")
+        directory.mkdir(parents=True)
+        result = _observed(path.name, 30, True)
+        if path.name == "after":
+            result.update(provider_levels={"none": 1}, reasoning=0)
+        (directory / "result.json").write_text(json.dumps(result))
+        return CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(compare_mcp, "checkout", fake_runner)
+    assert compare_mcp.main() == 0
+    header = json.loads((root / "protocol.json").read_bytes())
+    assert sent == header["thinking"] == {"before": "low", "after": "off"}
+    assert header["launcher"] == compare_mcp.launcher()
+    monkeypatch.setattr(sys, "argv", [*args, "--resume"])
+    monkeypatch.setattr(compare_mcp, "launcher", lambda: {"pi": "different"})
+    with pytest.raises(SystemExit):
+        compare_mcp.main()

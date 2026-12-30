@@ -12,25 +12,14 @@ from statistics import median
 from benchmarks.agent.curriculum import digest, index_for, release
 from benchmarks.agent.public_data import canonical
 from benchmarks.agent.run import LONG, sha, system, task_prompt
-from benchmarks.compare_mcp import ARMS, choose, schedule
+from benchmarks.compare_mcp import ARMS, TOKENS, choose, effort, schedule, validate_meter
 
-TOKENS = ("input", "cache_read", "cache_write", "output")
 METRICS = (*TOKENS, "reasoning", "total_tokens", "turns", "reported_turns", "provider_levels",
            "seconds", "status", "verified")
 STATUSES = {"ok", "call_limit", "output_limit", "timeout"}
 
 
-def _meter(row, thinking):
-    level = {"off": "none", "minimal": "low"}.get(thinking, thinking)
-    turns = row["turns"]
-    if (turns <= 0 or row["reported_turns"] != turns or row["provider_levels"] != {level: turns}
-            or any(type(row[k]) is not int or row[k] < 0 for k in (*TOKENS, "reasoning", "total_tokens"))
-            or row["total_tokens"] != sum(row[k] for k in TOKENS) or row["total_tokens"] == 0
-            or row["reasoning"] > row["output"]):
-        raise ValueError(f"Unconfirmed token count or provider level for {row['session']}")
-
-
-def validate(records, plan, thinking):
+def validate(records, plan, thinking, retries=None):
     """Match against the original order, including discarded sessions and every retry."""
     records = iter(records)
     seen = set()
@@ -39,7 +28,8 @@ def validate(records, plan, thinking):
         attempt = 0
         while True:
             pair = next(records, None)
-            if (not pair or pair["id"] != spec["id"] or pair["order"] != spec["order"]
+            if (not pair or (retries is not None and attempt > retries)
+                    or pair["id"] != spec["id"] or pair["order"] != spec["order"]
                     or pair["attempt"] != attempt or any(a not in pair for a in ARMS)):
                 raise ValueError(f"Missing, repeated or out-of-order pair for {spec['id']}")
             failed = False
@@ -55,7 +45,7 @@ def validate(records, plan, thinking):
                     continue
                 if not session or row["status"] not in STATUSES or type(row["verified"]) is not bool:
                     raise ValueError(f"Invalid outcome for {spec['id']}")
-                _meter(row, thinking)
+                validate_meter(row, effort(thinking, arm))
             if not failed:
                 active.append(pair)
                 break
@@ -122,8 +112,9 @@ def read_trial(path, task, arm, header):
     manifest = json.loads((path / "manifest.json").read_bytes())
     row = json.loads((path / f"{task.name}-emend/result.json").read_bytes())
     index = index_for(task)
-    expected = {k: header[k] for k in ("model", "thinking", "budget", "release", "seed")}
-    expected.update(jobs=1, schedule=[[task.name, "emend"]], suite=task.suite,
+    expected = {k: header[k] for k in ("model", "budget", "release", "seed")}
+    expected.update(thinking=effort(header["thinking"], arm), jobs=1,
+                    schedule=[[task.name, "emend"]], suite=task.suite,
                     index_sha256=sha256(index.read_bytes()).hexdigest() if index else None)
     runtime = manifest.pop("runtime")
     if manifest != expected or runtime.pop("implementation") != header["implementations"][arm]:
@@ -135,17 +126,20 @@ def read_trial(path, task, arm, header):
     fields = dict(language=task.language, split=task.split, task=task.name, family=task.family,
                   arm="emend", start=sha(task.files), task_hash=sha([task.prompt, task.tests]),
                   system=system(task, header["budget"], presentation=presentation), budget=header["budget"],
-                  model=header["model"], thinking=header["thinking"])
+                  thinking=expected["thinking"])
     if presentation != "read":
         fields["prompt_hash"] = sha(task_prompt(task, "emend"))
     if header.setdefault("presentation", {}).setdefault(arm, presentation) != presentation:
         raise ValueError(f"Changed starter presentation in {arm}")
+    if row["status"] != "error":
+        fields["model"] = header["model"]
     if any(row.get(k) != v for k, v in fields.items()):
         raise ValueError(f"Task, model or prompt changed for {task.id} {arm}")
 
     saved = {k: row.get(k) for k in METRICS}
     saved["session"] = digest(row["session"]) if row.get("session") else None
     if row["status"] == "error":
+        saved["model_mismatch"] = row.get("model") != header["model"]
         return saved
     actions = []
     for call in row["calls"]:
@@ -210,7 +204,7 @@ def export(root, destination):
                     raise ValueError(f"Changed outcome in {folder}")
                 pair[arm] = row
             records.append(pair)
-    validate(records, plan, header["thinking"])
+    validate(records, plan, header["thinking"], header.get("retries"))
     header["records_hash"] = digest(records)
     data = "".join(canonical(x) + "\n" for x in [header, *records])
     with destination.open("xb") as stream:
@@ -222,7 +216,7 @@ def load(path):
     if header["records_hash"] != digest(records):
         raise ValueError("Changed results archive")
     tasks, plan = _inputs(header)
-    rows, excluded = validate(records, plan, header["thinking"])
+    rows, excluded = validate(records, plan, header["thinking"], header.get("retries"))
     return header, tasks, rows, excluded
 
 

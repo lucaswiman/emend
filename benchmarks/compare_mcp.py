@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -14,6 +15,8 @@ from benchmarks.agent.curriculum import digest, release, select
 from benchmarks.agent.run import LONG
 
 ARMS = ("before", "after")
+THINKING = ("low", "off", "minimal", "medium", "high")
+TOKENS = ("input", "cache_read", "cache_write", "output")
 # Only the external Pi observer is shared. Each worker, prompt, grader, task,
 # and native extension comes from its own checkout. No baseline files change.
 _OBSERVER = """
@@ -22,6 +25,45 @@ from benchmarks.agent import run
 run.run_agent = runpy.run_path(sys.argv.pop(1))["run_agent"]
 sys.exit(run.main())
 """
+
+
+def launcher():
+    """Identify the local policy executables without capturing Pi settings."""
+    def binary(name):
+        path = shutil.which(name)
+        if not path:
+            raise FileNotFoundError(name)
+        hasher = sha256()
+        with open(path, "rb") as f:
+            while block := f.read(1 << 20):
+                hasher.update(block)
+        return hasher.hexdigest()
+
+    return {"pi": binary("pi"), "pi-sandbox": binary("pi-sandbox"),
+            "version": subprocess.check_output(["pi", "--version"], text=True, timeout=15).strip()}
+
+
+def effort(thinking, arm):
+    """Single-level protocols use the same setting for both arms."""
+    if isinstance(thinking, dict):
+        if set(thinking) != set(ARMS):
+            raise ValueError("Missing or unexpected arm in thinking settings")
+        thinking = thinking[arm]
+    if thinking not in THINKING:
+        raise ValueError(f"Unknown thinking setting {thinking!r}")
+    return thinking
+
+
+def validate_meter(row, thinking):
+    level = {"off": "none", "minimal": "low"}.get(thinking, thinking)
+    turns = row["turns"]
+    if (type(turns) is not int or turns <= 0 or row["reported_turns"] != turns
+            or row["provider_levels"] != {level: turns}
+            or (level == "none" and row["reasoning"] != 0)
+            or any(type(row[k]) is not int or row[k] < 0 for k in (*TOKENS, "reasoning", "total_tokens"))
+            or row["total_tokens"] != sum(row[k] for k in TOKENS) or row["total_tokens"] == 0
+            or row["reasoning"] > row["output"]):
+        raise ValueError(f"Unconfirmed token count or provider level for {row['session']}")
 
 
 def choose(splits, seed, languages=None, per_suite=None):
@@ -102,7 +144,8 @@ def main():
     parser.add_argument("--split", choices=["train", "dev", "test", "all"], default="dev")
     parser.add_argument("--languages", nargs="+", choices=["lean", "python", "rust", "typescript"])
     parser.add_argument("--per-suite", type=int, help="Sample this many tasks per split, language and suite")
-    parser.add_argument("--thinking", default="low", choices=["low", "off", "minimal", "medium", "high"])
+    parser.add_argument("--thinking", default="low", choices=THINKING)
+    parser.add_argument("--after-thinking", choices=THINKING, help="Override reasoning for the after arm only")
     parser.add_argument("--model", default="gpt-6-luna")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--retries", type=int, default=1)
@@ -116,8 +159,12 @@ def main():
     observer = versions["after"] / "src/emend/pi.py"
     splits = ("train", "dev", "test") if args.split == "all" else (args.split,)
     plan = schedule(choose(splits, args.seed, args.languages, args.per_suite), args.seed)
-    protocol = dict(schedule=plan, seed=args.seed, model=args.model, thinking=args.thinking,
+    if not plan:
+        parser.error("No tasks match this selection")
+    thinking = args.thinking if args.after_thinking is None else dict(before=args.thinking, after=args.after_thinking)
+    protocol = dict(schedule=plan, seed=args.seed, model=args.model, thinking=thinking,
                     jobs=args.jobs, release=release(), budget=LONG,
+                    launcher=launcher(), retries=args.retries,
                     observer=sha256(observer.read_bytes()).hexdigest(),
                     implementations={a: identity(p) for a, p in versions.items()})
     if args.languages or args.per_suite:
@@ -140,15 +187,18 @@ def main():
         language, suite, name = spec["id"].split("/")
 
         def sample(arm, out):
+            level = effort(thinking, arm)
             result = checkout(
                 versions[arm], _OBSERVER, str(observer), "--long", "--arms", "emend", "--jobs", "1",
                 "--tasks", name, "--suite", suite, "--language", language, "--split", spec["split"],
-                "--thinking", args.thinking, "--model", args.model, "--seed", str(args.seed), "--out", str(out),
+                "--thinking", level, "--model", args.model, "--seed", str(args.seed), "--out", str(out),
             )
             out.with_suffix(".log").write_text(result.stdout + result.stderr)
             row = json.loads((out / f"{name}-emend/result.json").read_bytes())
             if bool(result.returncode) != (row["status"] == "error"):
                 raise ValueError(f"Runner exit status mismatch at {out}")
+            if row["status"] != "error":
+                validate_meter(row, level)
             print(i, spec["id"], out.parent.name, arm, row["status"], row["verified"],
                   row.get("total_tokens"), row.get("seconds"), flush=True)
             return row
