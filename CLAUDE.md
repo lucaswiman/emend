@@ -317,7 +317,7 @@ constructors resolve to `constructor_methods` under `[trace]` in
 `type_oracle.py` provides `TypeOracle` (abstract) plus adapters:
 
 - `PyreflyAdapter` runs `pyrefly check --debug-info` and parses the JSON binding dump.
-- `PyrightAdapter` / `TyAdapter` use the language-server protocol (`pyright-langserver`, `ty lsp`).
+- `PyrightAdapter` / `TyAdapter` use the language-server protocol (`pyright-langserver`, `ty server`).
 - `TypeScriptAdapter` shells to a Node.js helper that drives the TS Compiler API in batch.
 - `RustAnalyzerAdapter` is LSP-based.
 - `create_type_oracle(engine="auto")` autodetects via config files (`pyrightconfig.json`, `ty.toml`, `pyrefly.toml`, `pyproject.toml [tool.X]`) and PATH.

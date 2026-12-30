@@ -431,7 +431,7 @@ parsed ``TypeDescriptor`` tree.
 Backends
 ~~~~~~~~
 
-Three backends are provided:
+Python has three backends.
 
 - **PyreflyAdapter** — shells out to ``pyrefly check --debug-info`` and parses the
   JSON binding dump.  This is the most comprehensive source of type information
@@ -443,10 +443,14 @@ Three backends are provided:
   Type strings are extracted from the hover markdown and parsed into ``TypeDescriptor``
   trees.  The LSP process is started once and reused across calls.
 
-- **TyAdapter** — same approach as PyrightAdapter but using ``ty lsp``.
+- **TyAdapter** — same approach as PyrightAdapter but using ``ty server``.
 
-All three cache results keyed on the MD5 of the file's content (``_FileTypeCache``,
-bounded at 256 entries with FIFO eviction) so unchanged files are not re-analyzed.
+TypeScript uses the compiler API via Node. Rust uses ``rust-analyzer`` via LSP.
+During crate loading the server can return an empty hover. The client retries
+after the server signals readiness.
+
+Cache keys account for the source snapshot, project settings and analyzer
+identity. Failed queries remain eligible for a fresh attempt.
 
 Type string parsing
 ~~~~~~~~~~~~~~~~~~~
