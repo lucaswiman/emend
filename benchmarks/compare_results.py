@@ -1,4 +1,4 @@
-"""Audit and summarize one cross-revision Luna study without sampling the model."""
+"""Audit and summarize Luna comparisons and editing probes without sampling the model."""
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -253,19 +253,60 @@ def load(path):
     return header, tasks, rows, excluded
 
 
+def _sessions(rows):
+    return (pair[arm]["session"] for pair in rows for arm in ARMS)
+
+
+def _unique(sessions):
+    seen = set()
+    for session in sessions:
+        if not session or session in seen:
+            raise ValueError("Missing or repeated Pi session across studies")
+        seen.add(session)
+    return len(seen)
+
+
 def session_count(studies):
     """Check for contamination across study directories, including superseded attempts."""
-    seen = set()
-    for _, _, active, excluded in studies:
-        for pair in active + excluded:
-            for arm in ARMS:
-                session = pair[arm]["session"]
-                if not session:
-                    continue
-                if session in seen:
-                    raise ValueError("Repeated Pi session across studies")
-                seen.add(session)
-    return len(seen)
+    return _unique(s for _, _, active, excluded in studies for s in _sessions(active + excluded))
+
+
+def _probe_summary(header, rows):
+    from benchmarks.mcp_examples import check_cases, settings
+    from emend.pi import DEFAULT_MODEL
+
+    if "plan" in header:
+        suite, thinking = settings(header)
+        misses = check_cases(rows, thinking, suite=suite)
+        result = dict(suite=suite, thinking=thinking, exact_edits=len(rows) - len(misses), misses=misses,
+                      calls=sum(len(row["calls"]) for row in rows))
+    else:
+        # Multi-file and proof probes record complete fixtures and action arguments.
+        if not rows or len(rows) != header["cases"] or digest(rows) != header["records_hash"]:
+            raise ValueError("Changed project probes")
+        for row in rows:
+            if row["model"] != DEFAULT_MODEL or row["status"] != "ok":
+                raise ValueError("Unexpected model or incomplete project probe")
+            validate_meter(row, "off")
+        result = dict(suite="projects", thinking="off", calls=sum(len(row["actions"]) for row in rows))
+    return dict(result, sessions=len(rows), total_tokens=sum(row["total_tokens"] for row in rows))
+
+
+def audit_directory(directory):
+    """Check all retained and superseded pairs and all separate project probes together."""
+    archives = {}
+    sessions = []
+    for path in sorted(directory.glob("*.jsonl.gz")):
+        header, _, active, excluded = load(path)
+        sessions.extend(_sessions(active + excluded))
+        archives[path.name] = dict(summarize(active), thinking=header["thinking"], excluded_pairs=len(excluded))
+    for path in sorted(directory.glob("*.jsonl")):
+        header, *rows = map(json.loads, path.read_bytes().splitlines())
+        archives[path.name] = _probe_summary(header, rows)
+        sessions.extend(row["session"] for row in rows)
+    if not archives:
+        raise ValueError(f"No archives found in {directory}")
+    return dict(unique_sessions=_unique(sessions), archives=archives)
 
 
 def report(header, tasks, rows, excluded):
@@ -316,13 +357,18 @@ def regrade(tasks, rows, jobs, environments):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=Path, help="Compressed JSON lines with one pair per line")
+    parser.add_argument("archive", type=Path, help="One paired archive or a directory of paired and probe archives")
     parser.add_argument("--export", type=Path, help="Create the archive from the raw study directory")
     parser.add_argument("--regrade", action="store_true", help="Run the isolated graders offline")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--disjoint-with", nargs="+", type=Path, default=[],
                         help="Check that no Pi session was reused across these archives")
     args = parser.parse_args()
+    if args.archive.is_dir():
+        if args.export or args.regrade or args.disjoint_with:
+            parser.error("Use a single paired archive with --export, --regrade or --disjoint-with")
+        print(json.dumps(audit_directory(args.archive), indent=2, sort_keys=True))
+        return
     if args.export:
         export(args.export, args.archive)
     header, tasks, rows, excluded = load(args.archive)

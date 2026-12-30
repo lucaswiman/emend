@@ -155,6 +155,32 @@ def test_reports_keep_retry_costs_and_check_session_isolation_across_studies():
         session_count([study, (header, tasks, [another], [])])
 
 
+def test_directory_audit_includes_probes_and_reports_real_model_misses(tmp_path):
+    import json
+    import shutil
+    from benchmarks.compare_results import audit_directory, load
+
+    with pytest.raises(ValueError, match="No archives"):
+        audit_directory(tmp_path)
+    archive = Path(__file__).resolve().parents[2] / "benchmarks/agent/results/mcp"
+    paired, probes, projects = "off-dev.jsonl.gz", "extensions-b274031.jsonl", "projects-06766bf.jsonl"
+    for name in (paired, probes, projects):
+        shutil.copyfile(archive / name, tmp_path / name)
+    result = audit_directory(tmp_path)
+    assert result["unique_sessions"] == 34 + 38 + 7
+    assert result["archives"][probes]["exact_edits"] == 36
+    assert result["archives"][projects]["sessions"] == 7
+    assert result["archives"][paired]["pairs"] == 17
+
+    # Copy a real gym session id into a different kind of archive.
+    path = tmp_path / probes
+    data = list(map(json.loads, path.read_text().splitlines()))
+    data[1]["session"] = load(tmp_path / paired)[2][0]["before"]["session"]
+    path.write_text("".join(json.dumps(row) + "\n" for row in data))
+    with pytest.raises(ValueError, match="session"):
+        audit_directory(tmp_path)
+
+
 def test_export_checks_fixture_hashes_and_preserves_only_public_actions(tmp_path):
     import json
     from benchmarks.agent.curriculum import select, release

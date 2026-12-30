@@ -75,15 +75,13 @@ python -m benchmarks.mcp_examples "$d/extensions-06766bf.jsonl"
 python -m benchmarks.mcp_examples "$d/extensions-off-d83840f.jsonl" --thinking off
 ```
 
-To verify session isolation across **all** paired archives, including training runs and superseded attempts, use Bash to pass each path once.
+To verify session isolation across **all** paired archives, training runs, superseded attempts, extension checks and multi-file probes, pass the directory. The report identifies missed edits separately from invalid measurements. A failed model attempt still counts toward usage.
 
 ```bash
-d=benchmarks/agent/results/mcp
-archives=("$d"/*.jsonl.gz)
-python -m benchmarks.compare_results "${archives[0]}" --disjoint-with "${archives[@]:1}"
+python -m benchmarks.compare_results benchmarks/agent/results/mcp
 ```
 
-The archive loader reconstructs the schedule, checks its digest, validates every pair including exclusions, and rejects duplicate sessions or mismatched provider levels and counts. Regrading runs the independent grader on the recorded submissions and checks that rejected proof candidates still fail. Use the full RL examples for strict comparisons of all recorded observations, including the initial state and budgets.
+The archive loader reconstructs each paired schedule, checks its digest, validates every pair including exclusions, and rejects duplicate sessions or mismatched provider levels and counts. It recalculates exact edits on the extension checks. For multi-file probes it verifies the recorded digest, session status and usage. The directory check does not run candidate programs or a compiler. Regrading one paired archive runs the independent grader on the recorded submissions and checks that rejected proof candidates still fail. Use the full RL examples for strict comparisons of all recorded observations, including the initial state and budgets.
 
 ## Rebuild and replay both sides
 

@@ -124,21 +124,40 @@ def run(case, thinking):
                                            "reasoning", "total_tokens", "status")})
 
 
-def audit(rows, thinking="low", *, suite="basic"):
+def check_cases(rows, thinking="low", *, suite="basic"):
+    """Validate the sessions separately from the model's success on each edit."""
     seen = set()
-    successes = 0
+    misses = []
     for case, row in zip(cases(suite), rows, strict=True):
         if ((row["scope"], row["name"]) != (case.scope, case.name)
                 or not row["session"] or row["session"] in seen):
             raise ValueError("Changed case order or missing or reused session")
         seen.add(row["session"])
         validate_meter(row, thinking)
-        if passed(case, row):
-            successes += 1
-        else:
-            print("Failed", case.scope, case.name)
+        if not passed(case, row):
+            misses.append((case.scope, case.name))
+    return misses
+
+
+def audit(rows, thinking="low", *, suite="basic"):
+    misses = check_cases(rows, thinking, suite=suite)
+    for scope, name in misses:
+        print("Failed", scope, name)
+    successes = len(rows) - len(misses)
     print(f"{suite} {thinking=}, {successes}/{len(rows)} exact edits, {sum(r['total_tokens'] for r in rows)} tokens")
     return successes == len(rows)
+
+
+def settings(header):
+    """Require the same prompt, contents and solution for every case in the suite."""
+    suite = header.get("suite", "basic")
+    thinking = header.get("thinking", "low")  # Original extension probes always sampled at low.
+    if suite not in SUITES or thinking not in THINKING:
+        raise ValueError("Unexpected editing suite or thinking setting")
+    plan = digest([asdict(c) for c in cases(suite)])
+    if header["model"] != DEFAULT_MODEL or header["plan"] != plan:
+        raise ValueError("Unexpected model or changed examples")
+    return suite, thinking
 
 
 def main():
@@ -161,14 +180,13 @@ def main():
                 print(case.scope, case.name, row["status"], passed(case, row), row["total_tokens"], flush=True)
                 print(json.dumps(row), file=stream, flush=True)
     header, *rows = map(json.loads, args.archive.read_bytes().splitlines())
-    suite = header.get("suite", "basic")
-    if suite not in SUITES or args.suite and args.suite != suite:
+    try:
+        suite, thinking = settings(header)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.suite and args.suite != suite:
         parser.error("Unexpected editing suite")
-    plan = digest([asdict(c) for c in cases(suite)])
-    if header["model"] != DEFAULT_MODEL or header["plan"] != plan:
-        parser.error("Unexpected model or changed examples")
-    thinking = header.get("thinking", "low")  # Original extension probes always sampled at low.
-    if thinking not in THINKING or args.thinking and args.thinking != thinking:
+    if args.thinking and args.thinking != thinking:
         parser.error("Unexpected thinking setting")
     return int(not audit(rows, thinking, suite=suite))
 
