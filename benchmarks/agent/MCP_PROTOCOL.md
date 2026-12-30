@@ -54,6 +54,10 @@ The complete `direct-low` results were available before planning `final-low`. Ru
 
 The report also separates programming tasks (`programs`) by public fixture type. `stdio` is whole-program submission and `file` is the remaining file editing tasks. Inspect both when comparing raw and assisted agents, since only the latter group of programming tasks exposes different tools in that comparison.
 
+### Interpreting tool activity
+
+The report includes `tools` (calls by name), `tool_errors` (responses marked as errors by Pi, including argument validation), `sessions_with_tool_errors` and `unanswered_calls` (no response recorded). A negative test or a rejected proof is ordinary feedback. The `rejected_proofs` count tracks the latter separately. A missing match or an edit that returns an explanation in normal text can also require a retry. These counts describe observable calls and protocol errors, not every unproductive action. They are diagnostics added after `direct-low`.
+
 ## Audit an archive
 
 From the repository root, use the [pinned build and toolchain](REPRODUCE.md). Summary, metering and session checks run without model access. Regrading needs the pinned compilers. Never run untrusted checkout code on the host.

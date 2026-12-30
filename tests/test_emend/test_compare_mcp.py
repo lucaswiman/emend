@@ -107,7 +107,16 @@ def test_savings_include_failed_episodes_and_distinguish_common_successes():
             for i, (a, b, va, vb) in enumerate([
                 (50, 40, True, True), (50, 30, True, False), (100, 30, False, True),
             ])]
+    rows[0]["after"]["actions"] = [
+        dict(name="signatures", error=True), dict(name="signatures", error=True),
+        dict(name="prove", error=False, rejected=True), dict(name="prove", error=False),
+    ]
+    rows[1]["after"]["actions"] = [dict(name="prove", error=None)]
     result = summarize(rows)
+    assert result["after"]["tools"] == {"signatures": 2, "prove": 3}
+    assert result["after"]["tool_errors"] == {"signatures": 2}
+    assert result["after"]["sessions_with_tool_errors"] == 1
+    assert result["after"]["unanswered_calls"] == result["after"]["rejected_proofs"] == 1
     assert result["before"]["total_tokens"] == 200 and result["after"]["total_tokens"] == 100
     assert result["before"]["solved"] == result["after"]["solved"] == 2
     assert result["wins"] == result["losses"] == result["both"] == 1

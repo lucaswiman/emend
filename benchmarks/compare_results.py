@@ -69,10 +69,16 @@ def summarize(rows):
     result = {"pairs": len(rows), "both": len(both)}
     for arm in ARMS:
         values = [p[arm] for p in rows]
+        actions = [action for v in values for action in v["actions"]]
         result[arm] = dict(
             solved=sum(v["verified"] for v in values),
             proof_stops=sum("proof_stop_requests" in v for v in values),
-            calls=sum(len(v["actions"]) for v in values),
+            calls=len(actions),
+            tools=dict(Counter(a["name"] for a in actions)),
+            tool_errors=dict(Counter(a["name"] for a in actions if a["error"])),
+            sessions_with_tool_errors=sum(any(a["error"] for a in v["actions"]) for v in values),
+            unanswered_calls=sum(a["error"] is None for a in actions),
+            rejected_proofs=sum(a.get("rejected", False) for a in actions),
             common_tokens=sum(p[arm]["total_tokens"] for p in both),
             statuses=dict(Counter(v["status"] for v in values)),
             **{k: sum(v[k] for v in values) for k in (*TOKENS, "turns", "total_tokens", "reasoning")},
