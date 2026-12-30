@@ -192,6 +192,70 @@ def checkpoints(tbe):
         yield dict(row, header="\n".join(sorted(imports)) + "\n\n" + context + "\n\n")
 
 
+# For independent practice use map fibres and embedding lemmas. Reserve the
+# first theorem from each of a separate set of modules for evaluation.
+# Entries give the last import, section context and theorem line numbers.
+PRACTICE = {
+    "DerivedImages": (10, [27, 31], [35]),
+    "ProperChoices": (10, [25, 29, 30], [34]),
+    "MapFibres": (9, [33, 37], [40, 50, 54, 59, 64, 69, 74]),
+    "SubspaceMaps": (11, [29, 33, 34],
+                     [37, 42, 48, 56, 63, 70, 76, 81, 88, 94, 100, 123, 136, 141, 149]),
+}
+STANDALONE = {
+    "AnnularExtension/Annulus": (11, [25], [30]),
+    "AvoidingTranslations": (9, [24], [30]),
+    "Banach/Operators/ClosedRangeEstimate": (10, [25, 26, 30, 31], [34]),
+    "Banach/Shrinking/CompactMin": (9, [23], [28]),
+    "CellLike/ShrinkExtension": (9, [22, 26, 30], [32]),
+    "FiniteComponentMaps": (9, [25, 29], [33]),
+    "FiniteNets": (9, [25, 29], [33]),
+    "FixedPointChart": (10, [25, 26, 30, 31, 32], [35]),
+    "FixedPointCrossing/Width": (11, [26, 30, 32], [35]),
+    "IncreasingIteration": (9, [25, 29], [33]),
+    "InfiniteCompositionTails": (9, [23, 27], [31]),
+    "LocalHomeomorphTransfers": (10, [24, 28], [31]),
+    "OpenClosedPatches": (10, [26, 30, 31], [34]),
+    "OpenSections": (9, [25, 29, 30], [33]),
+    "OrderTopologyNotMeagre": (10, [33, 37, 39], [42]),
+    "PlaneTopology/FrontierIntervals": (11, [27, 31], [34]),
+    "SigmaStabilityProper": (9, [20, 24, 25], [29]),
+    "SpectralSubspaces": (9, [24, 28], [32]),
+    "TotallyDisconnectedInterior": (9, [24, 28], [32]),
+    "QuotientCharts": (8, [23, 27], [30]),
+}
+
+
+def standalone(tbe, selection):
+    """Use emend's theorem spans. Never send the file prefix or previous proofs to the learner."""
+    from emend import emend_core
+    common = read_rows("tbe")[0]["header"].partition("\n\n")[0].splitlines()
+    for module, (last, context, starts) in selection.items():
+        path = f"lean/TopologyByExample/Theorems/{module}.lean"
+        raw = subprocess.check_output(["git", "-C", tbe, "show", f"{TBE_REV}:{path}"])
+        lines = ["", *raw.decode().split("\n")]
+        imports = {line.removeprefix("public ") for line in lines[8:last + 1] if line}
+        if not all(line.startswith("import Mathlib.") for line in imports):
+            raise ValueError(f"Unexpected dependency in {path}")
+        header = "\n".join(sorted(imports.union(common))) + "\n\n"
+        sites = {raw[:d["declaration"][0]].count(b"\n") + 1: d
+                 for d in emend_core.declaration_ranges(raw.decode(), "proof", "lean")
+                 if d["declaration"] and d["component"] and d["kind"] == "theorem"}
+        for start in starts:
+            site = sites[start]
+            name = site["path"][-1]
+            left, right = site["component"]
+            statement = raw[site["declaration"][0]:left].decode().rstrip()
+            proof = raw[left:right].decode()
+            prefix = "theorem " + name
+            if not statement.startswith((prefix + " ", prefix + "\n")) or not statement.endswith(":="):
+                raise ValueError(f"Unexpected declaration in {path} at line {start}")
+            level = 1 + sum(len(proof) > limit for limit in (50, 85, 120, 160))
+            yield dict(id=name, family=module, start=start, proof=proof, level=level,
+                       statement="theorem trial" + statement.removeprefix(prefix),
+                       header=header + "\n".join(lines[i] for i in context) + "\n\n")
+
+
 def validate_lean(row, index):
     """Require the exact component checker and a fresh Lean axiom audit."""
     import tempfile
@@ -258,7 +322,7 @@ def main():
     if args.dataset == "indices":
         build_indices(args.out)
     elif args.dataset == "verify":
-        rows = read_rows("workbook") + read_rows("tbe")
+        rows = [row for name in ("workbook", "tbe", "practice", "standalone") for row in read_rows(name)]
         with ThreadPoolExecutor(args.jobs) as pool:
             def verify(row):
                 index = "checkpoints" if "header" in row else "workbook"
@@ -271,6 +335,9 @@ def main():
         sources = {"oellm": code_rows, "exercism": exercism_rows, "workbook": workbook_rows,
                    "tbe": checkpoints}
         compare_snapshot(args.dataset, sources[args.dataset](args.directory), args.out)
+        if args.dataset == "tbe":
+            compare_snapshot("practice", standalone(args.directory, PRACTICE), args.out)
+            compare_snapshot("standalone", standalone(args.directory, STANDALONE), args.out)
 
 
 if __name__ == "__main__":

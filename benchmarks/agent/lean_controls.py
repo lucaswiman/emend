@@ -8,9 +8,11 @@ import tempfile
 
 from emend import emend_core
 from emend.languages.lean.premises import joint_plan
+from .curriculum import index_for
 from .isolate import write_sources
+from .public_data import read_rows
 from .run import grade, worker, LONG
-from .tasks import workbook
+from .tasks import public_lean, workbook
 
 
 def script(target, steps):
@@ -81,8 +83,13 @@ def validate(task, index, catalog, reference):
         return grade(task, "raw", task.files, proof, index)
 
     result = check(reference)
-    if not result["verified"] or result.get("warnings"):
+    if not result["verified"]:
         raise ValueError(f"Invalid reference {task.name}: {result}")
+    if task.suite in {"practice", "standalone", "checkpoints"}:
+        return dict(task=task.name, family=task.family, split=task.split, reference=True,
+                    exact=check("by exact?")["verified"], grind=check("by grind")["verified"])
+    if result.get("warnings"):
+        raise ValueError(f"Reference warnings for {task.name}: {result['warnings']}")
     goals = initial_goals(task, index)
     candidate, length = scripted_proof(goals, catalog)
     return dict(task=task.name, family=task.family, split=task.split,
@@ -93,21 +100,30 @@ def validate(task, index, catalog, reference):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--index", type=Path, required=True)
+    parser.add_argument("--index", type=Path)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--book", choices=["Topology", "Routes", "Transfers", "Bridges"], default="Routes")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--book", choices=["Topology", "Routes", "Transfers", "Bridges"], default="Routes")
+    source.add_argument("--suite", choices=["checkpoints", "practice", "standalone"])
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
-    catalog = [json.loads(line) for line in args.index.read_text().split("\n") if line]
-    raw = Path(__file__).with_name(args.book + ".lean").read_bytes()
-    proofs = {d["path"][-1]: raw[slice(*d["component"])].decode()
-              for d in emend_core.declaration_ranges(raw.decode(), "proof", "lean")}
+    if args.suite:
+        rows = read_rows("tbe" if args.suite == "checkpoints" else args.suite)
+        tasks = [public_lean(r, args.suite) for r in rows]
+        proofs = {r["id"]: r["proof"] for r in rows}
+    else:
+        tasks = list(workbook(args.book))
+        raw = Path(__file__).with_name(args.book + ".lean").read_bytes()
+        proofs = {d["path"][-1]: raw[slice(*d["component"])].decode()
+                  for d in emend_core.declaration_ranges(raw.decode(), "proof", "lean")}
+    index = args.index or index_for(tasks[0])
+    catalog = [json.loads(line) for line in index.read_text().split("\n") if line]
     with args.out.open("x") as dest, ThreadPoolExecutor(args.jobs) as pool:
-        futures = [pool.submit(validate, t, args.index, catalog, proofs[t.name]) for t in workbook(args.book)]
+        futures = [pool.submit(validate, t, index, catalog, proofs[t.name]) for t in tasks]
         for future in futures:
             row = future.result()
             print(json.dumps(row, ensure_ascii=False), file=dest, flush=True)
-            print(row["task"], row["infer"], row["exact"], row["script"], row["steps"], flush=True)
+            print({k: v for k, v in row.items() if k != "candidate"}, flush=True)
 
 
 if __name__ == "__main__":

@@ -21,14 +21,16 @@ def digest(obj):
 
 def index_for(task):
     if task.language == "lean":
-        return DATA / "signatures" / (task.suite + ".jsonl")
+        suite = "checkpoints" if task.suite in {"practice", "standalone"} else task.suite
+        return DATA / "signatures" / (suite + ".jsonl")
     return None
 
 
 @lru_cache(maxsize=1)
 def _all():
     records = [*TASKS, *workbook("Routes"), *workbook("Transfers"), *workbook("Bridges")]
-    for dataset, suite in (("tbe", "checkpoints"), ("workbook", "workbook")):
+    for dataset in ("tbe", "workbook", "practice", "standalone"):
+        suite = "checkpoints" if dataset == "tbe" else dataset
         records.extend(public_lean(row, suite) for row in read_rows(dataset))
     for language in SUFFIX:
         records.extend(programs(language))

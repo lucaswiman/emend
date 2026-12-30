@@ -2,9 +2,47 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from heapq import nsmallest
 import json
 from pathlib import Path
 import subprocess
+
+import msgspec
+
+
+def simple_name(name: str) -> bool:
+    """A qualified identifier suitable for the restricted #check interface."""
+    return len(name) < 200 and all(part.replace("'", "_").isidentifier() for part in name.split("."))
+
+
+def library_index(source: Path) -> dict[str, str]:
+    """Lazily index the names and type constants of transitively imported theorems."""
+    tool = Path(__file__).with_name("Premises.lean")
+    result = subprocess.run(["lean", "--run", str(tool), "--library"], input=source.read_bytes(),
+                            capture_output=True, timeout=75)
+    if result.returncode:
+        raise ValueError((result.stderr or result.stdout).decode(errors="replace")[-800:])
+    index = {}
+    for row in result.stdout.split(b"\n"):
+        if row:
+            name, constants = msgspec.json.decode(row)
+            if simple_name(name):
+                index[name] = " ".join([name, *constants]).casefold()
+    return index
+
+
+def search_library(index: dict[str, str], query: str, limit=6) -> list[str]:
+    """Prefer matches in a name, then short signatures mentioning the requested constants."""
+    words = query.casefold().split()
+    if not words or len(words) > 6 or len(query) > 200:
+        raise ValueError("Give one to six short name fragments")
+
+    def rank(name):
+        folded = name.casefold()
+        return (-sum(word in folded for word in words), len(index[name]), len(name), name)
+
+    hits = (name for name, text in index.items() if all(word in text for word in words))
+    return nsmallest(limit, hits, key=rank)
 
 
 def signatures(modules: list[str], *, lake: bool = True, cwd=None) -> list[dict]:

@@ -19,7 +19,6 @@ from .programs import SUFFIX
 DIR = Path(__file__).resolve().parent
 SHORT = {"timeout": 165, "max_output": 3000, "max_calls": 9, "attempts": 4}
 LONG = {"timeout": 900, "max_output": 12000, "max_calls": 40, "attempts": 16}
-MATHLIB_ONLY = {"checkpoints", "workbook", "bridges"}
 BASE = """You are the coding agent in a fresh private workspace. Work through the available tools.
 You have {max_calls} tool calls total. Submit your solution with the tools, not in chat.
 Read errors and correct failed submissions. When done, stop immediately with one sentence."""
@@ -64,15 +63,14 @@ def sha(data):
 
 
 def worker(folder, task, arm, mode, index, budget):
-    mathlib_only = task.suite in MATHLIB_ONLY
     cmd = offline(folder, task.language, writable=mode == "serve" and task.language != "lean",
-                  mathlib_only=mathlib_only)
+                  mathlib_only=task.mathlib_only)
     script = "worker.py" if task.language == "lean" else "program_worker.py"
     cmd.extend(["--ro-bind", str(DIR / script), "/worker.py"])
     if task.language == "lean":
         cmd.extend(["--ro-bind", str(index), "/signatures"])
     extra = [str(budget["attempts"])] if task.language == "lean" else []
-    if mathlib_only:
+    if task.mathlib_only:
         extra.append("inspect")
     return [*cmd, "--", "prlimit", "--cpu=125", "--fsize=67108864", "--", *python_command(),
             "/worker.py", mode, task.language, arm, *extra]
@@ -109,8 +107,14 @@ def system(task, budget):
         language += ROUTES
     if task.suite == "transfers":
         language += TRANSFERS
-    if task.suite in MATHLIB_ONLY:
+    if task.mathlib_only:
         language = PROOF
+        if task.suite in {"practice", "standalone"}:
+            language += """
+If a direct proof is apparent, try it now. Otherwise inspect goals if available.
+Use lookup for two short fragments together, e.g. "IsCompact image".
+Search by names of mathematical concepts. If a name is unknown, look it up
+before guessing a new spelling. When stuck prove a smaller intermediate fact."""
     elif task.suite == "rlvr":
         language = STDIO
     return (BASE + "\n" + language).format(**budget)

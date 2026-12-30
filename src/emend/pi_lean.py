@@ -17,8 +17,9 @@ from emend.project_config import LAKEFILES
 
 
 PROOF_PROMPT = """Fill the selected proof using the available Lean tools.
-Inspect goals first. Prefer imported results to re-proving them. Use lookup with
-short fragments if needed. Use have to establish intermediate typeclass instances.
+Inspect goals first. Prefer imported results to re-proving them. Use lookup to
+search imports by fragments of theorem names and constants in their types.
+Use have to establish intermediate typeclass instances.
 Check implicit arguments. Correct errors using the compiler feedback.
 Use ordinary proof terms only. No sorry, admit, native_decide, commands, IO or new axioms."""
 

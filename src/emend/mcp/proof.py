@@ -11,7 +11,9 @@ from mcp.types import ToolAnnotations
 
 from emend.cli_output import format_proof_state
 from emend.component_selector import parse_extended_selector
-from emend.languages.lean.premises import format_signatures, joint_plan, plan, relevant
+from emend.languages.lean.premises import (
+    format_signatures, joint_plan, library_index, plan, relevant, search_library, simple_name,
+)
 from emend.transform import initial_proof_state, verify_component_edit
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -51,9 +53,7 @@ def recommendations(state, catalog):
 
 def check_names(path: Path, names: list[str]) -> str:
     """Ask Lean for the types of known names outside the retrieval index."""
-    if not 1 <= len(names) <= 6 or not all(
-            len(name) < 200 and all(part.replace("'", "_").isidentifier() for part in name.split("."))
-            for name in names):
+    if not 1 <= len(names) <= 6 or not all(map(simple_name, names)):
         raise ValueError("Give one to six simple or qualified names, without expressions")
     source = path.read_text().rstrip() + "\n"
     line = source.count("\n")
@@ -82,13 +82,25 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=4, i
     app = MCPServer("emend")
     remaining = attempts
     state = None
+    imported = None
 
     @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def lookup(query: str) -> str:
-        """Find imported theorem types by case-insensitive substring. Separate required fragments with spaces."""
+        """Find theorems by name or type. Separate required fragments with spaces, e.g. "IsCompact image"."""
+        nonlocal imported
         words = query.casefold().split()
+        if not words:
+            return "Give a short name or a few concept names."
         matches = [d for d in catalog if all(w in (d["name"] + " " + d["type"]).casefold() for w in words)]
         matches.sort(key=lambda i: (query.casefold() not in i["name"].casefold(), len(i["type"])))
+        if inspect and assist and len(words) <= 6 and len(query) <= 200:
+            path = Path(selector.file_path)
+            if imported is None:
+                imported = library_index(path)
+            seen = {d["name"] for d in matches[:6]}
+            names = [s for s in search_library(imported, query) if s not in seen]
+            if names:
+                return "\n".join(filter(None, [format_signatures(matches[:6]), check_names(path, names)]))
         if not matches:
             return "No matching signature. Try a shorter name fragment."
         return f"{len(matches)} results, showing up to 12\n" + format_signatures(matches[:12])

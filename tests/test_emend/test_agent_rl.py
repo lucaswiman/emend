@@ -176,6 +176,32 @@ def test_bridges_to_topology_are_unhinted_mathlib_training_tasks():
         assert task.files["Task.lean"].endswith(":= by sorry\n")
 
 
+def test_real_topology_proofs_use_disjoint_modules_and_no_compiled_project():
+    from benchmarks.agent.curriculum import select, index_for
+    from benchmarks.agent.public_data import read_rows
+
+    used = set()
+    for suite, name, n in [("practice", "practice", 24), ("standalone", "standalone", 20),
+                           ("checkpoints", "tbe", 12)]:
+        split = "train" if suite == "practice" else "test"
+        tasks = select(suite=suite, split=split)
+        rows = {r["id"]: r for r in read_rows(name)}
+        assert len(tasks) == len(rows) == n
+        modules = {t.family for t in tasks}
+        assert modules.isdisjoint(used)
+        used.update(modules)
+        for t in tasks:
+            assert t.mathlib_only
+            assert index_for(t).name == "checkpoints.jsonl"
+            row = rows[t.name]
+            source = t.files["Task.lean"]
+            assert "TopologyByExample" not in source
+            assert source.count("theorem ") == 1 and "theorem trial" in source
+            assert source.endswith(":= by sorry\n")
+            assert t.name not in t.prompt and row["proof"] not in t.prompt
+    assert not select(suite="transfers", split="test")[0].mathlib_only
+
+
 def test_rebuild_checks_byte_identity_and_leaves_snapshot_unchanged(tmp_path):
     from benchmarks.agent.public_data import compare_snapshot, read_rows
 

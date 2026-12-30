@@ -59,7 +59,7 @@ def _runtime(language, project):
 
 
 def runtime(task):
-    return _runtime(task.language, task.suite in {"topology", "routes", "transfers"}).copy()
+    return _runtime(task.language, not task.mathlib_only).copy()
 
 
 def write_sources(directory, files):

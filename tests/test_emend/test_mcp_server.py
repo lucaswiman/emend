@@ -361,6 +361,35 @@ def test_proof_inspection_only_returns_requested_identifiers(tmp_path, monkeypat
     assert "sorry" not in reply and "Nat.zero : Nat" in reply and "Unknown identifier" in reply
 
 
+def test_library_is_lazily_indexed_and_validates_compiler_names(tmp_path, monkeypatch):
+    from emend.mcp import proof
+    path = tmp_path / "Test.lean"
+    path.write_text("theorem trial : True := by sorry\n")
+    calls = []
+
+    def compiler(command, *, input, **kwargs):
+        calls.append(command)
+        assert command[-1] == "--library" and input == path.read_bytes()
+        rows = [("Set.push", ["Injective", "Set.image"]), ("Foo.injective_image", ["Embedding"]),
+                ("Foo.injective_image\n#eval 0", []), ("Baz.image", [])]
+        return subprocess.CompletedProcess(command, 0, stdout=b"\n".join(json.dumps(r).encode() for r in rows))
+
+    monkeypatch.setattr(subprocess, "run", compiler)
+    monkeypatch.setattr(proof, "check_names", lambda p, names: " ".join(names))
+
+    def tools(assist):
+        app = proof.proof_server(f"{path}::trial[proof]", [], assist=assist, inspect=True)
+        return {t.name: t.fn for t in app._tool_manager.list_tools()}
+
+    assert "No matching" in tools(False)["lookup"]("Injective image")
+    lookup = tools(True)["lookup"]
+    assert "short name" in lookup("")
+    assert not calls
+    assert lookup("Injective image") == "Foo.injective_image Set.push"
+    assert "No matching" in lookup("unrelated")
+    assert len(calls) == 1
+
+
 def test_transform_edit_apply(tmp_path):
     p = tmp_path / "example.py"
     p.write_text("def greet(name: str) -> str:\n    return f'Hello, {name}'\n")

@@ -92,7 +92,8 @@ private def signature (c : ConstantInfo) : MetaM Json := do
 
 def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)
-  let modules ← if args == ["--stdin"] then do
+  let library := args == ["--library"]
+  let modules ← if library || args == ["--stdin"] then do
     let source ← (← IO.getStdin).readToEnd
     let (header, _, messages) ← Parser.parseHeader (Parser.mkInputContext source "<task>")
     if messages.hasErrors then throw <| IO.userError "Invalid Lean import header"
@@ -101,11 +102,16 @@ def main (args : List String) : IO Unit := do
   if modules.isEmpty then return
   let env ← importModules (modules.map fun m => { module := m }) {}
   let run : MetaM Unit := do
-    for m in modules do
+    for m in (if library then env.allImportedModuleNames else modules) do
       let some idx := env.getModuleIdx? m | throwError "missing {m}"
       for name in env.header.moduleData[idx.toNat]!.constNames do
         if name.isInternal || name.isInternalDetail || isPrivateName name then continue
         let some c := env.find? name | continue
         unless c.isTheorem do continue
-        IO.println (← signature c).compress
+        if library then
+          -- Search the entire import closure by the constants in the type.
+          -- Inspect no proof terms. Only the shortlisted types need printing.
+          IO.println (toJson (name.toString, c.type.getUsedConstants.map Name.toString)).compress
+        else
+          IO.println (← signature c).compress
   let _ ← run.run'.toIO { fileName := "<premises>", fileMap := default } { env }

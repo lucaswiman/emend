@@ -5,10 +5,16 @@ agent workspace. References are for positive controls. Hidden examples are
 for grading. Public tasks can be in a model's pretraining data.
 
 * [Topology by Example](https://github.com/DRMacIver/topology-by-example/tree/de360b1492ced1ef4763ee28d87023365a06d488/lean/TopologyByExample/Theorems)
-  by David R. MacIver, copyright 2026, Apache 2.0. `tbe.jsonl` contains
-  12 modified excerpts. The family is the module name, start is the
-  upstream line and id is the original theorem. We combined imports,
+  by David R. MacIver, copyright 2026, Apache 2.0. The excerpt from
+  `OrderTopologyNotMeagre` is by Deklan Webster, copyright 2026, Apache 2.0.
+  `tbe.jsonl` contains 12 original stress-test checkpoints. `practice.jsonl`
+  adds 24 training proofs, and `standalone.jsonl` takes a single theorem
+  from each of 20 other modules. The family is the module path, start is
+  the upstream line and id is the original theorem. We combined imports,
   retained local variables, renamed the target and separated its proof.
+  All three use the same 18-module signature index. The last two also
+  import the original exercise's Mathlib prerequisites. Their difficulty
+  levels approximate proof length, before any model trials.
 * [Lean Workbook](https://huggingface.co/datasets/internlm/Lean-Workbook/tree/2e066e310b2c6d2c27616927ae131f82901c8f1c)
   from InternLM, Apache 2.0. We selected 120 distinct algebra statements
   from the workbook split, renamed each target, changed the import block,
