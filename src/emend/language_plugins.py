@@ -251,8 +251,6 @@ class EditCandidate:
     # UTF-8 byte range of the replacement in the proposed source.
     start: int
     end: int
-    # Request extra compiler context for explaining a rejected candidate.
-    explain: bool = False
 
 
 @dataclass(frozen=True)

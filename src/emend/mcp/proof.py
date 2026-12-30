@@ -14,8 +14,7 @@ from emend.component_selector import parse_extended_selector
 from emend.language_plugins import VerificationError
 from emend.languages.lean.verification import lean_command
 from emend.languages.lean.premises import (
-    format_signatures, joint_plan, library_index, nearby_names, plan, related_names, relevant,
-    search_library, simple_name,
+    format_signatures, joint_plan, library_index, plan, relevant, search_library, simple_name,
 )
 from emend.mcp.dispatch import EmendServer
 from emend.transform import initial_proof_state, verify_component_edit
@@ -25,9 +24,9 @@ MAX_NAMES = 8
 MAX_RESULTS = 6
 
 
-def opening_state(selector, *, explain=False):
+def opening_state(selector):
     """Use the outer conjuncts printed by Lean, preserving the common context."""
-    state = initial_proof_state(selector, explain=explain)
+    state = initial_proof_state(selector)
     if len(state["goals"]) == 1 and "conjuncts" in state["goals"][0]:
         goal = state["goals"][0].copy()
         parts = goal.pop("conjuncts")
@@ -37,7 +36,7 @@ def opening_state(selector, *, explain=False):
     return state
 
 
-def recommendations(state, catalog, *, library=None):
+def recommendations(state, catalog):
     goals = state["goals"]
     context = format_proof_state(state, compact=True)
     if preview := state.get("preview"):
@@ -59,13 +58,6 @@ def recommendations(state, catalog, *, library=None):
             suggestions = format_signatures(path)
         return (context + f"\nCandidate chain for {scope} in premise order. "
                 "Check all arguments with Lean.\n" + suggestions)
-    if focus := goals[0].get("focus"):
-        if focus["definitions"]:
-            context += "\nDefinitions and fields:\n" + "\n".join(focus["definitions"])
-        if library and (focus["target"] or focus["context"]):
-            names = related_names(library(), focus, MAX_RESULTS)
-            if names:
-                return context + "\nRelated names (use signatures for types):\n" + ", ".join(names)
     alternatives = relevant(catalog, goals, limit=3)
     if not alternatives:
         return context
@@ -125,23 +117,6 @@ def _diagnostics(report, proof, *, shown, state):
     return message
 
 
-def _repair_hint(diagnostics, library):
-    """Use compiler diagnostics, never a guess about the submitted source."""
-    message = next((d["message"] for d in diagnostics if d["severity"] == "error"), "")
-    if message.startswith("No goals to be solved"):
-        return "Remove the extra tactic at this location and resubmit with prove."
-    if message.startswith("Invalid field `"):
-        # Lean gives the missing qualified name after the field itself.
-        message = message.partition("The environment does not contain ")[2]
-    elif not message.startswith(("Unknown identifier `", "Unknown constant `")):
-        return ""
-    name = message.partition("`")[2].partition("`")[0]
-    if len(name) < 4 or not simple_name(name):
-        return ""
-    names = nearby_names(library(), name)
-    return ("Check these names with signatures: " + ", ".join(names)) if names else ""
-
-
 def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False):
     """All proposals are in-memory. The controller decides what to publish."""
     selector = parse_extended_selector(target)
@@ -149,27 +124,15 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
     remaining = attempts
     state = None
     imported = None
-    tried_import = False
     shown = set()
 
     declarations = {item["name"]: item for item in catalog}
     local_index = {name: (name + " " + item["type"]).casefold() for name, item in declarations.items()}
 
-    def library(*, explicit=False):
-        # A failed import can cost 40 seconds. Only explicit lookup retries it.
-        nonlocal imported, tried_import
-        if imported is None and (explicit or not tried_import):
-            tried_import = True
-            try:
-                imported = library_index(Path(selector.file_path))
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                if explicit:
-                    raise
-        return imported or {}
-
     @app.action(read_only=True)
     def lookup(query: str) -> str:
         """Find theorems by name or type. Use 1–3 fragments, e.g. "IsCompact image"."""
+        nonlocal imported
         query = query.strip()
         if query in declarations:
             return format_signatures([declarations[query]])
@@ -182,11 +145,13 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
         if inspect and assist:
             path = Path(selector.file_path)
             try:
-                candidates, coverage = search_library(library(explicit=True), words, MAX_RESULTS)
+                if imported is None:
+                    imported = library_index(path)
+                candidates, coverage = search_library(imported, words, MAX_RESULTS)
                 best = max(score, coverage)
                 if 0 < best < len(words):
-                    nearest = (candidates if coverage == best else []) + (local if score == best else [])
-                    names = ", ".join(list(dict.fromkeys(nearest))[:MAX_RESULTS])
+                    nearest = (local if score == best else []) + (candidates if coverage == best else [])
+                    names = ", ".join(list(dict.fromkeys(nearest))[:3])
                     return f"Closest names ({best}/{len(words)} terms). Use signatures for types.\n{names}"
                 if candidates and coverage >= score:
                     # Reserve at least half the slots for equally relevant local hits.
@@ -223,9 +188,9 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
             """Get full hypotheses, goals and suggested lemmas, initially or after a failed proof."""
             nonlocal state
             if state is None:
-                state = opening_state(selector, explain=inspect)
+                state = opening_state(selector)
             shown.update(line for g in state["goals"] for line in hypothesis_lines(g))
-            return recommendations(state, catalog, library=library if inspect else None)
+            return recommendations(state, catalog)
 
     @app.action()
     def prove(proof: str) -> str:
@@ -239,7 +204,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
         rejected = f"Rejected. {remaining} attempt{'s' if remaining != 1 else ''} left."
         state = None
         try:
-            report = verify_component_edit(selector, proof, timeout=45, explain=assist and inspect)
+            report = verify_component_edit(selector, proof, timeout=45)
         except VerificationError as error:
             if not isinstance(error.__cause__, subprocess.TimeoutExpired):
                 raise
@@ -256,8 +221,6 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
             goal = "⊢ " + state["goals"][0]["goal"]
             if goal not in feedback:
                 feedback += "\n" + (goal if len(goal) <= 400 else goal[:399] + "…")
-        if remaining and assist and inspect and (hint := _repair_hint(report.diagnostics, library)):
-            feedback += "\n" + hint
         return f"{rejected}\n{feedback}"
 
     return app

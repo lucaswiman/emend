@@ -1334,7 +1334,7 @@ def test_paired_goal_retrieval_uses_lean_and_shares_common_premises(monkeypatch)
                     goals=[dict(goal=g, hypotheses=context) for g in goals])
     original = state("B X ∧ C X")
     original["goals"][0]["conjuncts"] = ["B X", "C X"]
-    monkeypatch.setattr(proof, "initial_proof_state", lambda sel, **kw: original)
+    monkeypatch.setattr(proof, "initial_proof_state", lambda sel: original)
     monkeypatch.setattr(proof, "verify_component_edit", lambda *a: pytest.fail("extra compiler call"))
     split = proof.opening_state(None)
     assert [g["case"] for g in split["goals"]] == ["left", "right"]
@@ -1423,122 +1423,6 @@ def test_lookup_distinguishes_overlapping_concepts_and_offers_partial_hits(monke
     assert lookup("image preimage") == lookup("preimage image") == "second"
     partial = lookup("unusual absent")
     assert "1/2" in partial and "third" in partial and "signatures" in partial
-
-
-def test_explained_goals_show_predicates_and_reuse_the_import_index(monkeypatch):
-    from emend.mcp import proof
-
-    focus = dict(target=["T.Closed", "T.Special"], context=["T.Open"],
-                 definitions=["Special s := Open s ∧ Closed s", "Open fields: witness"])
-    goal = dict(goal="Special s", hypotheses={"h": "Open s"}, focus=focus)
-    state = dict(phase="initial", goals=[goal])
-    def inspect_goal(selector, *, explain):
-        assert explain
-        return state
-
-    monkeypatch.setattr(proof, "initial_proof_state", inspect_goal)
-    library = {"unrelated": "unrelated t.specialcase", "direct": "direct t.open t.special",
-               "other": "other t.closed"}
-    index = Mock(return_value=library)
-    monkeypatch.setattr(proof, "library_index", index)
-    monkeypatch.setattr(proof, "check_names", lambda p, names: " ".join(names))
-    app = proof.proof_server("Task.lean::trial[proof]", [], inspect=True)
-    tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
-    text = tools["goals"]()
-    assert "Special s := Open s ∧ Closed s" in text and "Open fields: witness" in text
-    assert "direct" in text and "unrelated" not in text
-    assert tools["goals"]() == text
-    assert tools["lookup"]("direct") == "direct"
-    index.assert_called_once()
-
-    delayed = Mock(side_effect=[subprocess.TimeoutExpired("lean", 40), library])
-    monkeypatch.setattr(proof, "library_index", delayed)
-    app = proof.proof_server("Task.lean::trial[proof]", [], inspect=True)
-    retry = {t.name: t.fn for t in app._tool_manager.list_tools()}
-    for _ in range(2):
-        text = retry["goals"]()
-        assert "Special s := Open" in text and "direct" not in text
-    delayed.assert_called_once()
-    assert retry["lookup"]("direct") == "direct"
-    assert "direct" in retry["goals"]()
-    assert delayed.call_count == 2
-
-
-def test_goal_names_also_cover_non_predicate_constants(monkeypatch):
-    from emend.mcp import proof
-
-    focus = dict(target=["Eq", "T.map"], context=[], definitions=[])
-    goal = dict(goal="T.map s = s", hypotheses={}, focus=focus)
-    monkeypatch.setattr(proof, "initial_proof_state", lambda *a, **kw: dict(phase="initial", goals=[goal]))
-    library = {f"eq_{i}": f"eq_{i} eq" for i in range(128)}
-    library["map_id"] = "map_id eq t.map"
-    monkeypatch.setattr(proof, "library_index", lambda path: library)
-    app = proof.proof_server("Task.lean::trial[proof]", [], inspect=True)
-    text = app._tool_manager.get_tool("goals").fn()
-    assert "map_id" in text and "eq_0" not in text and "Definitions" not in text
-
-
-def test_related_names_connect_hypotheses_to_target_before_filling_remaining_slots():
-    from emend.languages.lean.premises import related_names
-
-    index = {f"generic_{i}": f"generic_{i} eq" for i in range(350)}
-    index.update({f"short_{i}": f"short_{i} t.closed" for i in range(7)})
-    index["map_closed"] = "map_closed t.map t.closed t.a t.b t.c t.d"
-    index["map_image"] = "map_image t.map t.image t.a t.b t.c t.d"
-    focus = dict(target=["T.Closed", "T.Image"], context=["T.Map"])
-    for catalog in (index, dict(reversed(index.items()))):
-        names = related_names(catalog, focus, 4)
-        assert set(names[:2]) == {"map_closed", "map_image"}
-        assert names[2:] == ["short_0", "short_1"]
-    index.update({f"near_{i}": f"near_{i} t.map t.closed" for i in range(3)})
-    index.update({f"image_{i}": f"image_{i} t.image t.x t.y" for i in range(10)})
-    assert "map_image" in related_names(index, focus, 2)
-
-
-@pytest.mark.parametrize(("message", "expected"), [
-    ("No goals to be solved", "Remove the extra tactic"),
-    ("Unknown identifier `isClosed_preimage`", "IsClosed.preimage"),
-    ("Invalid field `image_closure_eq`: The environment does not contain "
-     "`Space.Embedding.image_closure_eq`, so it is not possible to project the field",
-     "Space.Embedding.closure_image_eq"),
-])
-def test_lean_repair_hints_leave_the_current_attempt_rejected(monkeypatch, message, expected):
-    from types import SimpleNamespace
-    from emend.mcp import proof
-
-    diag = dict(severity="error", line=4, column=2, message=message)
-    report = SimpleNamespace(verified=False, details={}, diagnostics=[diag])
-    monkeypatch.setattr(proof, "verify_component_edit", lambda *a, **kw: report)
-    names = ["IsClosed.preimage", "Space.Embedding.closure_image_eq", "T.unrelated"]
-    index = Mock(return_value={name: name.casefold() for name in names})
-    monkeypatch.setattr(proof, "library_index", index)
-    for assist in (False, True):
-        app = proof.proof_server("Task.lean::trial[proof]", [], assist=assist, attempts=2, inspect=True)
-        prove = app._tool_manager.get_tool("prove").fn
-        text = prove("by rfl\n  done")
-        assert text.startswith("Rejected. 1 attempt left.") and message in text
-        assert (expected in text) == assist and "T.unrelated" not in text
-        assert prove("by rfl").startswith("Rejected. 0 attempts left.")
-        assert prove("by rfl") == "No submissions remaining."
-    assert index.call_count == (0 if message == "No goals to be solved" else 1)
-
-
-def test_repair_hints_do_not_guess_locals_or_mask_import_failures(monkeypatch):
-    from types import SimpleNamespace
-    from emend.mcp import proof
-
-    diag = dict(severity="error", line=3, column=0, message="Unknown identifier `h`")
-    report = SimpleNamespace(verified=False, details={}, diagnostics=[diag])
-    monkeypatch.setattr(proof, "verify_component_edit", lambda *a, **kw: report)
-    index = Mock(side_effect=subprocess.TimeoutExpired("lean", 40))
-    monkeypatch.setattr(proof, "library_index", index)
-    app = proof.proof_server("Task.lean::trial[proof]", [], attempts=3, inspect=True)
-    prove = app._tool_manager.get_tool("prove").fn
-    assert "Unknown identifier `h`" in prove("by exact h")
-    index.assert_not_called()
-    diag["message"] = "Unknown identifier `type_isClosed`"
-    assert diag["message"] in prove("by exact type_isClosed")
-    index.assert_called_once()
 
 
 def test_rejected_proof_keeps_full_context_on_demand(tmp_path, monkeypatch):

@@ -83,7 +83,7 @@ You have {max_calls} tool calls including up to {attempts} proof submissions."""
 REPAIR = REWRITE_GUIDE + """
 The full source is below. Use read only after a change. For local changes edit
 unique text or write the file. Keep signatures. Fix failing public tests before stopping."""
-# Preserve the prompt bytes of proof-pilot and feedback-train.
+# Preserve the exact prompts of the three completion pilots for export.
 GUIDED = """Fill just the selected Lean proof. If a direct proof is apparent, try it now.
 Otherwise use goals if available. Read definitions and work backward from the target.
 Use signatures to check several exact names at once. Use lookup for two concepts
@@ -93,7 +93,17 @@ worked. Use have for intermediate facts. Repair the first error. If stuck, chang
 strategy instead of guessing new spellings. Try simp_all or grind on small goals.
 For polynomial goals try ring, or nlinarith with sign facts such as sq_nonneg x.
 Use ordinary proofs only. No sorry, admit, native_decide, commands, IO or new axioms."""
-PRESENTATION = "predicate"
+PREDICATE = """Fill just the selected Lean proof. Try a short direct proof if clear.
+Before a long proof check for contradictory hypotheses, coercions and the
+inferred types of division and exponents. Try simp_all or grind on small goals.
+Use goals if available. Work backward from the target through definitions.
+Use lookup for two concepts together. Check several names at once with
+signatures. Match the direction and hypotheses before applying a lemma.
+Use refine with ?_ for partial progress and have for intermediate facts.
+Keep working steps. Repair the first error. If stuck, change strategy.
+For polynomial goals try ring or nlinarith with sign facts such as sq_nonneg x.
+Use ordinary proofs only. No sorry, admit, native_decide, commands, IO or new axioms."""
+PRESENTATION = "repair"
 
 
 def sha(data):
@@ -155,8 +165,8 @@ def system(task, budget, *, presentation=PRESENTATION, gym=False):
         presentation = "direct"
     if presentation in {"guided", "predicate"}:
         if task.mathlib_only:
-            default = GUIDED if presentation == "guided" else None
-            prompt = proof_instructions(budget["max_calls"], budget["attempts"], default)
+            guide = GUIDED if presentation == "guided" else PREDICATE
+            prompt = proof_instructions(budget["max_calls"], budget["attempts"], guide)
             return prompt + ("\n" + ending if gym else "")
         presentation = "repair"
     base = BASE

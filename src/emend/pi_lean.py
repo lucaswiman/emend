@@ -16,16 +16,12 @@ from emend.pi_sandbox import compiler_box, connection, python_command
 from emend.project_config import LAKEFILES
 
 
-PROOF_PROMPT = """Fill just the selected Lean proof. Try a short direct proof if clear.
-Before a long proof check for contradictory hypotheses, coercions and the
-inferred types of division and exponents. Try simp_all or grind on small goals.
-Use goals if available. Work backward from the target through definitions.
-Use lookup for two concepts together. Check several names at once with
-signatures. Match the direction and hypotheses before applying a lemma.
-Use refine with ?_ for partial progress and have for intermediate facts.
-Keep working steps. Repair the first error. If stuck, change strategy.
-For polynomial goals try ring or nlinarith with sign facts such as sq_nonneg x.
-Use ordinary proofs only. No sorry, admit, native_decide, commands, IO or new axioms."""
+PROOF_PROMPT = """Fill the selected proof using the available Lean tools.
+Inspect goals first. Prefer imported results to re-proving them. Use lookup to
+search imports by fragments of theorem names and constants in their types.
+Use have to establish intermediate typeclass instances.
+Check implicit arguments. Correct errors using the compiler feedback.
+Use ordinary proof terms only. No sorry, admit, native_decide, commands, IO or new axioms."""
 
 
 def proof_instructions(max_calls: int, attempts: int, prompt: str | None = None) -> str:

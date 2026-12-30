@@ -612,7 +612,7 @@ def test_rewrite_prompt_preserves_previous_studies_and_whole_program_guidance():
         assert system(program, LONG) == system(program, LONG, presentation="direct")
 
 
-def test_proof_guidance_is_shared_by_pi_and_the_gym_without_changing_old_prompts():
+def test_original_proof_policy_and_pilot_prompts_remain_reproducible():
     from benchmarks.agent.curriculum import select
     from benchmarks.agent.run import LONG, sha, system
     from emend.pi_lean import proof_instructions
@@ -625,17 +625,12 @@ def test_proof_guidance_is_shared_by_pi_and_the_gym_without_changing_old_prompts
     assert "If a direct proof is apparent" in original
     assert system(example, LONG, presentation="repair") == original
     assert sha(system(example, LONG, presentation="guided")) == "559a590032f4c4c2edc06629ffc680aaeccc86db29fba73d889ac3bee05d07d8"
-    for text in [system(example, LONG), system(example, LONG, gym=True), proof_instructions(40, 16)]:
-        assert "contradict" in text and "coercions" in text
-        for phrase in ("goals", "signatures", "refine", "lookup", "entire proof", "VERIFIED",
-                       "sorry", "native_decide", "40", "16"):
-            assert phrase in text
-    for suite in ("checkpoints", "standalone"):
-        hard = select(suite=suite, split="test")[0]
-        assert system(hard, LONG) == system(example, LONG)
-    algebra = select(suite="workbook", split="train")[0]
-    assert "nlinarith" in system(algebra, LONG)
-    assert system(algebra, LONG, presentation="repair") == system(algebra, LONG, presentation="direct")
+    pilot = system(example, LONG, presentation="predicate")
+    assert sha(pilot) == "69d1fa4b2dab63674d4000b0f4550b2d97cd1d1fb77ec193b79cfd26015582e7"
+    for split in ("train", "dev", "test", "challenge"):
+        for task in select(language="lean", split=split):
+            for gym in (False, True):
+                assert system(task, LONG, gym=gym) == system(task, LONG, presentation="direct", gym=gym)
     assert len(prompt) < len(original)
     for phrase in ("40 tool calls", "16 proof submissions", "prove", "VERIFIED", "sorry", "native_decide"):
         assert phrase in prompt

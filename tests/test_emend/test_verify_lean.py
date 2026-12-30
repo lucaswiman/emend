@@ -29,10 +29,10 @@ def run_set(path, value, *args, symbol="Demo.eq₁[proof]"):
 
 
 def test_premise_search_respects_implicit_init_and_explicit_prelude(demo, lean):
-    from emend.languages.lean.premises import library_index, nearby_names
+    from emend.languages.lean.premises import library_index
 
     index = library_index(demo)
-    assert nearby_names(index, "Nat.comm_add")[0] == "Nat.add_comm"
+    assert "Nat.add_comm" in index
     demo.write_text("prelude\n")
     assert library_index(demo) == {}
 
@@ -311,62 +311,6 @@ def test_verifier_failure_shows_compiler_output_despite_toolchain_warning():
 
     with pytest.raises(VerificationError, match="compile failure"):
         _result(1, b"compile failure", b"unrelated warning", "Task.lean")
-
-
-def test_explained_goal_uses_declaration_types_and_keeps_proofs_masked(demo, lean):
-    from emend.transform import initial_proof_state, verify_component_edit
-
-    demo.write_text("""def Unchanged (n : Nat) : Prop := n + 0 = n
-structure Accepted (n : Nat) : Prop where
-  ok : Unchanged n
-structure Certified (n : Nat) : Prop extends Accepted n where
-  nonnegative : 0 ≤ n
-theorem trial (n : Nat) (h : Certified n) : Unchanged n := by exact h.ok
-""")
-    target = parse_extended_selector(f"{demo}::trial[proof]")
-    plain = initial_proof_state(target)
-    assert "focus" not in plain["goals"][0]
-    explained = initial_proof_state(target, explain=True)
-    focus = explained["goals"][0].pop("focus")
-    assert plain == explained
-    assert "Unchanged" in focus["target"] and {"Accepted", "Certified"} <= set(focus["context"])
-    assert any("n + 0 = n" in item for item in focus["definitions"])
-    assert any("Accepted" in item and "ok" in item for item in focus["definitions"])
-    assert "h.ok" not in str(focus)
-    attempt = verify_component_edit(target, "by skip", explain=True)
-    assert not attempt.verified
-    assert attempt.details["proof_state"]["goals"][0]["focus"] == focus
-
-
-def test_explained_goal_uses_one_definition_layer_without_bare_type_matches(demo, lean):
-    from emend.transform import initial_proof_state
-
-    demo.write_text("""def Original (n : Nat) : Prop := n = 0
-def Alias (n : Nat) : Prop := Original n
-def Wrapped (n : Nat) : Prop := Alias n
-theorem trial (n : Nat) (h : Alias n) : Wrapped n := by exact h
-""")
-    target = parse_extended_selector(f"{demo}::trial[proof]")
-    focus = initial_proof_state(target, explain=True)["goals"][0]["focus"]
-    assert {"Wrapped", "Alias"} <= set(focus["target"])
-    assert {"Alias", "Original"} <= set(focus["context"])
-    assert "Original" not in focus["target"]
-    assert "Nat" not in focus["target"] + focus["context"]
-
-
-def test_explanations_omit_definitions_with_inline_proof_values(demo, lean):
-    from emend.transform import initial_proof_state
-
-    demo.write_text("""def Flag : Prop := let witness : True := True.intro; witness = witness
-def EvenZero (n : Nat) : Prop := n + 0 = n
-theorem trial (n : Nat) (h : Flag) : EvenZero n := by simp [EvenZero]
-""")
-    target = parse_extended_selector(f"{demo}::trial[proof]")
-    focus = initial_proof_state(target, explain=True)["goals"][0]["focus"]
-    assert "Flag" in focus["context"]
-    assert "True.intro" not in str(focus)
-    assert any("EvenZero" in s for s in focus["definitions"])
-    assert all("witness" not in s and "True.intro" not in s for s in focus["definitions"])
 
 
 def test_initial_state_exposes_only_outer_conjuncts_in_the_local_context(demo, lean):
