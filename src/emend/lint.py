@@ -13,7 +13,9 @@ from emend.checks.rule_model import CompiledRuleDocument
 
 logger = logging.getLogger(__name__)
 
-from emend.transform import find_pattern, replace_pattern, extract_pattern_literals
+from emend.transform import find_pattern, extract_pattern_literals
+from emend.transform.patterns import rewrite_matches
+from emend.edit_session import EditSession, normalize_newlines, write_source
 from emend.checks.rules_config import (
     DeadCodeConfig,
     compiled_duplicate_to_config,
@@ -128,7 +130,7 @@ def run_lint(
 
     # Split pattern rules into find-only and fix rules
     find_only_rules = [r for r in pattern_rules if not (fix and r.replace)]
-    fix_rules = [r for r in pattern_rules if fix and r.replace]
+    fix_rules = [(r, r.replace) for r in pattern_rules if fix and r.replace]
 
     violations = []
 
@@ -326,74 +328,6 @@ def run_lint(
         if fp in files_needing_processing:
             violations.extend(_process_file_fallback(fp))
 
-    # --- Fix rules: these mutate the file so must run sequentially ---
-    for file_path in paths:
-        if not fix_rules:
-            break
-        source = all_file_contents.get(file_path)
-        if source is None:
-            continue
-        file_lang = file_languages.get(file_path, language)
-        noqa_ranges = _build_noqa_ranges(source, file_lang, file_path)
-
-        for rule in fix_rules:
-            if not _path_matches_rule_globs(file_path, rule.files, project_root=project_path):
-                continue
-            if not _rule_matches_language(rule, file_lang):
-                continue
-            try:
-                matches = find_pattern(
-                    rule.find,
-                    file_path,
-                    not_inside=rule.not_inside,
-                    language=file_lang,
-                )
-            except BUG_EXCEPTIONS:
-                raise
-            except Exception:
-                logger.debug("find_pattern failed for rule %s on %s", rule.name, file_path, exc_info=True)
-                continue
-
-            suppressed_lines: set[int] = set()
-            active_count = 0
-            for match in matches:
-                line = match.line or 0
-                if is_noqa_suppressed(line, rule.name, noqa_ranges):
-                    suppressed_lines.add(line)
-                else:
-                    active_count += 1
-
-            if active_count == 0:
-                continue
-
-            original_lines = source.splitlines(keepends=True)
-            diff, count = replace_pattern(
-                rule.find,
-                rule.replace,
-                file_path,
-                not_inside=rule.not_inside,
-                apply=True,
-                language=file_lang,
-            )
-            if count > 0 and suppressed_lines:
-                fixed_lines = Path(file_path).read_text().splitlines(keepends=True)
-                if len(fixed_lines) == len(original_lines):
-                    for suppressed_line in suppressed_lines:
-                        for start, end, _rules in noqa_ranges:
-                            if start <= suppressed_line <= end:
-                                for idx in range(start - 1, min(end, len(original_lines))):
-                                    fixed_lines[idx] = original_lines[idx]
-                                break
-                    Path(file_path).write_text("".join(fixed_lines))
-            if count > 0:
-                violations.append(LintViolation(
-                    rule_name=rule.name,
-                    message=rule.message,
-                    file_path=file_path,
-                    line=0,
-                    match_text=f"{count} replacement(s) applied",
-                ))
-
     # --- Flow rules: one occurrence evaluator over the whole snapshot ---
     if flow_rules or compiled_flows:
         from emend.checks.flow import (
@@ -568,5 +502,44 @@ def run_lint(
             raise
         except Exception:
             logger.debug("Duplicate code analysis failed", exc_info=True)
+
+    # Inspect the original snapshot before publishing any migration fixes.
+    if fix_rules:
+        with EditSession() as edits:
+            for file_path in paths:
+                if file_path not in all_file_contents:
+                    continue
+                file_lang = file_languages[file_path]
+                source = normalize_newlines(all_file_contents[file_path])
+                noqa_ranges = noqa_ranges_cache.get(file_path)
+                for rule, replacement in fix_rules:
+                    if not _path_matches_rule_globs(file_path, rule.files, project_root=project_path):
+                        continue
+                    if not _rule_matches_language(rule, file_lang):
+                        continue
+                    matches = find_pattern(
+                        rule.find, file_path, not_inside=rule.not_inside,
+                        language=file_lang, source_override=source,
+                    )
+                    if not matches:
+                        continue
+                    if noqa_ranges is None:
+                        noqa_ranges = _build_noqa_ranges(source, file_lang, file_path)
+                    active = [m for m in matches
+                              if not is_noqa_suppressed(m.line or 0, rule.name, noqa_ranges)]
+                    updated, count = rewrite_matches(
+                        Path(file_path), source, active, replacement, language=file_lang, strict=strict_files,
+                    )
+                    if updated == source:
+                        continue
+                    write_source(file_path, updated, validated=True, original=source)
+                    violations.append(LintViolation(
+                        rule_name=rule.name, message=rule.message, file_path=file_path,
+                        line=0, match_text=f"{count} replacement(s) applied",
+                    ))
+                    # A multiline fix can move the statements suppressed for the next rule.
+                    source = updated
+                    noqa_ranges = None
+            edits.publish(apply=True)
 
     return violations

@@ -38,7 +38,9 @@ def write_source(
     session = _active.get()
     if session:
         path = Path(path).resolve()
-        session.read(path)
+        current = session.read(path)
+        if original is not None and original != current:
+            raise ValueError(f"Source changed during editing: {path}")
         session.staged[path] = (source, extension or path.suffix.lstrip("."))
         if not validated:
             session.needs_validation.add(path)

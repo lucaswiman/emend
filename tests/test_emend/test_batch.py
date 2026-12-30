@@ -69,6 +69,9 @@ def test_edit_session_rejects_changed_snapshot(tmp_path, replacement):
         write_source(source, "x = 2\n")
         assert source.read_text() == "x = 1\n"
         assert read_source(source) == "x = 2\n"
+        with pytest.raises(ValueError, match="Source changed"):
+            write_source(source, "x = 4\n", original="x = 1\n")
+        assert read_source(source) == "x = 2\n"
         source.write_bytes(replacement)  # Another writer, outside the session.
         with pytest.raises(ValueError, match="Source changed"):
             session.publish(True)

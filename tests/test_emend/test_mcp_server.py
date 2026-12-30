@@ -404,7 +404,7 @@ def test_project_and_file_tools_across_registered_extensions(tmp_path, monkeypat
     expected = source.replace(old, new)
     (tmp_path / ".emend").mkdir()
     (tmp_path / ".emend/rules.yaml").write_text(json.dumps({
-        "rules": {"upgrade": {"find": pattern, "message": "migrate"}},
+        "rules": {"upgrade": {"find": pattern, "replace": replacement, "message": "migrate"}},
     }))
 
     def propose(args, flags, folder):
@@ -441,6 +441,9 @@ def test_project_and_file_tools_across_registered_extensions(tmp_path, monkeypat
                          model="test", thinking="low")
         result = pi.edit_file(args, "update", None)
         assert result["syntax_ok"] and result["applied"] and path.read_text() == expected
+        path.write_text(source)
+        assert json.loads(check(paths=[path.name], fix=True))[0]["rule"] == "upgrade"
+        assert path.read_text() == expected
 
 
 def test_dump_schema():

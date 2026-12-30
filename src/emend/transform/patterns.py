@@ -923,8 +923,39 @@ def replace_pattern(
         source_override=source_code,
     )
 
-    if not matches:
+    new_code, replacement_count = rewrite_matches(
+        file, source_code, matches, replacement_str, language=language, strict=strict,
+    )
+    if not replacement_count:
         return "", 0
+
+    # Generate diff
+    from .components import _generate_diff
+    diff = _generate_diff(file_path, source_code, new_code)
+
+    # Apply changes if requested
+    if apply:
+        from emend.language_registry import get_extensions
+        extensions = get_extensions(language)
+        extension = file.suffix.lstrip(".")
+        write_source(file, new_code, original=source_code, validated=True,
+                     extension=extension if extension in extensions else extensions[0])
+
+    return diff, replacement_count
+
+
+def rewrite_matches(
+    file: Path,
+    source_code: str,
+    matches: list[PatternMatch],
+    replacement_str: str,
+    *,
+    language: str,
+    strict: bool,
+) -> tuple[str, int]:
+    """Rewrite preselected matches against the exact source used to find them."""
+    if not matches:
+        return source_code, 0
 
     # Build a newline offset table for the source, in BYTES.  ``PyFileTransform``
     # replaces on byte ranges and match columns from the Rust matcher are byte
@@ -948,7 +979,7 @@ def replace_pattern(
 
         # Convert line/col to byte offsets
         start_offset = line_starts[match.line - 1] + match.col
-        
+
         if match.matched_text is not None:
             # If we have the exact matched text from Rust (potentially adjusted range),
             # use its byte length to determine the end offset.
@@ -989,30 +1020,16 @@ def replace_pattern(
         replacement_count += 1
 
     if replacement_count == 0:
-        return "", 0
+        return source_code, 0
 
     # Apply all edits
     new_code = transform.apply()
     if new_code is None:
-        # This should not happen due to the is_contained filter above
-        logger.error("Overlapping edits detected in replace_pattern")
-        return "", 0
+        raise ValueError(f"Overlapping replacements in {file}")
 
     if not _is_valid_replacement(new_code, language=language, extension=file.suffix.lstrip("."), fragment=False):
         raise ValueError("Replacement produces invalid syntax in the enclosing file")
-
-    # Generate diff
-    from .components import _generate_diff
-    diff = _generate_diff(file_path, source_code, new_code)
-
-    # Apply changes if requested
-    if apply:
-        from emend.language_registry import get_extensions
-        extensions = get_extensions(language)
-        extension = file.suffix.lstrip(".")
-        write_source(file, new_code, extension=extension if extension in extensions else extensions[0])
-
-    return diff, replacement_count
+    return new_code, replacement_count
 
 
 
