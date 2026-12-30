@@ -65,6 +65,20 @@ with 216,521 recorded tokens. Counting only first attempts gives 41 → 39.
 Independent grading checked all 96 retained outcomes and 332 rejected proofs.
 All 92 direct replays and four sessions with Pi argument checks matched.
 
+The [feedback pilot](results/mcp/feedback-train.jsonl.gz) also missed its
+target. Practice went from 20 to 19 out of 24 and workbook from 114 to 113
+out of 120. Four wins and six losses gave 134 → 132 out of 144, a change
+of −1.39 points (95% family interval −11.76 to 0.00). Calls fell from 584
+to 465 and tokens from 1,438,454 to 998,269. The 30.60% saving (5.84%
+to 59.79%) includes failures. On the 128 common successes it was 25.93%.
+This comparison also has only five families.
+
+Two provider interruptions superseded two pairs, with 57,814 recorded
+tokens. Counting those tokens gives 27.53% savings. Scoring first attempts
+still gives 134 → 132. Independent grading agreed on all 288 outcomes
+and 553 rejected proofs. Replay matched 285 sessions directly and three
+more after checking Pi's four argument validation errors.
+
 ## Eight complete comparisons
 
 Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The last five use the earlier assisted harness at low as the baseline.
