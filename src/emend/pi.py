@@ -23,6 +23,9 @@ for expressions. For edit use a component like file.py::name[body] and only its
 contents. Preview, then repeat with apply=true if authorized. A dry run changes
 nothing. On an error correct the arguments and retry. Report what you verified."""
 DEFAULT_TOOLS = "search,references,transform,check"
+FILE_PROMPT = """Read the file first. For repeated calls, try rewrite with a suggested pattern.
+Use parentheses around captured expressions in arithmetic. For local edits, replace
+unique literal text. Check feedback and correct errors. Report what you changed."""
 
 
 def agent_args(model: str, thinking: str, system: str, task: str) -> list[str]:
@@ -170,6 +173,52 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
     return row
 
 
+def _file_session(args, flags, folder):
+    from emend.pi_sandbox import compiler_box, connection, python_command
+
+    server = [*compiler_box(folder, writable=True), "--", *python_command(),
+              "-m", "emend.mcp.file", args.file.name]
+    with connection(server) as prefix:
+        return run_agent([*prefix, *flags], timeout=args.timeout,
+                         max_calls=args.max_calls, max_output=args.max_output)
+
+
+def edit_file(args, task, prompt):
+    """Stage a single-file edit. A normal session and a parseable result permit publication."""
+    from emend.edit_session import _generate_diff, publish_verified_source
+    from emend.emend_core import validate_syntax
+    from emend.language_registry import detect_language
+
+    project = args.project.resolve(strict=True)
+    path = (project / args.file).resolve(strict=True)
+    relative = path.relative_to(project)
+    if path.name != args.file.name or detect_language(path) not in {"python", "rust", "typescript"}:
+        raise ValueError("Choose a Python, Rust or TypeScript source file in the project")
+    original = path.read_bytes()
+    system = (prompt or FILE_PROMPT) + (
+        "\nEdit the temporary copy with the tools. Checks cover syntax only. Do not claim tests ran.")
+    flags = agent_args(args.model, args.thinking, system, f"{relative}\n{task}")
+    with tempfile.TemporaryDirectory(prefix="emend-edit-") as folder:
+        staged = Path(folder) / path.name
+        staged.write_bytes(original)
+        result = _file_session(args, flags, Path(folder))
+        if staged.is_symlink() or not staged.is_file():
+            raise ValueError("Invalid staged source")
+        edited = staged.read_bytes()
+    if b"\r\n" in original and original.count(b"\n") == original.count(b"\r\n"):
+        edited = edited.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    valid = validate_syntax(edited.decode(), path.suffix[1:], fragment=False)
+    result.update(syntax_ok=valid, applied=False,
+                  diff=_generate_diff(str(relative), original.decode(), edited.decode()))
+    if result["status"] == "ok" and not valid:
+        result.update(status="error", error="The staged source did not parse.")
+    if (result["status"] == "ok" and result.get("model") == args.model
+            and args.apply and original != edited):
+        publish_verified_source(path, original, edited)
+        result["applied"] = True
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", help="Task description, or - for stdin")
@@ -182,6 +231,7 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--tools", help="Comma-separated emend MCP tools (default " + DEFAULT_TOOLS + ")")
     scope.add_argument("--proof", metavar="SELECTOR", help="Focus on file.lean::theorem[proof]")
+    scope.add_argument("--file", type=Path, help="Stage a single-file Python, Rust or TypeScript edit")
     parser.add_argument("--attempts", type=int, default=16, help="Proof submissions in --proof mode")
     parser.add_argument("--apply", action="store_true", help="Allow project edits or publish a verified proof")
     parser.add_argument("--timeout", type=int, default=900, help="Pi wall-clock limit in seconds")
@@ -203,6 +253,8 @@ def main():
         if args.proof:
             from emend.pi_lean import solve
             result = solve(args, task, prompt)
+        elif args.file:
+            result = edit_file(args, task, prompt)
         else:
             system = (prompt or DEFAULT_PROMPT) + (
                 "\nApply the requested changes." if args.apply else
@@ -218,9 +270,9 @@ def main():
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     elif result["status"] == "ok":
-        print(result.get("proof", result["text"]))
+        print(result.get("proof") or result.get("diff") or result["text"])
         if result.get("applied"):
-            print("Applied verified proof.", file=sys.stderr)
+            print("Applied verified proof." if args.proof else "Applied edit (syntax checked).", file=sys.stderr)
     else:
         print(result.get("error") or result["status"], file=sys.stderr)
     return int(result["status"] != "ok")

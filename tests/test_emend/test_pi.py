@@ -102,3 +102,42 @@ def test_closed_session_at_budget(cap, field, event):
     r = run_agent([sys.executable, "-c", code], timeout=3, **{field: cap})
     assert r["status"] == {"max_output": "output_limit", "max_calls": "call_limit"}[field]
     assert len(r["calls"]) == 1
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_focused_editor_stages_and_validates_a_copy(tmp_path, monkeypatch, apply):
+    from argparse import Namespace
+    import emend.pi as pi
+
+    target = tmp_path / "client.ts"
+    target.write_bytes(b"const x = before();\r\n")
+    args = Namespace(project=tmp_path, file=Path("client.ts"), apply=apply, model="test",
+                     max_calls=12, thinking="low", max_output=500, timeout=20)
+
+    def propose(args, flags, folder):
+        assert folder != tmp_path
+        assert [p.name for p in folder.iterdir()] == ["client.ts"]
+        (folder / "client.ts").write_text("const x = after();\n")
+        return {"status": "ok", "model": "test"}
+
+    monkeypatch.setattr(pi, "_file_session", propose)
+    result = pi.edit_file(args, "update", None)
+    assert result["syntax_ok"] and result["applied"] is apply
+    assert "+const x = after();" in result["diff"]
+    assert target.read_bytes() == (b"const x = after();\r\n" if apply else b"const x = before();\r\n")
+
+    def invalid(args, flags, folder):
+        (folder / "client.ts").write_text("const x = )")
+        return {"status": "ok", "model": "test"}
+
+    monkeypatch.setattr(pi, "_file_session", invalid)
+    before = target.read_bytes()
+    assert pi.edit_file(args, "update", None)["status"] == "error"
+    assert target.read_bytes() == before
+    target = tmp_path / "outside.ts"
+    target.write_text("let y = 0;\n")
+    args.project = tmp_path / "subdir"
+    args.project.mkdir()
+    args.file = Path("../outside.ts")
+    with pytest.raises(ValueError):
+        pi.edit_file(args, "update", None)

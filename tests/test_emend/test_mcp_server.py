@@ -297,6 +297,27 @@ def test_edit_without_component_returns_actionable_error(tmp_path):
     assert path.read_text() == original
 
 
+def test_proof_inspection_only_returns_requested_identifiers(tmp_path, monkeypatch):
+    from emend.mcp.proof import check_names
+    path = tmp_path / "Test.lean"
+    path.write_text("theorem trial : True := by sorry\n")
+    with pytest.raises(ValueError):
+        check_names(path, ["Nat.zero\n#eval 42"])
+    with pytest.raises(ValueError):
+        check_names(path, ["Nat.zero"] * 9)
+
+    def compiler(command, *, input, **kwargs):
+        assert input.endswith("#check Nat.zero\n#check missing\n")
+        return subprocess.CompletedProcess(command, 1, stdout="\n".join(
+            json.dumps({"pos": {"line": i}, "severity": severity, "data": msg})
+            for i, severity, msg in [(1, "warning", "sorry"), (2, "information", "Nat.zero : Nat"),
+                                     (3, "error", "Unknown identifier")]))
+
+    monkeypatch.setattr(subprocess, "run", compiler)
+    reply = check_names(path, ["Nat.zero", "missing"])
+    assert "sorry" not in reply and "Nat.zero : Nat" in reply and "Unknown identifier" in reply
+
+
 def test_transform_edit_apply(tmp_path):
     p = tmp_path / "example.py"
     p.write_text("def greet(name: str) -> str:\n    return f'Hello, {name}'\n")

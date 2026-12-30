@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import subprocess
 
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
@@ -24,7 +25,34 @@ def recommendations(state, catalog):
             + format_signatures(relevant(catalog, state["goals"])))
 
 
-def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=4):
+def check_names(path: Path, names: list[str]) -> str:
+    """Ask Lean for the types of known names outside the retrieval index."""
+    if not 1 <= len(names) <= 6 or not all(
+            len(name) < 200 and all(part.replace("'", "_").isidentifier() for part in name.split("."))
+            for name in names):
+        raise ValueError("Give one to six simple or qualified names, without expressions")
+    source = path.read_text().rstrip() + "\n"
+    line = source.count("\n")
+    source += "".join(f"#check {name}\n" for name in names)
+    proc = subprocess.run(["lean", "--stdin", "--json"], input=source, text=True,
+                          capture_output=True, timeout=45)
+    answers = []
+    for raw in proc.stdout.split("\n"):
+        if not raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue
+        if (isinstance(record, dict) and record.get("pos", {}).get("line", 0) > line
+                and record.get("severity") in ("information", "error")):
+            answers.append(record["data"][:650])
+    if not answers:
+        raise ValueError("Lean returned no results for these names")
+    return "\n".join(answers)
+
+
+def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=4, inspect=False):
     """All proposals are in-memory. The controller decides what to publish."""
     selector = parse_extended_selector(target)
     app = MCPServer("emend")
@@ -40,6 +68,12 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=4):
         if not matches:
             return "No matching signature. Try a shorter name fragment."
         return f"{len(matches)} results, showing up to 12\n" + format_signatures(matches[:12])
+
+    if inspect:
+        @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def signatures(names: list[str]) -> str:
+            """Run Lean #check on one to six names, including Mathlib lemmas outside lookup."""
+            return check_names(Path(selector.file_path), names)
 
     if assist:
         @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -84,6 +118,6 @@ def accepted_proof(calls):
     return None
 
 
-def serve(target, index, assist, attempts):
+def serve(target, index, assist, attempts, *, inspect=False):
     data = [json.loads(line) for line in Path(index).read_text().splitlines()] if index else []
-    proof_server(target, data, assist=assist, attempts=attempts).run()
+    proof_server(target, data, assist=assist, attempts=attempts, inspect=inspect).run()

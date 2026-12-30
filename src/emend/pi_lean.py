@@ -141,7 +141,7 @@ def _worker():
 
     selector, mode, *rest = sys.argv[1:]
     if mode == "serve":
-        serve(selector, "/catalog", True, int(rest[0]))
+        serve(selector, "/catalog", True, int(rest[0]), inspect=True)
     elif mode == "verify":
         target = Target.read(Path.cwd(), selector)
         proof = sys.stdin.buffer.read().decode()
