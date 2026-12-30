@@ -2,7 +2,7 @@
 from dataclasses import dataclass, replace
 from typing import Callable
 
-from ..programs import case, function
+from ..programs import case, function, region_client
 
 
 @dataclass(frozen=True)
@@ -70,35 +70,33 @@ UPGRADES = (
 )
 
 
-REGIONS = (("north", 0, 1), ("south", 3, 3), ("west", -2, -2))
-
-
 def _client(lang, upgrade, *, updated):
-    blocks = []
-    for j, (name, _, _) in enumerate(REGIONS):
-        terms = []
-        for i in range(4 * j, 4 * j + 4):
-            values = [f"mix(n, {i + 2}) - {3*i}", f"{i+2} * (n + 4) - {i}", f"{i} - mix(3, n)"]
-            a, b, c = values[i % 3:] + values[:i % 3]
-            if updated:
-                args = upgrade.replacement.format(a=f"({a})", b=f"({b})", c=f"({c})")
-                terms.append(f"{upgrade.new}({args})")
-            else:
-                terms.append(f"{upgrade.old}({a}, {b}, {c})")
-        body = "(\n        " + "\n        + ".join(terms) + "\n    )"
-        blocks.append(function(lang, name, ["n"], body))
-    blocks.append(function(lang, "run", ["n"], "north(n) + 3 * south(n + 3) - 2 * west(n - 2)"))
-    return "\n".join(blocks)
+    def call(i):
+        values = [f"mix(n, {i + 2}) - {3 * i}", f"{i + 2} * (n + 4) - {i}", f"{i} - mix(3, n)"]
+        a, b, c = values[i % 3:] + values[:i % 3]
+        if not updated:
+            return f"{upgrade.old}({a}, {b}, {c})"
+        args = upgrade.replacement.format(a=f"({a})", b=f"({b})", c=f"({c})")
+        return f"{upgrade.new}({args})"
+
+    return region_client(lang, call)
+
+
+def off_by_one(task):
+    """Compile a wrong migration that still passes the call-count and signature checks."""
+    upgrade = next(u for u in UPGRADES if u.name == task.name)
+    wrong = replace(upgrade, replacement=upgrade.replacement + " + 1")
+    return _client(task.language, wrong, updated=True)
 
 
 def _expected(n, oracle):
     total = 0
     for i in range(12):
-        _, offset, weight = REGIONS[i // 4]
+        offset, weight = ((0, 1), (3, 3), (-2, -2))[i // 4]
         x = n + offset
-        values = (2*x + 2 - 2*i, (x + 4)*(i + 2) - i, i - x - 6)
+        values = (2 * x + 2 - 2 * i, (x + 4) * (i + 2) - i, i - x - 6)
         left, right = oracle(*(values[i % 3:] + values[:i % 3]))
-        total += weight * (17*left - 23*right + (left + 10**9) % 1009 * ((right + 10**9) % 1013))
+        total += weight * (17 * left - 23 * right + (left + 10**9) % 1009 * ((right + 10**9) % 1013))
     return total
 
 

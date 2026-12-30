@@ -35,16 +35,30 @@ def read_page(path: Path, offset: int, *, assist=False) -> str:
     return file_view(path, page, assist=assist and offset == 0)
 
 
-def call_patterns(path: Path, source: str) -> list[str]:
-    """Suggest patterns for repeated calls, counting nested arguments structurally."""
+def _rewrite_hints(path: Path, source: str) -> str:
+    """Suggest patterns only when the parser sees repeated sites."""
     from emend.transform import find_pattern
 
     language = detect_language(path)
     if not language:
-        return []
+        return ""
     syntax = load_config(language).get("pattern_matching", {})
-    if not syntax.get("call") or syntax.get("concrete_syntax"):
-        return []
+    if syntax.get("concrete_syntax"):
+        # A bare identifier can match a template expression without editing
+        # identical text in comments. Contrast the literal edit's exact count.
+        hits = find_pattern("$F:identifier", str(path), source_override=source)
+        counts = Counter(m.captures["F"] for m in hits)
+        differences = [
+            f"{name}: {n} identifiers, {total} literal matches"
+            for name, n in counts.most_common(6)
+            if n > 1 and len(name) > 1 and name.isidentifier() and (total := source.count(name)) > n
+        ]
+        if differences:
+            return ("To rename identifiers, use rewrite with bare names as pattern and replacement. "
+                    "Literal edits also match other text.\n" + "\n".join(differences))
+        return ""
+    if not syntax.get("call"):
+        return ""
     counts = Counter()
     for match in find_pattern("$F($...ARGS)", str(path), source_override=source):
         fn = match.captures["F"]
@@ -52,13 +66,13 @@ def call_patterns(path: Path, source: str) -> list[str]:
         if fn.isidentifier() and 1 <= arity <= 8:
             args = ", ".join("$" + c for c in ascii_uppercase[:arity])
             counts[f"{fn}({args})"] += 1
-    return [f"{n} × {pattern}" for pattern, n in counts.most_common(6) if n > 1]
+    calls = [f"{n} × {pattern}" for pattern, n in counts.most_common(6) if n > 1]
+    return "Repeated calls for rewrite(pattern, replacement)\n" + "\n".join(calls) if calls else ""
 
 
 def file_view(path: Path, source: str, *, assist: bool) -> str:
-    if assist and (patterns := call_patterns(path, source)):
-        return (source + "\n--- End of source ---\n"
-                "Repeated calls for rewrite(pattern, replacement)\n" + "\n".join(patterns))
+    if assist and (hints := _rewrite_hints(path, source)):
+        return source + "\n--- End of source ---\n" + hints
     return source
 
 

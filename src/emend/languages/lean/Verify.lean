@@ -5,6 +5,7 @@ import Lean.Modifiers
 import Lean.Util.CollectAxioms
 import Lean.Elab.InfoTree.Util
 import Lean.Widget.InteractiveGoal
+import Lean.Meta.ForEachExpr
 
 open Lean Elab
 
@@ -24,8 +25,14 @@ private def predicateInfo? (name : Name) : MetaM (Option String) := do
     for x in xs do
       let binder ← x.fvarId!.getDecl
       if binder.binderInfo == .default && binder.userName.isAnonymous then return none
+    let body := d.value.beta xs
+    -- Predicate definitions can contain inline proofs, including atomic
+    -- ones that pp.proofs would still print. Omit the whole definition.
+    let safe ← (Meta.forEachExpr body fun e => do
+      guard !(← Meta.isProof e) : OptionT MetaM Unit).run
+    if safe.isNone then return none
     let lhs ← Meta.ppExpr (mkAppN (mkConst name (c.levelParams.map Level.param)) xs)
-    let rhs ← Meta.ppExpr (d.value.beta xs)
+    let rhs ← Meta.ppExpr body
     let text := s!"{lhs} := {rhs}"
     return if text.length ≤ 260 then some text else none
 

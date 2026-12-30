@@ -1131,6 +1131,31 @@ def test_transform_replace_dry_run(tmp_path):
     assert p.read_text() == "print('hello')\n"
 
 
+@pytest.mark.parametrize("filename,source,expected", [
+    ("page.j2", "{# renderItem(a) #}\n{{ renderItem(a) }} / {{ renderItem(b) }}",
+     "{# renderItem(a) #}\n{{ drawItem(a) }} / {{ drawItem(b) }}"),
+    ("plan.sql", "SELECT renderItem(x), renderItem(y), 'renderItem';", "SELECT drawItem(x), drawItem(y), 'renderItem';"),
+    ("page.css", ".renderItem {} .renderItem:hover {} .renderItemList {}",
+     ".drawItem {} .drawItem:hover {} .renderItemList {}"),
+])
+def test_file_hints_distinguish_structural_names_from_literal_matches(tmp_path, filename, source, expected):
+    from emend.file_context import with_source
+    from emend.mcp.file import file_server
+
+    target = tmp_path / filename
+    target.write_text(source)
+    server = file_server(target, lambda: "checked")
+    tools = {t.name: t.fn for t in server._tool_manager.list_tools()}
+    prompt = with_source("Rename", target, source, assist=True)
+    assert prompt.endswith(tools["read"]())
+    assert "renderItem" in prompt.split("--- End of source ---")[-1]
+    assert "2 identifiers" in prompt and "3 literal" in prompt
+    assert with_source("Rename", target, source, assist=False).endswith(source)
+    assert tools["rewrite"]("renderItem", "drawItem") == "Rewrote 2 sites.\nchecked"
+    assert target.read_text() == expected
+    assert tools["read"]() == expected
+
+
 @pytest.mark.parametrize("filename,source", [
     ("client.py", "def run(n):\n    return old(1, n) + old(n + 1, 2)\n"),
     ("client.ts", "function run(n: number) { return old(1, n) + old(n + 1, 2); }\n"),
@@ -1403,9 +1428,17 @@ def test_explained_goals_show_predicates_and_reuse_the_import_index(monkeypatch)
     assert tools["lookup"]("direct") == "direct"
     index.assert_called_once()
 
-    monkeypatch.setattr(proof, "library_index", Mock(side_effect=subprocess.TimeoutExpired("lean", 40)))
+    delayed = Mock(side_effect=[subprocess.TimeoutExpired("lean", 40), library])
+    monkeypatch.setattr(proof, "library_index", delayed)
     app = proof.proof_server("Task.lean::trial[proof]", [], inspect=True)
-    assert "Special s := Open" in app._tool_manager.get_tool("goals").fn()
+    retry = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    for _ in range(2):
+        text = retry["goals"]()
+        assert "Special s := Open" in text and "direct" not in text
+    delayed.assert_called_once()
+    assert retry["lookup"]("direct") == "direct"
+    assert "direct" in retry["goals"]()
+    assert delayed.call_count == 2
 
 
 def test_goal_names_also_cover_non_predicate_constants(monkeypatch):

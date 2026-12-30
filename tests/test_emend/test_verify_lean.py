@@ -338,6 +338,20 @@ theorem trial (n : Nat) (h : Certified n) : Unchanged n := by exact h.ok
     assert attempt.details["proof_state"]["goals"][0]["focus"] == focus
 
 
+def test_explanations_omit_definitions_with_inline_proof_values(demo, lean):
+    from emend.transform import initial_proof_state
+
+    demo.write_text("""def Flag : Prop := let witness : True := True.intro; witness = witness
+def EvenZero (n : Nat) : Prop := n + 0 = n
+theorem trial (n : Nat) (h : Flag) : EvenZero n := by simp [EvenZero]
+""")
+    target = parse_extended_selector(f"{demo}::trial[proof]")
+    focus = initial_proof_state(target, explain=True)["goals"][0]["focus"]
+    assert "Flag" in focus["context"]
+    assert any("EvenZero" in s for s in focus["definitions"])
+    assert all("witness" not in s and "True.intro" not in s for s in focus["definitions"])
+
+
 def test_initial_state_exposes_only_outer_conjuncts_in_the_local_context(demo, lean):
     from emend.transform import initial_proof_state
     selector = parse_extended_selector(f"{demo}::t[proof]")

@@ -151,11 +151,12 @@ def system(task, budget, *, presentation=PRESENTATION, gym=False):
     base = BASE
     if gym:
         base = "You have {max_calls} tool calls. Read feedback and correct failed submissions. " + ending
+    versions = {"read": (READ_FIRST, READ_STDIO), "inline": (INLINE_CODE, INLINE_STDIO),
+                "direct": (CODE, STDIO), "repair": (REPAIR, STDIO)}
+    if presentation not in versions:
+        raise ValueError(f"Unknown prompt presentation: {presentation}")
     if task.language != "lean":
-        code, stdio = {"read": (READ_FIRST, READ_STDIO),
-                       "inline": (INLINE_CODE, INLINE_STDIO),
-                       "direct": (CODE, STDIO),
-                       "repair": (REPAIR, STDIO)}[presentation]
+        code, stdio = versions[presentation]
         language = stdio if json.loads(task.files["public.json"]).get("kind") == "stdio" else code
         return (base + "\n" + language).format(**budget)
     language = LEAN
@@ -230,7 +231,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--split", default="dev", choices=SPLITS)
     parser.add_argument("--language", default="lean", choices=["lean", *SUFFIX])
-    parser.add_argument("--suite", help="Defaults to topology for Lean and editing for code. Required for train.")
+    parser.add_argument("--suite", help="Required for train. Defaults to editing for code, "
+                        "standalone for challenge proofs and topology for other Lean tasks.")
     parser.add_argument("--level", type=int)
     length = parser.add_mutually_exclusive_group()
     length.add_argument("--long", dest="short", action="store_false", help="40 calls, 16 proofs, 12k tokens, 15 min (default)")

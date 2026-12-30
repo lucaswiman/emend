@@ -73,23 +73,27 @@ def _args(i, n):
     return a, b
 
 
-def client(lang, migration, *, updated):
+def region_client(lang, call):
+    """Render the same twelve call sites for two- and three-argument upgrades."""
     blocks = []
     for j, fn in enumerate(("north", "south", "west")):
-        terms = []
-        for i in range(j * 4, j * 4 + 4):
-            a = f"mix(n, 7) * {1 + i % 3} + {3 * i}"
-            b = f"(n + 4) * {i + 2} - {2 * i}"
-            if i % 2:
-                a, b = b, a
-            if updated:
-                args = migration.replacement.format(a=a, b=b)
-                terms.append(f"{migration.new}({args})")
-            else:
-                terms.append(f"{migration.old}({a}, {b})")
+        terms = (call(i) for i in range(4 * j, 4 * j + 4))
         blocks.append(function(lang, fn, ["n"], "(\n        " + "\n        + ".join(terms) + "\n    )"))
     blocks.append(function(lang, "run", ["n"], "north(n) + 3 * south(n + 3) - 2 * west(n - 2)"))
     return "\n".join(blocks)
+
+
+def client(lang, migration, *, updated):
+    def call(i):
+        a = f"mix(n, 7) * {1 + i % 3} + {3 * i}"
+        b = f"(n + 4) * {i + 2} - {2 * i}"
+        if i % 2:
+            a, b = b, a
+        if not updated:
+            return f"{migration.old}({a}, {b})"
+        return f"{migration.new}({migration.replacement.format(a=a, b=b)})"
+
+    return region_client(lang, call)
 
 
 def contract(lang, name, coeffs):

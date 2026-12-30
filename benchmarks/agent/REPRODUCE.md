@@ -137,8 +137,12 @@ python -m benchmarks.agent.challenge.verify --tbe "$TBE/.." --jobs 3
 
 Each Lean control must pass the component checker and plain Lean axiom audit.
 Every program must pass with its original SDK, fail unchanged with the new
-SDK and pass after the reference migration. The controller computes expected
-values independently of the emitted program text.
+SDK and pass after the reference migration. An off-by-one variant has valid
+signatures and call counts and must fail on a numeric result. The controller
+computes expected values independently of the emitted program text. Scoring
+checks code outside the editable bodies, call counts and signed outputs on
+13 inputs. It cannot enforce every style instruction inside a body, such as
+avoiding local declarations, or prove equality on arbitrary inputs.
 
 ## Rebuilding the bundled data
 

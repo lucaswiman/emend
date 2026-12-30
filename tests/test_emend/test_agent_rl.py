@@ -587,6 +587,8 @@ def test_proof_guidance_is_shared_by_pi_and_the_gym_without_changing_old_prompts
 
     example = select(language="lean", suite="practice", split="train")[0]
     original = system(example, LONG, presentation="direct")
+    with pytest.raises(ValueError, match="presentation"):
+        system(example, LONG, presentation="typo")
     prompt = system(example, LONG, presentation="brief")
     assert "If a direct proof is apparent" in original
     assert system(example, LONG, presentation="repair") == original

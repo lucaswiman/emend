@@ -5,9 +5,11 @@ import json
 from pathlib import Path
 
 from . import THEOREMS
+from .clients import off_by_one
 from ..controls import validate
 from ..curriculum import index_for, release, select
 from ..public_data import canonical, standalone, validate_lean
+from ..run import grade
 
 # Last import, section context lines and theorem line at public_data.TBE_REV.
 MODULES = {
@@ -62,8 +64,13 @@ def check(tbe, jobs):
 
     def verify(task):
         if task.language != "lean":
-            return validate(task)
-        if not validate_lean(records[task.name], index_for(task)):
+            validate(task)
+            name = json.loads(task.tests)["file"]
+            wrong = {**task.files, name: off_by_one(task)}
+            result = grade(task, "raw", wrong, None, None)
+            if result["verified"] or not result["reason"].startswith("run("):
+                raise ValueError(f"Expected a numeric mismatch for {task.id}: {result}")
+        elif not validate_lean(records[task.name], index_for(task)):
             raise ValueError(f"Rejected reference for {task.id}")
         return task.id
 

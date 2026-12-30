@@ -63,10 +63,7 @@ def recommendations(state, catalog, *, library=None):
         if focus["definitions"]:
             context += "\nDefinitions and fields:\n" + "\n".join(focus["definitions"])
         if library and (focus["target"] or focus["context"]):
-            try:
-                names = related_names(library(), focus, MAX_RESULTS)
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                names = []
+            names = related_names(library(), focus, MAX_RESULTS)
             if names:
                 return context + "\nRelated names (use signatures for types):\n" + ", ".join(names)
     alternatives = relevant(catalog, goals, limit=3)
@@ -141,10 +138,7 @@ def _repair_hint(diagnostics, library):
     name = message.partition("`")[2].partition("`")[0]
     if len(name) < 4 or not simple_name(name):
         return ""
-    try:
-        names = nearby_names(library(), name)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return ""
+    names = nearby_names(library(), name)
     return ("Check these names with signatures: " + ", ".join(names)) if names else ""
 
 
@@ -155,16 +149,23 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
     remaining = attempts
     state = None
     imported = None
+    tried_import = False
     shown = set()
 
     declarations = {item["name"]: item for item in catalog}
     local_index = {name: (name + " " + item["type"]).casefold() for name, item in declarations.items()}
 
-    def library():
-        nonlocal imported
-        if imported is None:
-            imported = library_index(Path(selector.file_path))
-        return imported
+    def library(*, explicit=False):
+        # A failed import can cost 40 seconds. Only explicit lookup retries it.
+        nonlocal imported, tried_import
+        if imported is None and (explicit or not tried_import):
+            tried_import = True
+            try:
+                imported = library_index(Path(selector.file_path))
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                if explicit:
+                    raise
+        return imported or {}
 
     @app.action(read_only=True)
     def lookup(query: str) -> str:
@@ -181,7 +182,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
         if inspect and assist:
             path = Path(selector.file_path)
             try:
-                candidates, coverage = search_library(library(), words, MAX_RESULTS)
+                candidates, coverage = search_library(library(explicit=True), words, MAX_RESULTS)
                 best = max(score, coverage)
                 if 0 < best < len(words):
                     nearest = (candidates if coverage == best else []) + (local if score == best else [])
