@@ -54,3 +54,88 @@ def test_no_silent_resume_from_interrupted_pair(tmp_path):
     (tmp_path / "0").mkdir()
     with pytest.raises(ValueError, match="incomplete"):
         run_pair(tmp_path, ["before", "after"], lambda *_: pytest.fail(), retries=1)
+
+
+def _observed(session, tokens, success, status="ok"):
+    return dict(session=session, total_tokens=tokens, output=3, cache_read=4, cache_write=1,
+                input=tokens - 8, reasoning=2, turns=1, reported_turns=1, provider_levels={"low": 1},
+                verified=success, status=status, actions=[])
+
+
+def test_audit_enforces_isolation_metering_and_complete_pairs():
+    from copy import deepcopy
+    from benchmarks.compare_results import validate
+
+    plan = [{"id": "lean/routes/test", "order": ["after", "before"]}]
+    pair = dict(id=plan[0]["id"], order=plan[0]["order"], attempt=0,
+                before=_observed("B", 20, True), after=_observed("A", 30, False))
+    with pytest.raises(ValueError):
+        validate([], plan, "low")
+    assert validate([pair], plan, "low") == ([pair], [])
+    for update in (dict(session="B"), dict(total_tokens=29), dict(reported_turns=0),
+                   dict(provider_levels={"medium": 1}), dict(status="error"), dict(input=-1)):
+        broken = deepcopy(pair)
+        broken["after"].update(update)
+        with pytest.raises(ValueError):
+            validate([broken], plan, "low")
+    replaced = dict(pair, attempt=1, before=_observed("C", 15, True), after=_observed("D", 20, True))
+    with pytest.raises(ValueError):
+        validate([pair, replaced], plan, "low")
+    pair["after"]["status"] = "error"
+    assert validate([pair, replaced], plan, "low") == ([replaced], [pair])
+    replaced["before"]["session"] = "A"
+    with pytest.raises(ValueError):
+        validate([pair, replaced], plan, "low")
+
+
+def test_savings_include_failed_episodes_and_distinguish_common_successes():
+    from benchmarks.compare_results import summarize, intervals
+
+    rows = [dict(id=str(i), before=_observed(f"a{i}", a, va), after=_observed(f"b{i}", b, vb))
+            for i, (a, b, va, vb) in enumerate([
+                (50, 40, True, True), (50, 30, True, False), (100, 30, False, True),
+            ])]
+    result = summarize(rows)
+    assert result["before"]["total_tokens"] == 200 and result["after"]["total_tokens"] == 100
+    assert result["before"]["solved"] == result["after"]["solved"] == 2
+    assert result["wins"] == result["losses"] == result["both"] == 1
+    assert result["savings_pct"] == 50 and result["common_savings_pct"] == 20
+    assert summarize(rows[1:])["common_savings_pct"] is None
+    families = {"0": "same", "1": "same", "2": "other"}
+    estimates = intervals(rows, families, draws=500)
+    assert estimates == intervals(rows[::-1], families, draws=500)
+    assert estimates["families"] == 2 and estimates["savings_pct"] == [30, 70]
+
+
+def test_export_checks_fixture_hashes_and_preserves_only_public_actions(tmp_path):
+    import json
+    from benchmarks.agent.curriculum import select, release
+    from benchmarks.agent.run import sha, system, LONG
+    from benchmarks.compare_results import read_trial
+
+    task = select(language="python", split="dev")[0]
+    settings = dict(seed=123, model="m", thinking="low", budget=LONG, release=release())
+    manifest = dict(settings, jobs=1, schedule=[[task.name, "emend"]], suite=task.suite,
+                    runtime={"implementation": "v"}, index_sha256=None)
+    header = dict(settings, implementations={"after": "v"}, runtimes={})
+    row = dict(_observed("private-session", 30, False), model="m", thinking="low", arm="emend",
+               split=task.split, language=task.language, task=task.name, budget=LONG, family=task.family,
+               seconds=1.4, start=sha(task.files), end=sha(task.files), system=system(task, LONG),
+               task_hash=sha([task.prompt, task.tests]), files=task.files, text="private-answer",
+               calls=[dict(tool="mcp__emend__read", args={}, result="public feedback", error=False)])
+    trial = tmp_path / (task.name + "-emend")
+    trial.mkdir()
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    (trial / "result.json").write_text(json.dumps(row))
+    saved = read_trial(tmp_path, task, "after", header)
+    assert "private" not in str(saved)
+    assert saved["actions"][0]["name"] == "read"
+    for key in ("system", "task_hash", "end", "model", "arm"):
+        (trial / "result.json").write_text(json.dumps({**row, key: "wrong"}))
+        with pytest.raises(ValueError):
+            read_trial(tmp_path, task, "after", header)
+    manifest["runtime"]["implementation"] = "stale"
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    (trial / "result.json").write_text(json.dumps(row))
+    with pytest.raises(ValueError):
+        read_trial(tmp_path, task, "after", header)

@@ -1,0 +1,276 @@
+"""Audit and summarize one cross-revision Luna study without sampling the model."""
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+from hashlib import sha256
+import json
+from pathlib import Path
+import random
+from statistics import median
+
+from benchmarks.agent.curriculum import digest, index_for, release, select
+from benchmarks.agent.public_data import canonical
+from benchmarks.agent.run import LONG, sha, system
+from benchmarks.compare_mcp import ARMS, schedule
+
+TOKENS = ("input", "cache_read", "cache_write", "output")
+METRICS = (*TOKENS, "reasoning", "total_tokens", "turns", "reported_turns", "provider_levels",
+           "seconds", "status", "verified")
+STATUSES = {"ok", "call_limit", "output_limit", "timeout"}
+
+
+def _meter(row, thinking):
+    level = {"off": "none", "minimal": "low"}.get(thinking, thinking)
+    turns = row["turns"]
+    if (turns <= 0 or row["reported_turns"] != turns or row["provider_levels"] != {level: turns}
+            or any(type(row[k]) is not int or row[k] < 0 for k in (*TOKENS, "reasoning", "total_tokens"))
+            or row["total_tokens"] != sum(row[k] for k in TOKENS) or row["total_tokens"] == 0
+            or row["reasoning"] > row["output"]):
+        raise ValueError(f"Unconfirmed token count or provider level for {row['session']}")
+
+
+def validate(records, plan, thinking):
+    """Match against the original order, including discarded sessions and every retry."""
+    records = iter(records)
+    seen = set()
+    active, excluded = [], []
+    for spec in plan:
+        attempt = 0
+        while True:
+            pair = next(records, None)
+            if (not pair or pair["id"] != spec["id"] or pair["order"] != spec["order"]
+                    or pair["attempt"] != attempt or any(a not in pair for a in ARMS)):
+                raise ValueError(f"Missing, repeated or out-of-order pair for {spec['id']}")
+            failed = False
+            for arm in ARMS:
+                row = pair[arm]
+                session = row["session"]
+                if session:
+                    if session in seen:
+                        raise ValueError("Repeated Pi session")
+                    seen.add(session)
+                if row["status"] == "error":
+                    failed = True
+                    continue
+                if not session or row["status"] not in STATUSES or type(row["verified"]) is not bool:
+                    raise ValueError(f"Invalid outcome for {spec['id']}")
+                _meter(row, thinking)
+            if not failed:
+                active.append(pair)
+                break
+            excluded.append(pair)
+            attempt += 1
+    if next(records, None) is not None:
+        raise ValueError("Unexpected extra pair")
+    return active, excluded
+
+
+def _savings(a, b):
+    return round(100 * (a - b) / a, 2) if a else None
+
+
+def summarize(rows):
+    """Use total provider tokens including cache hits. Keep all budget-limited failures."""
+    both = [p for p in rows if all(p[a]["verified"] for a in ARMS)]
+    result = {"pairs": len(rows), "both": len(both)}
+    for arm in ARMS:
+        values = [p[arm] for p in rows]
+        result[arm] = dict(
+            solved=sum(v["verified"] for v in values),
+            calls=sum(len(v["actions"]) for v in values),
+            common_tokens=sum(p[arm]["total_tokens"] for p in both),
+            statuses=dict(Counter(v["status"] for v in values)),
+            **{k: sum(v[k] for v in values) for k in (*TOKENS, "turns", "total_tokens", "reasoning")},
+        )
+    a, b = result["before"], result["after"]
+    result.update(
+        wins=b["solved"] - len(both), losses=a["solved"] - len(both),
+        savings_pct=_savings(a["total_tokens"], b["total_tokens"]),
+        common_savings_pct=_savings(a["common_tokens"], b["common_tokens"]),
+        fewer=sum(p["before"]["total_tokens"] > p["after"]["total_tokens"] for p in rows),
+        median_saved=median(p["before"]["total_tokens"] - p["after"]["total_tokens"] for p in rows),
+    )
+    return result
+
+
+def intervals(rows, families, draws=10000):
+    """Resample clusters of related tasks and translations, preserving each task pair."""
+    totals = defaultdict(lambda: [0, 0, 0, 0])
+    for p in rows:
+        a, b = p["before"], p["after"]
+        t = totals[families[p["id"]]]
+        t[0] += a["total_tokens"]
+        t[1] += b["total_tokens"]
+        t[2] += b["verified"] - a["verified"]
+        t[3] += 1
+    clusters = [totals[k] for k in sorted(totals)]
+    rng = random.Random(8817)
+    tokens, gain = [], []
+    for _ in range(draws):
+        a, b, delta, n = map(sum, zip(*rng.choices(clusters, k=len(clusters))))
+        tokens.append(_savings(a, b))
+        gain.append(round(100 * delta / n, 2))
+    def bounds(xs):
+        xs.sort()
+        return [xs[int(q * (draws - 1))] for q in (0.025, 0.975)]
+    return dict(families=len(clusters), savings_pct=bounds(tokens), solve_delta_pp=bounds(gain))
+
+
+def read_trial(path, task, arm, header):
+    """Validate against this checkout's curriculum, discard Pi messages and local paths."""
+    manifest = json.loads((path / "manifest.json").read_bytes())
+    row = json.loads((path / f"{task.name}-emend/result.json").read_bytes())
+    index = index_for(task)
+    expected = {k: header[k] for k in ("model", "thinking", "budget", "release", "seed")}
+    expected.update(jobs=1, schedule=[[task.name, "emend"]], suite=task.suite,
+                    index_sha256=sha256(index.read_bytes()).hexdigest() if index else None)
+    runtime = manifest.pop("runtime")
+    if manifest != expected or runtime.pop("implementation") != header["implementations"][arm]:
+        raise ValueError(f"Unmatched worker for {task.id} {arm}")
+    key = "lean-project" if task.language == "lean" and not task.mathlib_only else task.language
+    if runtime != header["runtimes"].setdefault(key, runtime):
+        raise ValueError(f"Different runtime for {key}")
+    fields = dict(language=task.language, split=task.split, task=task.name, family=task.family,
+                  arm="emend", start=sha(task.files), task_hash=sha([task.prompt, task.tests]),
+                  system=system(task, header["budget"]), budget=header["budget"],
+                  model=header["model"], thinking=header["thinking"])
+    if any(row.get(k) != v for k, v in fields.items()):
+        raise ValueError(f"Task, model or prompt changed for {task.id} {arm}")
+
+    saved = {k: row.get(k) for k in METRICS}
+    saved["session"] = digest(row["session"]) if row.get("session") else None
+    if row["status"] == "error":
+        return saved
+    actions = []
+    for call in row["calls"]:
+        if not call["tool"].startswith("mcp__emend__"):
+            raise ValueError(f"Unexpected tool for {task.id}")
+        actions.append(dict(name=call["tool"].removeprefix("mcp__emend__"),
+                            arguments=call["args"], error=call.get("error"),
+                            feedback=digest(call["result"]) if "result" in call else None))
+        if call["tool"] == "mcp__emend__prove" and call.get("result", "").startswith("Rejected"):
+            actions[-1]["rejected"] = True
+    saved["actions"] = actions
+    final = task.files.copy()
+    if task.language == "lean":
+        accepted = [(i, c["args"]["proof"]) for i, c in enumerate(row["calls"], 1)
+                    if c["tool"] == "mcp__emend__prove" and c.get("error") is False
+                    and c.get("result") == "VERIFIED"]
+        if next(iter(accepted), (None, None)) != (row["first_success"], row["proof"]):
+            raise ValueError(f"Unmatched proof for {task.id}")
+        saved["submission"] = row["proof"]
+    else:
+        target = json.loads(task.tests)["file"]
+        saved["submission"] = final[target] = row["files"][target]
+        if final != row["files"]:
+            raise ValueError(f"Modified files outside the submission in {task.id}")
+    if sha(final) != row["end"]:
+        raise ValueError(f"Final workspace mismatch for {task.id}")
+    return saved
+
+
+def _inputs(header):
+    if release() != header["release"] or header["budget"] != LONG:
+        raise ValueError("Different curriculum or budget")
+    tasks = {t.id: t for split in header["splits"] for t in select(split=split)}
+    plan = schedule(tasks.values(), header["seed"])
+    if digest(plan) != header["schedule_hash"]:
+        raise ValueError("Different task assignment")
+    return tasks, plan
+
+
+def export(root, destination):
+    """Export a complete, checksummed archive. Never publish the raw Pi logs."""
+    header = json.loads((root / "protocol.json").read_bytes())
+    plan = header.pop("schedule")
+    header.update(schedule_hash=digest(plan), runtimes={}, splits=sorted({p["split"] for p in plan}))
+    tasks, plan = _inputs(header)
+    if {int(p.name) for p in root.iterdir() if p.is_dir()} != set(range(len(plan))):
+        raise ValueError("Missing or extra pair directories")
+    records = []
+    for i, spec in enumerate(plan):
+        directory = root / str(i)
+        folders = sorted(directory.iterdir(), key=lambda p: int(p.name))
+        if not folders:
+            raise ValueError(f"No pair for {spec['id']}")
+        for attempt, folder in enumerate(folders):
+            status = json.loads((folder / "status.json").read_bytes())
+            if folder.name != str(attempt) or list(status) != spec["order"]:
+                raise ValueError(f"Unmatched order in {folder}")
+            pair = dict(id=spec["id"], order=spec["order"], attempt=attempt)
+            for arm in spec["order"]:
+                row = read_trial(folder / arm, tasks[spec["id"]], arm, header)
+                if status[arm] != row["status"]:
+                    raise ValueError(f"Changed outcome in {folder}")
+                pair[arm] = row
+            records.append(pair)
+    validate(records, plan, header["thinking"])
+    header["records_hash"] = digest(records)
+    data = "".join(canonical(x) + "\n" for x in [header, *records])
+    with destination.open("xb") as stream:
+        stream.write(gzip.compress(data.encode(), mtime=0))
+
+
+def load(path):
+    header, *records = map(json.loads, gzip.decompress(path.read_bytes()).splitlines())
+    if header["records_hash"] != digest(records):
+        raise ValueError("Changed results archive")
+    tasks, plan = _inputs(header)
+    rows, excluded = validate(records, plan, header["thinking"])
+    return header, tasks, rows, excluded
+
+
+def report(header, tasks, rows, excluded):
+    groups = defaultdict(list)
+    families = {}
+    for pair in rows:
+        task = tasks[pair["id"]]
+        # Group translations and parameter variants, including across languages.
+        families[task.id] = task.suite, task.family
+        for name in (task.language, task.split, f"{task.split}/{task.language}/{task.suite}"):
+            groups[name].append(pair)
+    return dict(model=header["model"], thinking=header["thinking"], release=header["release"],
+                excluded_pairs=len(excluded), all=summarize(rows), ci95=intervals(rows, families),
+                groups={k: summarize(v) for k, v in sorted(groups.items())})
+
+
+def regrade(tasks, rows, jobs):
+    """Use an independent grader on public submissions and rejected Lean candidates."""
+    from benchmarks.agent.results import regrade as grade
+    def check(item):
+        task, v = item
+        if task.language != "lean" and v["status"] != "ok":
+            if v["verified"]:
+                raise ValueError("Budget-limited programming episode received credit")
+            return 0, 0
+        rejected = [a["arguments"]["proof"] for a in v["actions"]
+                    if a.get("rejected") and a.get("error") is False]
+        grade(task, dict(arm="emend", budget=LONG, rejected=rejected,
+                         submission=v["submission"], verified=v["verified"]))
+        return 1, len(rejected)
+
+    work = [(tasks[p["id"]], p[a]) for p in rows for a in ARMS]
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        checked, rejected = zip(*pool.map(check, work))
+    return dict(grades=sum(checked), budget_failures=len(work)-sum(checked), rejected=sum(rejected))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path, help="Compressed JSON lines with one pair per line")
+    parser.add_argument("--export", type=Path, help="Create the archive from the raw study directory")
+    parser.add_argument("--regrade", action="store_true", help="Run the isolated graders offline")
+    parser.add_argument("--jobs", type=int, default=2)
+    args = parser.parse_args()
+    if args.export:
+        export(args.export, args.archive)
+    header, tasks, rows, excluded = load(args.archive)
+    result = report(header, tasks, rows, excluded)
+    if args.regrade:
+        result["audit"] = regrade(tasks, rows, args.jobs)
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
