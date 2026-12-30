@@ -17,6 +17,46 @@ private def onCarrier (e carrier : Expr) (instances : Array Expr) : Bool :=
   e.getAppFn.isConst && args[0]? == some carrier &&
     (args.extract 1 args.size).all (instances.contains ·)
 
+-- Describe the arguments of a transfer theorem in terms of one arrow.
+-- Slots 0, 1 are the source and target types, 2 is the map and 3 an
+-- optional map back. Keep their order in relations such as LeftInverse.
+private def transfer? (xs : Array Expr) (result : Expr) : MetaM (Option Json) := do
+  let mut types := #[]
+  let mut maps := #[]
+  let mut instances := #[]
+  let mut props := #[]
+  let mut ends := #[]
+  for x in xs do
+    let ty ← inferType x
+    let info := (← x.fvarId!.getDecl).binderInfo
+    if ty.isSort then types := types.push x
+    else if ← isProp ty then props := props.push ty
+    else if ty.isArrow && types.contains ty.bindingDomain! && types.contains ty.bindingBody! then
+      if info == .default then return none
+      let pair := #[ty.bindingDomain!, ty.bindingBody!]
+      if maps.isEmpty then ends := pair
+      else if pair != ends.reverse then return none
+      maps := maps.push x
+    else if info == .instImplicit && types.any (onCarrier ty · instances) then
+      instances := instances.push x
+    else return none
+  if types.size != 2 || maps.isEmpty || maps.size > 2 || ends[0]! == ends[1]! then return none
+  let some target := ends.findIdx? (onCarrier result · instances) | return none
+  let mut requirements : Array (Array Nat) := #[]
+  for prop in props do
+    if !prop.getAppFn.isConst then return none
+    if let some idx := ends.findIdx? (onCarrier prop · instances) then
+      requirements := requirements.push #[idx]
+    else
+      let mut slots : Array Nat := #[]
+      for arg in prop.getAppArgs do
+        if let some idx := maps.idxOf? arg then slots := slots.push (idx + 2)
+        else if !instances.contains arg && !types.contains arg then return none
+      if slots.isEmpty then return none
+      requirements := requirements.push slots
+  if !requirements.any (fun slots => slots.contains 2) then return none
+  return some <| Json.mkObj [("target", toJson target), ("needs", toJson requirements)]
+
 private def signature (c : ConstantInfo) : MetaM Json := do
   let type ← ppExpr c.type
   forallTelescope c.type fun xs result => do
@@ -39,13 +79,16 @@ private def signature (c : ConstantInfo) : MetaM Json := do
         unary := unary && onCarrier ty carrier instances &&
           (← x.fvarId!.getDecl).binderInfo == .instImplicit
         instances := instances.push x
-    return Json.mkObj [
+    let mut fields := [
       ("name", toJson c.name.toString),
       ("type", toJson type.pretty),
       ("explicit", toJson explicit),
       ("unary", toJson (unary && onCarrier result carrier instances)),
       ("needs", toJson needs),
       ("head", toJson (headName result))]
+    if let some descriptor ← transfer? xs result then
+      fields := ("transfer", descriptor) :: fields
+    return Json.mkObj fields
 
 def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)

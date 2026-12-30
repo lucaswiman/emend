@@ -297,6 +297,32 @@ def test_edit_without_component_returns_actionable_error(tmp_path):
     assert path.read_text() == original
 
 
+def test_paired_goal_retrieval_uses_lean_and_shares_common_premises(monkeypatch):
+    from types import SimpleNamespace
+    from emend.mcp import proof
+
+    context = {"X": "Type", "Y": "Type", "p": "A Y", "f": "X → Y", "h": "Continuous f"}
+    def state(*goals):
+        return dict(phase="initial", line=1, column=10,
+                    goals=[dict(goal=g, hypotheses=context) for g in goals])
+    original = state("B X ∧ C X")
+    split = state("B X", "C X")
+    monkeypatch.setattr(proof, "initial_proof_state", lambda sel: original)
+    def verify(sel, script):
+        assert script == "by constructor"
+        return SimpleNamespace(details={"proof_state": split})
+    monkeypatch.setattr(proof, "verify_component_edit", verify)
+    assert proof.opening_state(None) == split
+    catalog = [dict(name="Lib.trans", head="B", needs=["A", "Continuous"], type="demo",
+                    transfer={"needs": [[1], [2]], "target": 0}),
+               dict(name="Lib.finish", head="C", needs=["B"], type="demo", unary=True)]
+    text = proof.recommendations(split, catalog)
+    assert text.count("Lib.trans") == 1 and "Lib.finish" in text
+    assert "B X using f" in text and "C X via" in text
+    monkeypatch.setattr(proof, "verify_component_edit", lambda *args: SimpleNamespace(details={}))
+    assert proof.opening_state(None) == original
+
+
 def test_proof_inspection_only_returns_requested_identifiers(tmp_path, monkeypatch):
     from emend.mcp.proof import check_names
     path = tmp_path / "Test.lean"

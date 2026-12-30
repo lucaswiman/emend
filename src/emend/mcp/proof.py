@@ -11,16 +11,40 @@ from mcp.types import ToolAnnotations
 
 from emend.cli_output import format_proof_state
 from emend.component_selector import parse_extended_selector
-from emend.languages.lean.premises import format_signatures, plan, relevant
+from emend.languages.lean.premises import format_signatures, joint_plan, plan, relevant
 from emend.transform import initial_proof_state, verify_component_edit
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 
+def opening_state(selector):
+    """For conjunctions, preview constructor's subgoals using Lean itself."""
+    state = initial_proof_state(selector)
+    if len(state["goals"]) == 1 and "∧" in state["goals"][0]["goal"]:
+        report = verify_component_edit(selector, "by constructor")
+        preview = report.details.get("proof_state")
+        if preview and len(preview["goals"]) == 2:
+            return preview
+    return state
+
+
 def recommendations(state, catalog):
-    if state["goals"] and (path := plan(catalog, state["goals"][0])):
-        return (format_proof_state(state) + "\nCandidate chain for the first goal in premise order. "
-                "Check all arguments with Lean.\n" + format_signatures(path))
+    goals = state["goals"]
+    path = joint_plan(catalog, goals[:2])
+    scope = "both goals" if path and len(goals) == 2 else "the first goal"
+    if not path and len(goals) > 1:
+        path = plan(catalog, goals[0])
+    if path:
+        includes_map = any(item.get("maps") for item in path)
+        if includes_map:
+            def step(item):
+                maps = " using " + ", ".join(item["maps"]) if item.get("maps") else ""
+                return f"{item['head']} {item['carrier']}{maps} via {format_signatures([item])}"
+            suggestions = "\n".join(step(item) for item in path)
+        else:
+            suggestions = format_signatures(path)
+        return (format_proof_state(state) + f"\nCandidate chain for {scope} in premise order. "
+                "Check all arguments with Lean.\n" + suggestions)
     return (format_proof_state(state) + "\nPossible premises (check all arguments):\n"
             + format_signatures(relevant(catalog, state["goals"])))
 
@@ -81,7 +105,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=4, i
             """Show live goals and an ordered chain of imported lemmas or ranked alternatives."""
             nonlocal state
             if state is None:
-                state = initial_proof_state(selector)
+                state = opening_state(selector)
             return recommendations(state, catalog)
 
     @app.tool()

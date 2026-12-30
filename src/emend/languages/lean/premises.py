@@ -31,58 +31,95 @@ def _atom(text):
     return (_head(words[0]), words[1], negative)
 
 
-def plan(items: list[dict], goal: dict) -> list[dict]:
-    """Find a short chain of single-carrier implications or a contradiction.
+def _instances(items, carriers, arrows):
+    """Ground indexed predicates on the local types and maps in the goal."""
+    for rule in items:
+        if rule.get("unary") and rule["needs"]:
+            for carrier in sorted(carriers):
+                needs = [(name, carrier) for name in rule["needs"]]
+                yield (rule["head"], carrier), needs, dict(rule, carrier=carrier)
+        elif transfer := rule.get("transfer"):
+            slots = transfer["needs"]
+            if len(slots) != len(rule["needs"]):
+                continue
+            reverse = any(3 in positions for positions in slots)
+            for f, (x, y) in arrows.items():
+                others = [g for g, ends in arrows.items() if ends == (y, x)] if reverse else [None]
+                for g in others:
+                    bindings = [x, y, f, g]
+                    target = bindings[transfer["target"]]
+                    needs = [(name, *(bindings[i] for i in args))
+                             for name, args in zip(rule["needs"], slots)]
+                    step = dict(rule, carrier=target, maps=[f, g] if reverse else [f])
+                    yield (rule["head"], target), needs, step
 
-    The Lean index marks rules that apply to one arbitrary type. Compute
-    reachable predicates for each local type separately. Share common steps
-    across prerequisites. This is a retrieval heuristic, not a proof search
-    tactic. It does not know about all typeclass instances or definitional
-    equalities.
+
+def plan(items: list[dict], goal: dict) -> list[dict]:
+    """Find a short chain of implications or a contradiction.
+
+    Distinguish P X from P Y and match relation arguments in order. Only
+    the compiler can confirm unification, coercions and instance synthesis.
     """
-    available = defaultdict(set)
+    paths = {}
     forbidden = set()
-    for ty in goal["hypotheses"].values():
+    arrows = {}
+    for name, ty in goal["hypotheses"].items():
+        words = ty.split()
+        if len(words) == 3 and words[1] == "→" and words[0].isidentifier() and words[2].isidentifier():
+            arrows[name] = (words[0], words[2])
+        elif len(words) == 3 and not ty.startswith("¬") and all(w.isidentifier() for w in words[1:]):
+            paths[(_head(ty), *words[1:])] = []
         if atom := _atom(ty):
             head, carrier, negative = atom
             if negative:
                 forbidden.add((head, carrier))
             else:
-                available[carrier].add(head)
+                paths[head, carrier] = []
     targets = forbidden
     if target := _atom(goal["goal"]):
         head, carrier, negative = target
         if negative:
-            available[carrier].add(head)
+            paths[head, carrier] = []
         else:
             targets = {(head, carrier)}
     elif goal["goal"] != "False":
         return []
 
-    rules = [r for r in items if r.get("unary") and r["needs"]]
+    carriers = {subject for _, subject in targets}
+    carriers.update(subject for ends in arrows.values() for subject in ends)
+    rules = list(_instances(items, carriers, arrows))
 
     def score(path):
         return len(path), sum(r.get("explicit", 0) for r in path), sum(len(r["type"]) for r in path)
 
-    choices = []
-    for target_head, carrier in sorted(targets):
-        paths = {head: [] for head in available[carrier]}
-        for _ in range(10):
-            changed = False
-            for rule in rules:
-                head = rule["head"]
-                if not all(need in paths for need in rule["needs"]):
-                    continue
-                via = {r["name"]: r for need in rule["needs"] for r in paths[need]}
-                path = [*via.values(), rule]
-                if len(path) <= 10 and (head not in paths or score(path) < score(paths[head])):
-                    paths[head] = path
-                    changed = True
-            if not changed:
-                break
-        if paths.get(target_head):
-            choices.append(paths[target_head])
+    for _ in range(10):
+        changed = False
+        for conclusion, needs, rule in rules:
+            if not all(need in paths for need in needs):
+                continue
+            via = {(r["head"], r["carrier"]): r for need in needs for r in paths[need]}
+            path = [*via.values(), rule]
+            if len(path) <= 10 and (conclusion not in paths or score(path) < score(paths[conclusion])):
+                paths[conclusion] = path
+                changed = True
+        if not changed:
+            break
+    choices = [paths[k] for k in sorted(targets) if paths.get(k)]
     return min(choices, key=score, default=[])
+
+
+def joint_plan(items: list[dict], goals: list[dict]) -> list[dict]:
+    """Share derivations between goals in the same local context."""
+    if not goals or any(g["hypotheses"] != goals[0]["hypotheses"] for g in goals[1:]):
+        return []
+    steps = {}
+    for goal in goals:
+        path = plan(items, goal)
+        if not path:
+            return []
+        for item in path:
+            steps.setdefault((item["head"], item["carrier"]), item)
+    return list(steps.values())
 
 
 def relevant(items: list[dict], goals: list[dict], limit=8) -> list[dict]:
