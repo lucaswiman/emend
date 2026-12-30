@@ -2,6 +2,21 @@
 
 See the [comparison protocol](MCP_PROTOCOL.md) for the frozen revisions, reasoning levels, sampling, budgets, checks and commands. The [original gym study](RESULTS.md) covers the individual topology curricula and deterministic controls.
 
+## First complete comparison
+
+With prompts and low reasoning held fixed, changing the tools and proof feedback alone saved **12.27%** of provider tokens across 855 tasks. Luna solved nine tasks it previously missed and missed twelve it previously solved. The 95% family bootstrap interval for savings was −3.78% to 26.19%. The pass-rate difference was −0.35 percentage points with an interval of −1.38 to +0.62 points. Both intervals include zero.
+
+| Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
+|---|---:|---:|---:|---:|---:|
+| All | 855 | 820 → 817 | 8,324,812 → 7,303,492 | 12.27% | 6.79% |
+| Lean | 321 | 292 → 288 | 6,514,429 → 5,868,757 | 9.91% | 5.91% |
+| Python | 174 | 172 → 173 | 717,632 → 439,235 | 38.79% | 9.39% |
+| Rust | 180 | 180 → 178 | 534,853 → 490,705 | 8.25% | 8.10% |
+| TypeScript | 180 | 176 → 178 | 557,898 → 504,795 | 9.52% | 6.93% |
+| Test split | 194 | 171 → 167 | 4,907,570 → 4,048,151 | 17.51% | 13.31% |
+
+Both arms solved 808 tasks. On 623 of them the newer interface used fewer tokens. The median paired saving across all tasks was 196 tokens. Cached input fell by 832,194 tokens. Output rose from 306,851 to 344,540 tokens. The intervention reduced repeated context even as calls rose from 2,652 to 2,764. Two infrastructure failures superseded both sides of the affected pairs, excluding 455,013 recorded tokens. A common grader confirmed all 1,710 outcomes and 1,400 rejected proof submissions.
+
 ## Training experiments
 
 These are paired tuning runs. None of these sessions contribute to the complete comparisons. The code experiments reused a fixed selection of 33 training tasks. The Lean experiments used the same 36 training tasks with thinking off. Every pair and every repetition started with fresh sessions.
@@ -20,12 +35,14 @@ Simply including the starter left 23 initial reads in 33 tasks. Directing the po
 
 For each bundled extension we asked Luna to make a small two-site edit in a new project, once through the default project tools and once through `--file`. The independent check requires a successful run, the exact expected file contents, no other files and a successful Tree-sitter parse. All 19 extensions have tests for structural search, rewrite, literal edits, undo and lint checks. These probes cover editing behavior. They do not measure semantic correctness in every dialect.
 
-| Revision | Project | File | Combined tokens |
-|---|---:|---:|---:|
-| `b274031` | 17/19 | 19/19 | 107,411 |
-| `06766bf` | 19/19 | 19/19 | 88,501 |
+| Revision | Thinking | Project | File | Combined tokens |
+|---|---|---:|---:|---:|
+| `b274031` | Low | 17/19 | 19/19 | 107,411 |
+| `06766bf` | Low | 19/19 | 19/19 | 88,501 |
+| `d83840f` | Low | 19/19 | 19/19 | 83,895 |
+| `d83840f` | Off | 19/19 | 19/19 | 89,515 |
 
-On the first run, two Jinja edits were missing or incomplete despite normal Pi exits. We made previews explicit and directed an authorized agent to save each requested change with `apply=true`. The second run repeated the entire set. One CommonJS task took two failed search calls before recovering. These examples are small, and several extensions share the same task. The two runs are a smoke check.
+On the first run, two Jinja edits were missing or incomplete despite normal Pi exits. We made previews explicit and directed an authorized agent to save each requested change with `apply=true`. One CommonJS task took two failed search calls before recovering on the second run. The low run at `d83840f` had no tool errors. The off run had one failed `check` call after the TSX edit. These examples are small, and several extensions share the same task. Treat them as smoke checks. Reasoning off took more tokens here even though both settings made every edit.
 
 Recheck the archived [extension runs](results/mcp/) with `python -m benchmarks.mcp_examples PATH.jsonl`. The earlier run returns an unsuccessful exit status for its two missed edits. Supply `--run` and a fresh path to sample new sessions.
 

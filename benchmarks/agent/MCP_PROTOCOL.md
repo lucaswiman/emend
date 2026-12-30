@@ -25,6 +25,7 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `direct-train` | `204d1d8` | `55b3e89` | low → low | 7814 | 2 | Code sample |
 | `proof-train` | `204d1d8` | `6677b21` | off → off | 9171 | 2 | Lean sample |
 | `lookup-train` | `6677b21` | `b274031` | off → off | 9171 | 3 | Lean sample |
+| `brief-train` | `d83840f` | `1a309ba` | off → off | 30011 | 2 | All Lean training |
 
 The first comparison holds the prompts fixed while pruning the file tools and changing proof feedback. The two direct comparisons include the revised MCP, prompts, starter presentation, and automatic checks. The control comparison keeps the revision and system prompt fixed. `--before-env raw` removes goal-directed retrieval, expanded imported search, structural rewriting and repeated-call hints. The raw policy retains literal edits, checks and compiler feedback. Input/output tasks present the same `write` action to both sides and serve as a negative control.
 
@@ -48,6 +49,7 @@ python -m benchmarks.compare_results "$d/direct-low.jsonl.gz" \
   --disjoint-with "$d/low.jsonl.gz" "$d/direct-off.jsonl.gz" "$d/control-off.jsonl.gz"
 python -m benchmarks.compare_results "$d/direct-low.jsonl.gz" --regrade --jobs 3
 python -m benchmarks.mcp_examples "$d/extensions-06766bf.jsonl"
+python -m benchmarks.mcp_examples "$d/extensions-off-d83840f.jsonl" --thinking off
 ```
 
 The archive loader reconstructs the schedule, checks its digest, validates every pair including exclusions, and rejects duplicate sessions or mismatched provider levels and counts. Regrading runs the independent grader on the recorded submissions and checks that rejected proof candidates still fail. Use the full RL examples for strict comparisons of all recorded observations, including the initial state and budgets.
@@ -99,6 +101,7 @@ python -m benchmarks.compare_mcp --before "$base/3211595" --after "$base/06766bf
   --out "$base/run" --seed 19037 --split all --thinking low --jobs 5 --retries 2
 python -m benchmarks.compare_results "$base/run.jsonl.gz" --export "$base/run"
 python -m benchmarks.mcp_examples "$base/extensions.jsonl" --run
+python -m benchmarks.mcp_examples "$base/extensions-off.jsonl" --run --thinking off
 ```
 
 For the lower setting use `--thinking low --after-thinking off --seed 55459`. For the active control use `06766bf` on both sides and `--before-env raw --thinking off --seed 617993`. Give each run a fresh output path. For a short check, add `--limit 4` to the paired command. To complete that same schedule, replace `--limit 4` with `--resume` and keep the other inputs identical. Export requires the complete schedule. The extension checks test both Pi editing modes against exact expected bytes and a Tree-sitter parse. They are independent of the gym.

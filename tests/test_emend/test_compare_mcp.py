@@ -330,6 +330,9 @@ def test_example_audit_rejects_duplicate_or_incomplete_sessions():
     rows = [dict(_observed(str(i), 120, True), scope=c.scope, name=c.name, source=c.expected, files=[c.name])
             for i, c in enumerate(cases())]
     assert audit(rows)
+    with pytest.raises(ValueError, match="provider level"):
+        audit(rows, "off")
+    assert audit([dict(r, provider_levels={"none": 1}, reasoning=0) for r in rows], "off")
     with pytest.raises(ValueError):
         audit(rows[:-1])
     with pytest.raises(ValueError):

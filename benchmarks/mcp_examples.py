@@ -13,7 +13,7 @@ from emend.pi import DEFAULT_MODEL
 
 from benchmarks.agent.curriculum import digest
 from benchmarks.agent.isolate import _implementation
-from benchmarks.compare_mcp import TOKENS, launcher, validate_meter
+from benchmarks.compare_mcp import THINKING, TOKENS, launcher, validate_meter
 
 
 @dataclass(frozen=True)
@@ -71,14 +71,14 @@ def passed(case, row):
             and validate_syntax(row["source"], case.name.split(".")[-1], fragment=False))
 
 
-def run(case):
+def run(case, thinking):
     with tempfile.TemporaryDirectory(prefix="emend-example-") as folder:
         path = Path(folder) / case.name
         path.write_bytes(case.source.encode())
         scope = ["--file", case.name] if case.scope == "file" else []
         result = subprocess.run(
             [sys.executable, "-m", "emend.pi", "--project", folder, "--apply", "--json",
-             "--model", DEFAULT_MODEL, "--thinking", "low", "--max-calls", "12", "--timeout", "180",
+             "--model", DEFAULT_MODEL, "--thinking", thinking, "--max-calls", "12", "--timeout", "180",
              *scope, case.prompt], stdout=subprocess.PIPE, timeout=230,
         )
         raw = json.loads(result.stdout)
@@ -92,7 +92,7 @@ def run(case):
                                            "reasoning", "total_tokens", "status")})
 
 
-def audit(rows):
+def audit(rows, thinking="low"):
     seen = set()
     successes = 0
     for case, row in zip(cases(), rows, strict=True):
@@ -100,12 +100,12 @@ def audit(rows):
                 or not row["session"] or row["session"] in seen):
             raise ValueError("Changed case order or missing or reused session")
         seen.add(row["session"])
-        validate_meter(row, "low")
+        validate_meter(row, thinking)
         if passed(case, row):
             successes += 1
         else:
             print("Failed", case.scope, case.name)
-    print(f"{successes}/{len(rows)} exact edits, {sum(r['total_tokens'] for r in rows)} tokens")
+    print(f"{thinking=}, {successes}/{len(rows)} exact edits, {sum(r['total_tokens'] for r in rows)} tokens")
     return successes == len(rows)
 
 
@@ -113,20 +113,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--run", action="store_true", help="Sample fresh Pi sessions and save the results")
+    parser.add_argument("--thinking", choices=THINKING, help="Use this setting when sampling or require it in an archive")
     args = parser.parse_args()
     plan = digest([asdict(c) for c in cases()])
     if args.run:
+        thinking = args.thinking or "low"
         with args.archive.open("x") as stream:
-            manifest = dict(implementation=_implementation(), launcher=launcher(), model=DEFAULT_MODEL, plan=plan)
+            manifest = dict(implementation=_implementation(), launcher=launcher(), model=DEFAULT_MODEL,
+                            thinking=thinking, plan=plan)
             print(json.dumps(manifest), file=stream, flush=True)
             for case in cases():
-                row = run(case)
+                row = run(case, thinking)
                 print(case.scope, case.name, row["status"], passed(case, row), row["total_tokens"], flush=True)
                 print(json.dumps(row), file=stream, flush=True)
     header, *rows = map(json.loads, args.archive.read_bytes().splitlines())
     if header["model"] != DEFAULT_MODEL or header["plan"] != plan:
         parser.error("Unexpected model or changed examples")
-    return int(not audit(rows))
+    thinking = header.get("thinking", "low")  # Original extension probes always sampled at low.
+    if thinking not in THINKING or args.thinking and args.thinking != thinking:
+        parser.error("Unexpected thinking setting")
+    return int(not audit(rows, thinking))
 
 
 if __name__ == "__main__":
