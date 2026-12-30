@@ -10,12 +10,12 @@ if TYPE_CHECKING:
 
 from emend.errors import BUG_EXCEPTIONS
 from emend.language_registry import require_semantic_edits
-from emend.edit_session import write_source
+from emend.edit_session import current_edit_session, normalize_newlines, publish_changes, write_source
 
 logger = logging.getLogger(__name__)
 
 
-def _publish_edits(edits: dict[str, tuple[str, str]], apply: bool) -> dict[str, str]:
+def _publish_edits(edits: dict[str, tuple[str, str]], apply: bool, *, existing=False) -> dict[str, str]:
     """Render and optionally publish a fully computed set of file edits."""
     from .components import _generate_diff
     diffs = {path: _generate_diff(path, before, after)
@@ -23,9 +23,12 @@ def _publish_edits(edits: dict[str, tuple[str, str]], apply: bool) -> dict[str, 
     for path in diffs:
         _validate_parent_directory(Path(path))
         from emend import emend_core
-        if not emend_core.validate_syntax(edits[path][1], Path(path).suffix.lstrip("."), fragment=False):
+        if not emend_core.validate_syntax(normalize_newlines(edits[path][1]), Path(path).suffix.lstrip("."), fragment=False):
             raise ValueError(f"Planned edit would produce invalid syntax: {path}")
-    if apply:
+    if apply and existing and current_edit_session() is None:
+        # The native resolver works on the exact UTF-8 bytes it read.
+        publish_changes({Path(p): (edits[p][0].encode(), edits[p][1].encode()) for p in diffs})
+    elif apply:
         for path in diffs:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             write_source(path, edits[path][1])
@@ -143,7 +146,7 @@ def rename_symbol(
             f"Cannot safely rename {target_qn}: wildcard re-export in "
             f"{wildcard_reexport} has no symbol token to update"
         )
-    return _publish_edits(edits, apply)
+    return _publish_edits(edits, apply, existing=True)
 
 
 def move_symbol(

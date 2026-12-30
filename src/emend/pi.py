@@ -214,7 +214,7 @@ def _file_session(args, flags, folder):
 
 def edit_file(args, task, prompt):
     """Stage a single-file edit. A normal session and a parseable result permit publication."""
-    from emend.edit_session import _generate_diff, encode_like, publish_verified_source
+    from emend.edit_session import _generate_diff, encode_like, normalize_newlines, publish_verified_source
     from emend.emend_core import validate_syntax
     from emend.file_context import with_source
     from emend.language_registry import is_source_file
@@ -228,7 +228,7 @@ def edit_file(args, task, prompt):
     system = (prompt or FILE_PROMPT) + (
         "\nEdit the temporary copy with the tools. Checks cover syntax only. Do not claim tests ran.")
     if prompt is None and len(original) <= 4096:
-        task = with_source(task, relative, original.decode().replace("\r\n", "\n"), assist=True)
+        task = with_source(task, relative, normalize_newlines(original.decode()), assist=True)
     else:
         task = f"{relative}\n{task}"
     flags = agent_args(args.model, args.thinking, system, task)
@@ -239,7 +239,7 @@ def edit_file(args, task, prompt):
         if staged.is_symlink() or not staged.is_file():
             raise ValueError("Invalid staged source")
         edited = encode_like(original, staged.read_bytes().decode())
-    valid = validate_syntax(edited.decode(), path.suffix[1:], fragment=False)
+    valid = validate_syntax(normalize_newlines(edited.decode()), path.suffix[1:], fragment=False)
     result.update(syntax_ok=valid, applied=False,
                   diff=_generate_diff(str(relative), original.decode(), edited.decode()))
     if result["status"] == "ok" and not valid:

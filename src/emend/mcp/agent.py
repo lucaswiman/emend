@@ -28,7 +28,7 @@ def _bounded(fn):
     def call(*args, **kwargs):
         try:
             result = fn(*args, **kwargs)
-        except (ValueError, FileNotFoundError, PermissionError) as error:
+        except (ValueError, OSError) as error:
             raise ToolError(str(error)) from error
         if len(result) <= 4096:
             return result
@@ -141,7 +141,7 @@ def edit(path: Nonempty, old: Nonempty, new: str, all_matches: StrictBool = Fals
     after = encode_like(before, source)
     if before == after:
         return "No change."
-    if not emend_core.validate_syntax(after.decode(), file.suffix[1:], fragment=False):
+    if not emend_core.validate_syntax(source, file.suffix[1:], fragment=False):
         raise ToolError(f"Edit would produce invalid syntax in {path}. No change.")
     if not apply:
         return _generate_diff(path, before.decode(), after.decode())

@@ -1443,3 +1443,55 @@ def test_scoped_check_uses_rules_in_the_target_project(tmp_path, monkeypatch):
     check = _agent_tools()["check"]
     assert "inner" in check(str(src))
     assert "inner" in check("repo/src/a.py")
+
+
+@pytest.mark.parametrize("endings", [
+    (b"\r\n", b"\r\n", b"\r\n"),
+    (b"\n", b"\r\n", b"\n"),
+    (b"\r", b"\r", b"\r"),
+])
+def test_project_edits_preserve_line_endings(tmp_path, monkeypatch, endings):
+    monkeypatch.chdir(tmp_path)
+    tools = _agent_tools()
+    file = tmp_path / "a.py"
+    a, b, c = endings
+    original = b"def f():" + a + b"    return old(1)" + b + b"f()" + c
+    file.write_bytes(original)
+    fragment = tools["read"](file.name).splitlines()[1]
+    tools["edit"](file.name, fragment, "    return old(2)", apply=True)
+    assert file.read_bytes() == original.replace(b"1", b"2")
+    tools["rewrite"](file.name, "old($X)", "fresh($X)", apply=True)
+    assert file.read_bytes() == original.replace(b"old(1)", b"fresh(2)")
+    tools["set_component"]("a.py::f[body]", "return old(3)", apply=True)
+    assert file.read_bytes() == original.replace(b"1", b"3")
+    tools["rename"]("a.py::f", "g", apply=True)
+    assert file.read_bytes() == original.replace(b"1", b"3").replace(b"f()", b"g()")
+
+
+@pytest.mark.parametrize("action", ["rewrite", "rename"])
+def test_project_save_failure_rolls_back_earlier_files(tmp_path, monkeypatch, action):
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    before = {"a.py": b"def old(x):\r\n    return x\r\nold(1)\r\n",
+              "b.py": b"from a import old\nold(2)\n"}
+    for name, content in before.items():
+        (tmp_path / name).write_bytes(content)
+    replace = os.replace
+    attempts = []
+
+    def fail_second(src, dst):
+        if dst.name not in before:
+            return replace(src, dst)
+        attempts.append(dst)
+        if len(attempts) == 2:
+            raise PermissionError("simulated save failure")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_second)
+    args = (".", "old($X)", "fresh($X)") if action == "rewrite" else ("a.py::old", "fresh")
+    with pytest.raises(ToolError, match="simulated save failure"):
+        _agent_tools()[action](*args, apply=True)
+    assert len(attempts) == 3
+    assert {p: (tmp_path / p).read_bytes() for p in before} == before
+    assert not list(tmp_path.glob(".emend-*"))

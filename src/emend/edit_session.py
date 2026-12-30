@@ -18,6 +18,11 @@ def current_edit_session():
     return _active.get()
 
 
+def normalize_newlines(text: str) -> str:
+    """Use the same text coordinates as a universal-newline read."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read_source(path: str | Path) -> str:
     session = _active.get()
     return session.read(path) if session else Path(path).read_text()
@@ -25,6 +30,7 @@ def read_source(path: str | Path) -> str:
 
 def write_source(
     path: str | Path, source: str, *, extension: str | None = None, validated: bool = False,
+    original: str | None = None,
 ) -> None:
     session = _active.get()
     if session:
@@ -33,6 +39,14 @@ def write_source(
         session.staged[path] = (source, extension or path.suffix.lstrip("."))
         if not validated:
             session.needs_validation.add(path)
+    elif original is not None:
+        path = Path(path)
+        before = path.read_bytes()
+        if normalize_newlines(before.decode()) != original:
+            raise ValueError(f"Source changed during editing: {path}")
+        after = encode_like(before, source)
+        if before != after:
+            publish_verified_source(path, before, after)
     else:
         Path(path).write_text(source)
 
@@ -41,7 +55,7 @@ class EditSession:
     """Compose existing-file edits; publish only after every operation succeeds."""
 
     def __init__(self):
-        self.original: dict[Path, str] = {}
+        self.original: dict[Path, bytes] = {}
         self.staged: dict[Path, tuple[str, str]] = {}
         # A mixed batch still needs whole-file validation if any operation
         # lacked a more precise check of the edited declarations.
@@ -58,35 +72,39 @@ class EditSession:
 
     def read(self, path: str | Path) -> str:
         path = Path(path).resolve()
+        if path in self.staged:
+            return self.staged[path][0]
         if path not in self.original:
-            self.original[path] = path.read_text()
-        return self.staged.get(path, (self.original[path], ""))[0]
+            self.original[path] = path.read_bytes()
+        return normalize_newlines(self.original[path].decode())
 
     def publish(self, apply: bool) -> str:
         from emend import emend_core
 
-        changed = {path: (source, ext) for path, (source, ext) in self.staged.items()
-                   if source != self.original[path]}
-        for path, (source, ext) in changed.items():
+        changed = {}
+        for path, (source, ext) in self.staged.items():
+            before = self.original[path]
+            after = encode_like(before, source)
+            if before == after:
+                continue
             if path in self.needs_validation and not emend_core.validate_syntax(source, ext, fragment=False):
                 raise ValueError(f"Planned edit would produce invalid syntax: {path}")
+            changed[path] = before, after
         for path, original in self.original.items():
-            if path.read_text() != original:
+            if path.read_bytes() != original:
                 raise ValueError(f"Source changed during batch planning: {path}")
-        output = "".join(_generate_diff(str(path), self.original[path], source)
-                         for path, (source, _) in changed.items())
+        output = "".join(_generate_diff(str(path), before.decode(), after.decode())
+                         for path, (before, after) in changed.items())
         if apply:
-            for path, (source, _) in changed.items():
-                path.write_text(source)
+            publish_changes(changed)
         return output
 
 
 def literal_edit(original: bytes, old: str, new: str, *, all_matches: bool,
                  max_bytes: int | None = None) -> tuple[str, int]:
     """Plan a literal edit using the same line endings as the read action."""
-    source = original.decode().replace("\r\n", "\n")
-    old = old.replace("\r\n", "\n")
-    new = new.replace("\r\n", "\n")
+    source = normalize_newlines(original.decode())
+    old, new = normalize_newlines(old), normalize_newlines(new)
     if not old:
         raise ValueError("No change. Give a nonempty fragment from read.")
     count = source.count(old)
@@ -101,10 +119,54 @@ def literal_edit(original: bytes, old: str, new: str, *, all_matches: bool,
 
 
 def encode_like(original: bytes, source: str) -> bytes:
-    """Encode replacement text with the original file's CRLF convention."""
-    if b"\r\n" in original and original.count(b"\n") == original.count(b"\r\n"):
-        source = source.replace("\r\n", "\n").replace("\n", "\r\n")
-    return source.encode()
+    """Keep original line endings even when tools see normalized text."""
+    if b"\r" not in original:
+        return source.encode()
+    source = normalize_newlines(source)
+    if b"\n" not in original:
+        return source.replace("\n", "\r").encode()
+    if original.count(b"\r") == original.count(b"\n") == original.count(b"\r\n"):
+        return source.replace("\n", "\r\n").encode()
+
+    # Only mixed files need line alignment. Keep the original terminators
+    # of surviving lines and pair up replaced lines within each hunk.
+    before = original.splitlines(keepends=True)
+    after = source.encode().split(b"\n")
+    endings = [b"\n"] * (len(after) - 1)
+    matcher = difflib.SequenceMatcher(None, original.splitlines(), after)
+    for _, i, j, k, l in matcher.get_opcodes():
+        for old, new in zip(before[i:j], range(k, min(l, len(endings)))):
+            if old.endswith((b"\r", b"\n")):
+                endings[new] = old[len(old.rstrip(b"\r\n")):]
+    return b"".join(line + ending for line, ending in zip(after, endings)) + after[-1]
+
+
+def publish_changes(changes: dict[Path, tuple[bytes, bytes]]) -> None:
+    """Replace existing files one at a time, undoing earlier saves on failure."""
+    from emend.language_plugins import VerificationError
+
+    if len(changes) > 1:
+        for path, (before, _) in changes.items():
+            with path.open("r+b") as source:
+                if source.read() != before:
+                    raise VerificationError(f"Source changed during planning: {path}")
+    saved = []
+    try:
+        for path, (before, after) in changes.items():
+            publish_verified_source(path, before, after)
+            saved.append(path)
+    except (OSError, VerificationError) as failure:
+        unrestored = []
+        for path in reversed(saved):
+            before, after = changes[path]
+            try:
+                # Never roll back over an intervening edit.
+                publish_verified_source(path, after, before)
+            except (OSError, VerificationError) as error:
+                unrestored.append(f"{path} ({error})")
+        if unrestored:
+            raise VerificationError(f"{failure}. Could not restore {', '.join(unrestored)}") from failure
+        raise
 
 
 def publish_verified_source(path: Path, original: bytes, candidate: bytes) -> None:
@@ -123,7 +185,7 @@ def publish_verified_source(path: Path, original: bytes, candidate: bytes) -> No
             os.fsync(temporary.fileno())
         # Only serialize publication. A racing writer may have opened the
         # old inode, so compare against the path again under the lock.
-        with path.open("rb") if os.name == "posix" else nullcontext() as guard:
+        with path.open("r+b") if os.name == "posix" else nullcontext() as guard:
             if guard is not None:
                 import fcntl
                 try:
