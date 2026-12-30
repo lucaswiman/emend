@@ -22,6 +22,30 @@ from emend.type_oracle import (
 )
 
 
+def test_workspace_cleanup_only_releases_stores_under_that_root(tmp_path, monkeypatch):
+    root = tmp_path / "run"
+    projects = [root, root / "sub", tmp_path / "run2"]
+    for project in projects:
+        project.mkdir()
+        (project / "pyproject.toml").touch()
+    stores = [AnalysisStore.open(p) for p in projects]
+    handles = [store.connection() for store in stores]
+    for store in stores:
+        store.write(lambda conn: conn.execute("CREATE TABLE sample (n)"))
+    AnalysisStore.close_under(root)
+
+    for store, handle in zip(stores[:2], handles[:2]):
+        assert AnalysisStore.existing_for_path(store.project_root) is None
+        assert not store._writers
+        with pytest.raises(sqlite3.ProgrammingError):
+            handle.execute("SELECT 1")
+    assert AnalysisStore.open(projects[2]) is stores[2]
+    assert handles[2].execute("SELECT COUNT(*) FROM sample").fetchone() == (0,)
+    cache = tmp_path / "next"
+    monkeypatch.setenv("EMEND_ANALYSIS_CACHE_DIR", str(cache))
+    assert AnalysisStore.open(root).cache_dir.is_relative_to(cache)
+
+
 def test_external_analysis_cache_separates_projects_and_covers_artifacts(tmp_path, monkeypatch):
     cache = tmp_path / "scratch"
     monkeypatch.setenv("EMEND_ANALYSIS_CACHE_DIR", str(cache))

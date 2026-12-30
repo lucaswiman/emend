@@ -252,6 +252,24 @@ class AnalysisStore:
             return store
 
     @classmethod
+    def close_under(cls, directory: str | Path) -> None:
+        """Release shared stores before discarding a temporary workspace.
+
+        Call after all users of this directory have finished. A later open
+        at the same path gets a new owner, including a fresh cache location.
+        """
+        root = Path(directory).resolve()
+        with cls._instances_lock:
+            keys = [
+                key for key, store in cls._instances.items()
+                if store._owner_pid == os.getpid() and store.project_root.is_relative_to(root)
+            ]
+            stores = [cls._instances.pop(key) for key in keys]
+        # Writer shutdown may wait on code that uses the registry.
+        for store in stores:
+            store.close()
+
+    @classmethod
     def existing_for_path(cls, path: str | Path) -> "AnalysisStore" | None:
         """Return the most specific open owner containing *path*, if any."""
         resolved = Path(path).resolve()
