@@ -16,21 +16,16 @@ import time
 
 
 DEFAULT_MODEL = "gpt-6-luna"
-_EDIT_GUIDE = """Prefer rewrite for repeated code. To replace a name everywhere in code, use the bare
-name as the pattern. To change a call's shape, use captures like send($A, $B).
-edit matches literal text even in strings and comments. Include unique context."""
-DEFAULT_PROMPT = f"""If given a file, read it first. Use search with mode=text for literal text.
-{_EDIT_GUIDE}
-For symbols use search, then its file.py::name for references or rename.
-Preview multi-file changes first. Stay in scope and report what you verified."""
+DEFAULT_PROMPT = """If given a file, read it first. For literal text use search with mode=text and edit.
+Use rewrite for repeated expressions with varying arguments. For symbols use search,
+then the returned file.py::name for references or rename. Preview multi-file changes first.
+Stay in scope and report what you verified."""
 CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
-FILE_PROMPT = f"""If given the complete source, start with rewrite or edit. Otherwise read first.
-{_EDIT_GUIDE}
-For example, rewrite(pattern="send", replacement="emit") also changes declarations.
-For a subset, match the full construct. Check the reported count.
-Preserve arguments. Parenthesize captures under a new operator. Keep the final newline.
-Fix errors and report what changed."""
+FILE_PROMPT = """If given the complete source, start with an edit. Use read only after a change
+or if the source is missing. For repeated calls try rewrite.
+Preserve arguments verbatim. Add parentheses only when applying a new operator to a capture.
+For local edits replace unique text. Check feedback and correct errors. Report what changed."""
 
 
 def agent_args(model: str, thinking: str, system: str, task: str) -> list[str]:
