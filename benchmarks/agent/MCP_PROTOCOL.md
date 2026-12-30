@@ -79,7 +79,12 @@ python -m benchmarks.replay_mcp "$d/direct-low.jsonl.gz" --arm after \
   --checkout "$base/06766bf" --jobs 3 --pi-client
 ```
 
-The compact replay sends each action to a fresh `EmendEnv` and checks feedback, the final submission digest and reward against the frozen runtime. Pi's final message maps to the environment's `finish`. By default, a different error string fails replay. With `--pi-client`, a missing or extra field that Pi rejected before dispatch can be counted separately if the environment also rejects it and the exact Pi error hash can be reproduced from the schema and arguments. The check still covers all subsequent actions and final grading. Restrict playback to one task with `--task language/suite/name`.
+The compact replay sends actions to a fresh `EmendEnv` and checks feedback, the final submission digest and reward against the frozen runtime. Pi's final message maps to the environment's `finish`. Restrict playback to one task with `--task language/suite/name`.
+
+By default a different error string or any action after termination fails replay. The optional `--pi-client` flag audits two differences in client behavior and counts the affected sessions separately.
+
+* Pi can reject a missing or extra field before dispatch. The environment must also reject the action, and the schema and arguments must reproduce the exact Pi error hash. Subsequent actions and final grading are still checked.
+* Pi can continue talking to the MCP after the last permitted proof. In that case a second fresh MCP worker replays the entire sequence and checks every response. The proof server must refuse further submissions, the original file must remain unchanged, and the session must respect the call limit. The gym stops at its original terminal transition. Later calls still count toward provider usage and cannot earn a reward.
 
 ## Sample new sessions
 

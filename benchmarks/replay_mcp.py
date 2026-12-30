@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
-from benchmarks.agent.curriculum import digest, release, select
-from benchmarks.agent.rl import EmendEnv
+from benchmarks.agent.curriculum import digest, index_for, release, select
+from benchmarks.agent.isolate import read_sources, write_sources
+from benchmarks.agent.rl import EmendEnv, session
 
 
 def pi_field_error(event, schema):
@@ -28,10 +30,42 @@ def pi_field_error(event, schema):
     return digest(text) == event["feedback"]
 
 
+def check_feedback(i, event, result, error, schemas):
+    if error == event["error"] and digest(result) == event["feedback"]:
+        return 0
+    if error and event["name"] in schemas and pi_field_error(event, schemas[event["name"]]):
+        return 1
+    raise ValueError(f"different feedback at call {i} ({event['name']})")
+
+
+def verify_pi_session(task, environment, budget, events, end, schemas):
+    """A Pi process can still be alive after the gym terminates at the proof limit.
+
+    Replay the full conversation on a second isolated MCP server. This cannot
+    extend the gym budget or change the graded submission.
+    """
+    with tempfile.TemporaryDirectory(prefix="emend-transport-") as folder:
+        workspace = Path(folder) / "trial"
+        write_sources(workspace, task.files)
+        preflight = 0
+        with session(workspace, task, environment, index_for(task), budget) as client:
+            for i, event in enumerate(events, 1):
+                name = event["name"]
+                if name not in schemas or name == "finish":
+                    raise ValueError(f"invalid MCP action at call {i}")
+                result, error = client.call(name, event["arguments"])
+                preflight += check_feedback(i, event, result, error, schemas)
+                if i > end and name == "prove" and not error and result != "No submissions remaining.":
+                    raise ValueError(f"proof evaluated after termination at call {i}")
+        if read_sources(workspace, task.files) != task.files:
+            raise ValueError("changed Lean source during Pi replay")
+        return preflight
+
+
 def play(task, row, seed, budget, runtime, *, pi_client=False, environment="emend"):
     """No model calls. Pi's final text is the RL finish action."""
     done = cut = False
-    preflight = 0
+    preflight = extra = 0
     with EmendEnv(language=task.language, suite=task.suite, split=task.split, arm=environment, seed=seed,
                   max_calls=budget["max_calls"], attempts=budget["attempts"]) as env:
         initial, _ = env.reset(options={"id": task.id})
@@ -40,13 +74,13 @@ def play(task, row, seed, budget, runtime, *, pi_client=False, environment="emen
             raise ValueError("runtime mismatch")
         for i, event in enumerate(row["actions"], 1):
             if done or cut:
-                raise ValueError(f"call {i} after termination")
+                if not pi_client or task.language != "lean" or len(row["actions"]) > budget["max_calls"]:
+                    raise ValueError(f"call {i} after termination")
+                extra = len(row["actions"]) - i + 1
+                preflight = verify_pi_session(task, environment, budget, row["actions"], i - 1, schemas)
+                break
             obs, reward, done, cut, _ = env.step(dict(name=event["name"], arguments=event["arguments"]))
-            if obs["error"] != event["error"] or digest(obs["result"]) != event["feedback"]:
-                if obs["error"] and event["name"] in schemas and pi_field_error(event, schemas[event["name"]]):
-                    preflight += 1
-                    continue
-                raise ValueError(f"different feedback at call {i} ({event['name']})")
+            preflight += check_feedback(i, event, obs["result"], obs["error"], schemas)
         if not (done or cut):
             _, reward, *_ = env.step({"name": "finish"})
         files, proof = task.files.copy(), row["submission"]
@@ -55,7 +89,7 @@ def play(task, row, seed, budget, runtime, *, pi_client=False, environment="emen
             proof = None
         if env.trace()["submission"] != digest([files, proof]) or reward != float(row["verified"]):
             raise ValueError("different final submission or reward")
-    return preflight
+    return preflight, extra
 
 
 def main():
@@ -65,7 +99,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--task", action="append", help="Only these task IDs")
     parser.add_argument("--pi-client", action="store_true",
-                        help="Also verify Pi pre-dispatch errors, reporting those episodes separately")
+                        help="Also verify Pi field errors and post-terminal MCP replies separately")
     parser.add_argument("--checkout", type=Path, help="Checkout with the matching native extension in src/emend")
     args = parser.parse_args()
     if args.jobs < 1:
@@ -104,19 +138,21 @@ def main():
             print(task.id, exc, flush=True)
             return None
 
-    exact = client = errors = 0
+    exact = client = errors = extra = 0
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for n, result in enumerate(pool.map(audit, active), 1):
-            if result == 0:
+            if result == (0, 0):
                 exact += 1
             elif result is not None:
                 client += 1
-                errors += result
+                errors += result[0]
+                extra += result[1]
             if n % 50 == 0:
                 print(f"{args.arm}: checked {n}/{len(active)}", flush=True)
     print(f"{args.arm}: {exact}/{len(active)} exact RL replays")
     if client:
-        print(f"{client} additional episodes reproduced with {errors} verified Pi preflight errors")
+        print(f"{client} additional episodes reproduced with {errors} verified Pi preflight errors "
+              f"and {extra} post-terminal MCP replies")
     return int(exact + client != len(active))
 
 

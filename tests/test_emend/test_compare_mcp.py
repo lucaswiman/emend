@@ -293,7 +293,7 @@ def test_client_preflight_never_skips_later_feedback_or_grading(monkeypatch):
     monkeypatch.setattr(replay_mcp, "EmendEnv", Env)
     with pytest.raises(ValueError, match="call 1"):
         replay_mcp.play(task, row, 1, budget, {})
-    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == 1
+    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == (1, 0)
     with pytest.raises(ValueError, match="submission"):
         replay_mcp.play(task, dict(row, submission="y"), 1, budget, {}, pi_client=True)
     later["feedback"] = digest("Different")
@@ -396,3 +396,59 @@ def test_export_preserves_the_key_order_echoed_by_pi_before_tool_execution(tmp_p
     _, _, [pair], _ = compare_results.load(archive)
     assert pi_field_error(pair["after"]["actions"][0], dict(
         properties={"source": {"type": "string"}}, required=["source"], additionalProperties=False))
+
+
+def test_pi_can_receive_a_refusal_after_the_last_gym_attempt_but_no_extra_grade(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from benchmarks.agent.curriculum import digest, select
+    from benchmarks import replay_mcp
+
+    task = select(language="lean", suite="workbook", split="train")[0]
+    budget = {"max_calls": 2, "attempts": 1}
+    rejected = "Rejected. 0 attempts left."
+    closed = "No submissions remaining."
+
+    def event(text):
+        return dict(name="prove", arguments={"proof": "by skip"}, error=False, feedback=digest(text))
+
+    row = dict(actions=[event(rejected), event(closed)], verified=False, submission=None)
+    factory = MagicMock()
+    env = factory.return_value.__enter__.return_value
+    env.reset.return_value = ({"tools": [dict(name="prove", inputSchema={})]}, {})
+    env._record = {"runtime": {}}
+    env.step.return_value = (dict(result=rejected, error=False), 0, False, True, {})
+    env.trace.return_value = {"submission": digest([task.files, None])}
+    monkeypatch.setattr(replay_mcp, "EmendEnv", factory)
+
+    answers = [rejected, closed]
+    calls = []
+
+    @contextmanager
+    def session(folder, selected, arm, index, limits):
+        assert selected == task and arm == "raw" and limits == budget
+        assert (folder / "Task.lean").is_file()
+        response = iter(answers)
+
+        def call(name, arguments):
+            calls.append((name, arguments))
+            return next(response), False
+
+        yield SimpleNamespace(call=call)
+
+    monkeypatch.setattr(replay_mcp, "session", session)
+    with pytest.raises(ValueError, match="after termination"):
+        replay_mcp.play(task, row, 3, budget, {})
+    env.step.reset_mock()
+    assert replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw") == (0, 1)
+    env.step.assert_called_once()
+    assert calls == [("prove", {"proof": "by skip"})] * 2
+    row["actions"][1] = event("VERIFIED")
+    with pytest.raises(ValueError, match="call 2"):
+        replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw")
+    answers[1] = "VERIFIED"
+    with pytest.raises(ValueError, match="after termination"):
+        replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw")
+    with pytest.raises(ValueError, match="after termination"):
+        replay_mcp.play(task, row, 3, dict(budget, max_calls=1), {}, pi_client=True, environment="raw")
