@@ -258,6 +258,16 @@ def test_transform_replace_dry_run(tmp_path):
     assert p.read_text() == "print('hello')\n"
 
 
+def test_edit_without_component_returns_actionable_error(tmp_path):
+    path = tmp_path / "sample.py"
+    original = "def greet(name): return name\n"
+    path.write_text(original)
+    reply = transform(operation="edit", selector=f"{path}::greet",
+                      value="def greet(name): return 10", apply=True)
+    assert "[body]" in json.loads(reply)["error"]
+    assert path.read_text() == original
+
+
 def test_transform_edit_apply(tmp_path):
     p = tmp_path / "example.py"
     p.write_text("def greet(name: str) -> str:\n    return f'Hello, {name}'\n")

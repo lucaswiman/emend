@@ -1,0 +1,213 @@
+"""Run a single ephemeral Pi agent with the emend MCP inside pi-sandbox."""
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import threading
+import time
+
+
+DEFAULT_MODEL = "gpt-6-luna"
+DEFAULT_PROMPT = """Work through emend. Read source with search(mode="symbol",
+query="file.py::name", output="code"). Bare names only locate symbols.
+Check scope. Use transform(operation="replace", path=..., pattern=..., replacement=...)
+for expressions. For edit use a component like file.py::name[body] and only its
+contents. Preview, then repeat with apply=true if authorized. A dry run changes
+nothing. On an error correct the arguments and retry. Report what you verified."""
+DEFAULT_TOOLS = "search,references,transform,check"
+
+
+def agent_args(model: str, thinking: str, system: str, task: str) -> list[str]:
+    """Never inherit a previous transcript or project-local agent instructions."""
+    return [
+        "--provider", "openai-codex", "--model", model, "--thinking", thinking,
+        "--no-session", "--no-approve", "--no-context-files", "--no-skills",
+        "--no-prompt-templates", "--offline", "--tools", "mcp__emend__*",
+        "--system-prompt", system, "--mode", "json", "--print", "--", task,
+    ]
+
+
+def runtime() -> tuple[Path, list[Path]]:
+    """Resolve uv interpreter symlinks before mounting directories in Pi."""
+    return Path(sys.executable).resolve(), list(dict.fromkeys([
+        Path(__file__).resolve().parents[1],
+        Path(sysconfig.get_path("purelib")).resolve(),
+        Path(sysconfig.get_path("platlib")).resolve(),
+    ]))
+
+
+def command(project: Path, tools: list[str], flags: list[str], *, apply: bool) -> list[str]:
+    python, packages = runtime()
+    project = project.resolve(strict=True)
+    if not project.is_dir():
+        raise ValueError("The project must be a directory")
+    mounts = [*packages, Path(sys.base_prefix).resolve()]
+    args = ["pi-sandbox", "--rw" if apply else "--ro", str(project)]
+    for path in mounts:
+        if path == Path("/usr") or path.is_relative_to(project):
+            continue
+        if project.is_relative_to(path):
+            raise ValueError(f"Project inside Python runtime directory {path}")
+        if not any(path != p and path.is_relative_to(p) for p in mounts):
+            args.extend(["--ro", str(path)])
+    # Start isolated, then add only known package roots. Editable installations
+    # and uv symlinks are both common and aren't resolved by pi-sandbox itself.
+    bootstrap = (
+        "import sys; sys.path[:0] = " + repr(list(map(str, packages))) +
+        "; from emend.cli import main; main()"
+    )
+    server = [str(python), "-I", "-B", "-c", bootstrap, "tool", "mcp", "--tools", ",".join(tools)]
+    return [*args, "--mcp", "emend=" + shlex.join(server), "--", *flags]
+
+
+def _visible(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(item.get("text", "") for item in content if item.get("type") == "text")
+
+
+def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
+              max_calls: int | None = None, max_output: int | None = None) -> dict:
+    """Collect public tool interactions and usage. Discard reasoning and raw events.
+
+    Budgets are checked at response boundaries. The last response may cross the
+    output cap. An interrupted episode keeps its last completed tool results.
+    """
+    started = time.monotonic()
+    calls = {}
+    row = dict(status="error", text="", session="", input=0, cache_read=0, output=0,
+               turns=0, calls=[], estimated_usd=0.0)
+    stop = ""
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        args, stdout=subprocess.PIPE, stderr=errors, cwd=cwd, start_new_session=True,
+    ) as proc:
+        def halt(reason):
+            nonlocal stop
+            if stop or proc.poll() is not None:
+                return
+            stop = reason
+            try:
+                # Give the launcher time to clean up private mounts.
+                os.killpg(proc.pid, signal.SIGINT)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        timer = threading.Timer(timeout, halt, args=("timeout",))
+        timer.start()
+        settled = False
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if stop:
+                    break
+                event = json.loads(line)
+                kind = event.get("type")
+                if kind == "session":
+                    row["session"] = event["id"]
+                elif kind == "message_end" and event["message"].get("role") == "assistant":
+                    msg = event["message"]
+                    usage = msg.get("usage", {})
+                    row["model"] = msg.get("model")
+                    row["turns"] += 1
+                    row["text"] = _visible(msg.get("content", []))
+                    row["finish"] = msg.get("stopReason")
+                    if msg.get("errorMessage"):
+                        row["error"] = msg["errorMessage"][:500]
+                    row["input"] += usage.get("input", 0)
+                    row["output"] += usage.get("output", 0)
+                    row["cache_read"] += usage.get("cacheRead", 0)
+                    row["estimated_usd"] += usage.get("cost", {}).get("total", 0)
+                    if max_output and row["output"] > max_output:
+                        halt("output_limit")
+                elif kind == "tool_execution_start":
+                    if max_calls and len(calls) >= max_calls:
+                        halt("call_limit")
+                        break
+                    call = {"tool": event["toolName"], "args": event["args"]}
+                    calls[event["toolCallId"]] = call
+                    row["calls"].append(call)
+                elif kind == "tool_execution_end":
+                    call = calls[event["toolCallId"]]
+                    call["error"] = event.get("isError", False)
+                    call["result"] = _visible(event["result"].get("content", []))
+                    call["ms"] = event.get("durationMs")
+                elif kind == "agent_settled":
+                    settled = not event["aborted"]
+                    # Pi can keep its MCP event loop alive after the final event.
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        halt("settled")
+                    break
+            code = proc.wait()
+            if stop and stop != "settled":
+                row["status"] = stop
+            elif (settled and (not code or stop == "settled") and row["session"]
+                  and row.get("finish") == "stop"):
+                row["status"] = "ok"
+            else:
+                errors.seek(0)
+                row.setdefault("error", errors.read().decode(errors="replace")[-750:] or
+                               f"Pi exited {code} without a completed response")
+        except (KeyError, ValueError, TypeError) as exc:
+            row["error"] = f"Invalid Pi event ({exc})"
+        finally:
+            timer.cancel()
+            halt("aborted")
+    row["seconds"] = round(time.monotonic() - started, 3)
+    return row
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("task", help="Task description, or - for stdin")
+    parser.add_argument("--project", type=Path, default=Path.cwd())
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--thinking", default="low", choices=["off", "minimal", "low", "medium", "high"])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--system-prompt")
+    group.add_argument("--system-file", type=Path)
+    parser.add_argument("--tools", default=DEFAULT_TOOLS, help="Comma-separated emend MCP tools")
+    parser.add_argument("--apply", action="store_true", help="Allow Pi to write the mounted project")
+    parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--json", action="store_true", help="Include tool calls, timing and usage")
+    args = parser.parse_args()
+    if importlib.util.find_spec("mcp") is None:
+        parser.error("Install emend[mcp] or run make test-mcp and use .venv-mcp/bin/emend-pi")
+    from emend.mcp.dispatch import _ALL_TOOLS
+    tools = [name.strip() for name in args.tools.split(",")]
+    if args.timeout <= 0 or not set(tools).issubset(_ALL_TOOLS):
+        parser.error(f"Use a positive timeout and tools from {', '.join(sorted(_ALL_TOOLS))}")
+    try:
+        system = args.system_file.read_text() if args.system_file else args.system_prompt or DEFAULT_PROMPT
+        system += ("\nApply the requested changes." if args.apply else
+                   "\nThe project is read-only. Use dry runs only.")
+        task = sys.stdin.read() if args.task == "-" else args.task
+        flags = agent_args(args.model, args.thinking, system, task)
+        cmd = command(args.project, tools, flags, apply=args.apply)
+        result = run_agent(cmd, timeout=args.timeout, cwd=args.project)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    elif result["status"] == "ok":
+        print(result["text"])
+    else:
+        print(result.get("error") or result["status"], file=sys.stderr)
+    return int(result["status"] != "ok")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

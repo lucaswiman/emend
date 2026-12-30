@@ -36,6 +36,7 @@ Issues = "https://github.com/lucaswiman/emend/issues"
 
 [project.scripts]
 emend = "emend.cli:main"
+emend-pi = "emend.pi:main"
 
 [build-system]
 requires = ["maturin>=1.0,<2.0"]

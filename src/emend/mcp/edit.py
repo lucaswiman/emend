@@ -173,7 +173,7 @@ def move(
 def transform(
     operation: Annotated[str, Field(description="Operation: replace, edit, add, remove, rename, move.")],
     apply: Annotated[bool, Field(description="Write changes to disk. Default is dry-run.")] = False,
-    selector: Annotated[str | None, Field(description="Symbol selector for edit/add/remove/rename/move operations.")] = None,
+    selector: Annotated[str | None, Field(description="For edit, specify a component such as file.py::func[body] and supply only its new contents. For rename/move, use file.py::func.")] = None,
     value: Annotated[str | None, Field(description="New component value for edit/add operations.")] = None,
     before: Annotated[str | None, Field(description="Insert before this name (add operation).")] = None,
     after: Annotated[str | None, Field(description="Insert after this name (add operation).")] = None,
@@ -207,6 +207,9 @@ def transform(
     if op in {"edit", "add", "remove"}:
         if not selector:
             return json.dumps({"error": f"{op} requires selector"})
+        if op == "edit" and value and not parse_extended_selector(selector).component:
+            return json.dumps({"error": "edit needs a component such as [body], [returns] or "
+                               "[proof]. Supply only its contents. Use replace for patterns."})
         mode = "set" if op == "edit" else op
         return modify(
             selector=selector,
