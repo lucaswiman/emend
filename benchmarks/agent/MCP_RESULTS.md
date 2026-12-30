@@ -21,6 +21,46 @@ Across the 534 programming tasks, verified submissions rose from 528 to 529. Tok
 
 Offline replay matched the gym directly on 854 original sessions and 850 revised sessions. For the six remaining sessions the Pi client rejected seven actions before the worker saw them. Reconstructing the client errors reproduced every feedback digest, final submission and reward.
 
+## Revised instructions and tools at low reasoning
+
+In `direct-low`, both policies used low reasoning. The new one saw the starter file immediately and used the shorter tool list, revised prompts and automatic checks. The Lean tools returned more targeted compiler feedback. The Pi stop hook came later. Total tokens fell by **24.14%** with a 95% family interval of 13.17% to 34.04%. The change in verified rate was +0.23 percentage points (−0.96 to +1.52). The data support a token saving. They leave open a small change in accuracy in either direction.
+
+| Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
+|---|---:|---:|---:|---:|---:|
+| All | 855 | 815 → 817 | 8,053,167 → 6,109,256 | 24.14% | 23.37% |
+| Lean | 321 | 286 → 290 | 6,512,306 → 5,139,777 | 21.08% | 13.24% |
+| Python | 174 | 173 → 172 | 487,101 → 291,390 | 40.18% | 41.79% |
+| Rust | 180 | 179 → 178 | 524,685 → 341,967 | 34.82% | 37.34% |
+| TypeScript | 180 | 177 → 177 | 529,075 → 336,122 | 36.47% | 36.31% |
+| Test split | 194 | 167 → 166 | 4,658,127 → 3,663,448 | 21.35% | 11.54% |
+| File edits | 174 | 170 → 167 | 567,575 → 421,984 | 25.65% | 27.94% |
+| Complete programs | 360 | 359 → 360 | 973,286 → 547,495 | 43.75% | 43.74% |
+
+Luna gained 15 solves and lost 13. On the 802 tasks both policies solved, the new policy used fewer tokens on 626. Its aggregate common-success saving had a 95% interval of 12.76% to 31.92%. It made 2,263 calls versus 2,638, with four calls flagged as errors on each side. Reads fell from 543 to 13. Whole-program tasks accounted for 359 fewer calls. Savings on that group include the effect of removing a near-universal initial read and exposing only `write`.
+
+Lean savings varied substantially. The 12 project checkpoints had only one success on each side. On the 20 standalone theorems the two policies solved nine and ten, with six in common. On transfers, solves fell from 48 to 47 and total tokens rose 31.70%. Across all 321 Lean tasks the median change was nine extra tokens. A few expensive tasks matter much more to the aggregate than to the median.
+
+One infrastructure error superseded a pair with 147,820 measured tokens. An independent grader confirmed all 1,710 retained outcomes and 1,382 rejected proof submissions.
+
+## Revised instructions and tools with reasoning off
+
+`direct-off` compared the original low policy with the revised policy at off in fresh sessions. On all 3,194 revised turns the provider reported `none`, with zero reasoning tokens. Luna saved **18.25%** overall (95% family interval 5.22% to 29.41%) and **25.25%** on the 802 common successes (13.83% to 34.81%). The change in solve rate was −0.12 percentage points (−1.64 to +1.07). This comparison changes both the harness and reasoning.
+
+| Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
+|---|---:|---:|---:|---:|---:|
+| All | 855 | 816 → 815 | 8,275,200 → 6,764,829 | 18.25% | 25.25% |
+| Lean | 321 | 287 → 291 | 6,690,460 → 5,592,793 | 16.41% | 15.17% |
+| Python | 174 | 173 → 170 | 504,541 → 323,722 | 35.84% | 39.01% |
+| Rust | 180 | 178 → 177 | 564,152 → 491,549 | 12.87% | 39.77% |
+| TypeScript | 180 | 178 → 177 | 516,047 → 356,765 | 30.87% | 37.55% |
+| Test split | 194 | 169 → 166 | 4,868,570 → 4,100,185 | 15.78% | 19.44% |
+| File edits | 174 | 169 → 164 | 606,300 → 622,284 | −2.64% | 28.04% |
+| Complete programs | 360 | 360 → 360 | 978,440 → 549,752 | 43.81% | 43.81% |
+
+The biggest savings came from complete programs. File editing lost six tasks and gained one. The family interval for that subgroup was −6.58 to −0.49 percentage points. Nine of the ten revised misses were in the test editing suite. All ten were normal exits with no tool errors. One failed Rust session used 146,846 tokens in 31 calls. We included it at full cost. On the 12 difficult Lean project checkpoints the two sides solved one and three. On the 20 standalone theorems they solved twelve and ten.
+
+Four superseded pairs on three tasks used another 450,577 recorded tokens. Both sides of each affected pair were discarded and rerun. The retained sessions include two stops at the call limit and one at the output limit. Calls marked as errors fell from six to one, while rejected Lean proofs rose from 649 to 720.
+
 ## Training experiments
 
 These are paired tuning runs. None of these sessions contribute to the complete comparisons. The code experiments reused a fixed selection of 33 training tasks. The first two Lean experiments reused 36 training tasks with thinking off. Every pair and every repetition started with fresh sessions.
@@ -32,9 +72,12 @@ These are paired tuning runs. None of these sessions contribute to the complete 
 | Show starter, start with an edit, restrict whole programs to `write` | 33 → 33 | 71,853 → 47,625 | 33.7% | 33.7% |
 | Compact Lean proof feedback and preview conjunctions | 32 → 33 | 750,460 → 552,814 | 26.3% | 6.3% |
 | Rank Lean names and label partial matches | 33 → 33 | 701,215 → 645,430 | 8.0% | −16.4% |
+| Shorten the Lean prompt on all 164 training tasks | 155 → 148 | 2,059,458 → 1,778,556 | 13.64% | 36.71% |
 | Stop Pi on terminal proof feedback | 12 → 11 | 233,993 → 234,237 | −0.10% | 10.90% |
 
 Simply including the starter left 23 initial reads in 33 tasks. Directing the policy to start with an edit and giving complete-program tasks a single checked submission tool eliminated all 33 initial reads. Calls fell from 66 to 35. In the Lean pilots, a small number of long proofs changed the totals substantially. The search experiment does not establish a token saving from ranking alone.
+
+We rejected the brief prompt under the [training rule](MCP_PROTOCOL.md#follow-up-on-proof-prompts). It cut calls to `goals` from 87 to 44. Practice solves fell from 21 to 16 and workbook solves from 115 to 113. Bridge solves held at 19. The savings did not meet the accuracy requirement. One infrastructure error superseded a pair with 170,633 recorded tokens. The original instructions remain the default. The independent grader confirmed all 328 outcomes and 723 rejections. Archive validation still knows the exact brief prompt.
 
 The termination pilot used a separate sample of 12 training tasks at reasoning off. On the new side Pi stopped at the first verified answer in all 11 successes, with provider-request counts matching metered turns. On the missed task Luna ended its own session with one attempt left. The hook never fired there. One workbook proof took 46,844 tokens on the new side compared with 1,365 before. Total usage was essentially flat. All 24 sessions replayed exactly, and the common grader independently confirmed the outcomes and all 84 rejected attempts.
 
@@ -48,10 +91,25 @@ For each bundled extension we asked Luna to make a small two-site edit in a new 
 | `06766bf` | Low | 19/19 | 19/19 | 88,501 |
 | `d83840f` | Low | 19/19 | 19/19 | 83,895 |
 | `d83840f` | Off | 19/19 | 19/19 | 89,515 |
+| `3b1552f` | Low | 19/19 | 19/19 | 86,555 |
+| `3b1552f` | Off | 19/19 | 19/19 | 93,289 |
 
 On the first run, two Jinja edits were missing or incomplete despite normal Pi exits. We made previews explicit and directed an authorized agent to save each requested change with `apply=true`. One CommonJS task took two failed search calls before recovering on the second run. The low run at `d83840f` had no tool errors. The off run had one failed `check` call after the TSX edit. These examples are small, and several extensions share the same task. Treat them as smoke checks. Reasoning off took more tokens here even though both settings made every edit.
 
-Recheck the archived [extension runs](results/mcp/) with `python -m benchmarks.mcp_examples PATH.jsonl`. The earlier run returns an unsuccessful exit status for its two missed edits. Supply `--run` and a fresh path to sample new sessions.
+Recheck the archived [extension runs](results/mcp/) with `python -m benchmarks.mcp_examples PATH.jsonl`. The command returns an unsuccessful exit status if any edit was missed. Supply `--run` and a fresh path to sample new sessions.
+
+### Choosing between exact text and structural edits
+
+The `selective` cases add nested expressions, comments, strings and similar names that must stay unchanged. A global literal edit can produce a valid parse and a wrong result. These are development checks on repeated cases. Each suite below combines 19 project sessions and 19 focused file sessions.
+
+| Revision | Thinking | Basic exact | Calls | Tokens | Selective exact | Calls | Tokens |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `3b1552f` | Low | 38/38 | 69 | 86,555 | 37/38 | 76 | 97,672 |
+| `3b1552f` | Off | 38/38 | 76 | 93,289 | 34/38 | 78 | 97,823 |
+| `fd68ba1` | Low | 35/38 | 75 | 99,918 | 33/38 | 65 | 90,186 |
+| `fd68ba1` | Off | 36/38 | 76 | 102,342 | 35/38 | 70 | 97,068 |
+
+At `3b1552f` all five missed edits involved a Jinja comment or a SQL string. A single structural rewrite can solve each of the selective tasks. We tried shared instructions on bare names, captures and exact text. They worked in all 76 project sessions. We rejected this version because of the focused editor. Ten of its thirteen missed edits were whole-file writes that dropped the final newline. The other three changed the wrong occurrences.
 
 ## Multi-file and proof probes
 
@@ -64,3 +122,5 @@ With thinking off, seven additional fresh sessions passed the following checks o
 * In Lean, prove that the image of a compact set under a continuous function into a Hausdorff space is closed. Luna used `goals`, `lookup`, `signatures` and `prove`. Its proof `by exact (hs.image hf).isClosed` passed a second Lean process with only `propext`, `Classical.choice` and `Quot.sound`.
 
 The six program fixtures matched the expected bytes and ran successfully, including compilation for TypeScript and Rust. The [recorded probes](results/mcp/projects-06766bf.jsonl) include the synthetic starting files, prompts, flags, public actions and resulting files. Local project paths are omitted and the system file is represented by its contents. These probes are separate from the paired study.
+
+We [repeated all seven checks on the frozen runtime](results/mcp/projects-3b1552f.jsonl) at reasoning off. The six programs again matched exactly and ran successfully. The Lean session made four metered requests and ended on the accepted proof. The separate compiler confirmed the same three standard axioms. Combined usage was 39,257 tokens across 31 calls, with zero calls marked as errors. The proof illustrates the ability to stop as soon as the verifier succeeds. It had the full budget of 40 calls and 16 proof attempts.
