@@ -404,6 +404,8 @@ The `selective` cases add nested expressions, comments, strings and similar name
 | `a14cad2` | Off | 37/38 | 79 | 98,680 | 35/38 | 84 | 104,884 |
 | `ba4e39d` | Low | — | — | — | 36/38 | 88 | 110,471 |
 | `2a48e82` | Low | 37/38 | 82 | 100,371 | 34/38 | 72 | 94,881 |
+| `ba1f58b` | Low | 38/38 | 76 | 97,193 | 36/38 | 76 | 100,362 |
+| `ba1f58b` | Off | 37/38 | 79 | 100,411 | 35/38 | 75 | 98,218 |
 
 At `3b1552f` all five missed edits involved a Jinja comment or a SQL string. A single structural rewrite can solve each selective task. We verified the [example patterns](../../docs/commands.rst#work-with-the-agent-profile) on the selected wheel through `agent` and `core` over stdio. For each extension we checked search, lint, preview, the exact edit, the other files and the final search and lint results. We tried shared instructions on bare names, captures and exact text. They worked in all 76 project sessions. We rejected this version because of the focused editor. Ten of its thirteen missed edits were whole-file writes that dropped the final newline. The other three changed the wrong occurrences.
 
@@ -423,6 +425,15 @@ Two HTML writes dropped a final newline, one in each suite. In the
 selective project check, three broad edits also changed a Jinja comment,
 a SQL string or unrelated CSS text. The CSS session reported an error.
 Keep these small, repeated checks separate from the gym estimates.
+
+At `ba1f58b` we clarified the scope of literal edits and asked the file
+agent to preserve the final newline. At low, the basic score returned to
+38 and the selective score matched `0905cb3` at 36. With thinking off
+the basic score fell by one and the selective score rose by four.
+Across both settings, three project edits changed Jinja comments and three
+focused rewrites introduced extra parentheses (Rust, CommonJS and ES modules).
+The exact-file check rejects all six. There were no further newline misses.
+These probes cannot establish an overall improvement on unseen edits.
 
 ### Finding the file
 
