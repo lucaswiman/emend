@@ -163,13 +163,18 @@ fn ts_to_pattern(
 
     // Literals
     if kind == pm.integer || kind == "integer" || kind == "number" || kind == "integer_literal" {
-        let raw = node_str(node, src);
-        return PatternNode::Integer(raw.to_string());
+        return PatternNode::Integer(crate::literals::number(node_str(node, src), kind, pm).into_owned());
     }
     if kind == pm.float || kind == "float" || kind == "float_literal" {
-        return PatternNode::Float(node_str(node, src).to_string());
+        return PatternNode::Float(crate::literals::number(node_str(node, src), kind, pm).into_owned());
     }
-    if kind == pm.string || kind == "string" || kind == "string_literal" {
+    if kind == pm.string || kind == "string" || kind == "string_literal" || kind == "concatenated_string" {
+        if pm.python_literals {
+            if let Some(value) = crate::literals::string(node, src) {
+                return PatternNode::StringValue(value.into_owned());
+            }
+            return syntax_pattern(node, src, cfg, mvs);
+        }
         return PatternNode::StringLiteral(Some(node_str(node, src).to_owned()));
     }
     if !pm.true_literal.is_empty() && kind == pm.true_literal {
@@ -700,7 +705,7 @@ fn syntax_pattern(
     mvs: &FxHashMap<String, ParsedMetaVar>,
 ) -> PatternNode {
     let kind = node.kind();
-    if node.child_count() == 0 {
+    if crate::literals::atomic(node, &cfg.pattern_matching) {
         let text = node_str(node, src);
         if mvs.contains_key(text) {
             return resolve_placeholder_ident(text, mvs);

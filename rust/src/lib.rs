@@ -27,6 +27,7 @@ pub mod fact_linker;
 pub mod fact_rows;
 pub mod flow_blob;
 pub mod flow_engine;
+mod literals;
 pub mod matcher;
 pub mod mcp;
 pub mod pattern;

@@ -309,6 +309,7 @@ names = [
 ]
 
 [pattern_matching]
+python_literals = true
 function_def = "function_definition"
 class_def = "class_definition"
 decorated_def = "decorated_definition"

@@ -378,6 +378,9 @@ pub struct TraceConfigSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PatternMatchingSection {
+    /// Compare Python literal tokens by value, including adjacent strings.
+    #[serde(default)]
+    pub python_literals: bool,
     /// Match the concrete tree, including punctuation, in grammars whose
     /// declarations and expressions do not use the shared code IR fields.
     #[serde(default)]
@@ -4493,6 +4496,7 @@ impl LanguageConfig {
             },
             symbols: SymbolsSection::python_default(),
             pattern_matching: PatternMatchingSection {
+                python_literals: true,
                 concrete_syntax: false,
                 external_terminator: String::new(),
                 expression_prefix: String::new(),

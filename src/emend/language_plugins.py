@@ -660,10 +660,6 @@ class TreeSitterPatternCompiler(PatternCompiler):
             return ir
         if ir.get("type") == "unsupported":
             raise ValueError("Unsupported pattern syntax")
-        if self.language == "python" and ir.get("type") in ("integer", "float"):
-            value = ir["value"]
-            return {**ir, "value": str(int(value, 0) if ir["type"] == "integer" else float(value))}
-
         # Concrete grammars can put a placeholder in a text or value leaf
         # instead of an identifier, e.g. inside an HTML element.
         if ir.get("type") in ("name", "syntax"):

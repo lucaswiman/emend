@@ -455,6 +455,17 @@ When ``::`` is present, the right side is auto-detected:
 2. Parses as valid selector → selector mode (symbol lookup)
 3. Doesn't parse as selector → pattern mode (literal code search)
 
+In Python patterns, ``emit("ok", 42, $X)`` matches both ``emit('ok', 0x2a, x)``
+and ``emit("o" "k", 4_2, x)``. Adjacent string tokens count as a single
+expression. Escaped characters are compared by value when the parser can
+decode them. Named Unicode escapes retain their source spelling. Integer
+base conversion covers values through 128 bits. Larger integers retain
+their base. A float and an integer are distinct pattern kinds.
+
+Formatted strings preserve their interpolation structure. For example,
+``f"{$X!r}"`` and ``f"{$X:.2f}"`` match different expressions. Use the
+MCP ``edit`` action when the exact source spelling matters.
+
 Multi-file search
 -----------------
 

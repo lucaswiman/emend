@@ -94,6 +94,8 @@ pub enum PatternNode {
     Float(String),
     /// String literal (`None` = any string).
     StringLiteral(Option<String>),
+    /// Plain text after decoding the configured grammar's literal tokens.
+    StringValue(String),
     /// Empty list `[]`.
     EmptyList,
     /// List with elements `[a, b, ...]`.
@@ -158,10 +160,6 @@ pub enum PatternNode {
         key: Box<PatternNode>,
         value: Box<PatternNode>,
         generators: Vec<ComprehensionGenerator>,
-    },
-    /// F-string: `f"hello {name}"`.
-    FString {
-        parts: Vec<FStringPart>,
     },
     /// Type constraint: `:int`, `:str`, `:call`.
     TypeConstraint {
@@ -295,13 +293,6 @@ pub enum DictElementPattern {
     Ellipsis,
     /// `$...REST` — matches and captures zero or more items.
     EllipsisMetavar(String),
-}
-
-/// Part of an f-string.
-#[derive(Debug, Clone)]
-pub enum FStringPart {
-    Text(String),
-    Expr(PatternNode),
 }
 
 /// Generator part of a comprehension: `for target in iter if cond`.
@@ -637,6 +628,9 @@ fn deserialize_pattern(obj: &Bound<'_, PyAny>) -> PyResult<PatternNode> {
         }
 
         "string" => {
+            if let Some(decoded) = d.get_item("decoded")? {
+                return Ok(PatternNode::StringValue(decoded.extract()?));
+            }
             let value: Option<String> = d
                 .get_item("value")?
                 .map(|obj| obj.extract::<String>().ok())
@@ -882,32 +876,6 @@ fn deserialize_pattern(obj: &Bound<'_, PyAny>) -> PyResult<PatternNode> {
                     generators,
                 })
             }
-        }
-
-        "fstring" => {
-            let parts_obj = d.get_item("parts")?.ok_or_else(|| {
-                PyErr::new::<pyo3::exceptions::PyValueError, _>("FString missing 'parts'")
-            })?;
-            let parts_list = parts_obj.cast::<PyList>()?;
-            let mut parts = Vec::new();
-            for item in parts_list.iter() {
-                let item_d = item.cast::<PyDict>()?;
-                let part_type: String = item_d.get_item("type")?.ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyValueError, _>("FString part missing 'type'")
-                })?.extract()?;
-                if part_type == "text" || part_type == "fstring_text" {
-                    let text: String = item_d.get_item("value")?.ok_or_else(|| {
-                        PyErr::new::<pyo3::exceptions::PyValueError, _>("FString text missing 'value'")
-                    })?.extract()?;
-                    parts.push(FStringPart::Text(text));
-                } else {
-                    let expr_obj = item_d.get_item("value")?.ok_or_else(|| {
-                        PyErr::new::<pyo3::exceptions::PyValueError, _>("FString expr missing 'value'")
-                    })?;
-                    parts.push(FStringPart::Expr(deserialize_pattern(&expr_obj)?));
-                }
-            }
-            Ok(PatternNode::FString { parts })
         }
 
         "type_constraint" => {
@@ -1668,20 +1636,22 @@ fn matches_node<'a>(
             }
         }
 
-        PatternNode::Integer(v) => {
-            if node.kind() == config.pattern_matching.integer && node_text(node, source) == v.as_str() {
-                Some(node)
-            } else {
-                None
+        PatternNode::Integer(expected) | PatternNode::Float(expected) => {
+            let pm = &config.pattern_matching;
+            let kind = if matches!(pattern, PatternNode::Integer(_)) { &pm.integer } else { &pm.float };
+            if node.kind() != kind {
+                return None;
             }
+            let token = node_text(node, source);
+            (token == expected || crate::literals::number(token, kind, pm) == *expected).then_some(node)
         }
 
-        PatternNode::Float(v) => {
-            if node.kind() == config.pattern_matching.float && node_text(node, source) == v.as_str() {
-                Some(node)
-            } else {
-                None
+        PatternNode::StringValue(value) => {
+            let pm = &config.pattern_matching;
+            if !pm.python_literals || (node.kind() != pm.string && node.kind() != "concatenated_string") {
+                return None;
             }
+            (crate::literals::string(node, source)? == *value).then_some(node)
         }
 
         PatternNode::StringLiteral(v) => {
@@ -2086,14 +2056,6 @@ fn matches_node<'a>(
                 }
             }
             if match_generators_with_ifs(generators, &gen_groups, source, captures, config) {
-                Some(node)
-            } else {
-                None
-            }
-        }
-
-        PatternNode::FString { parts } => {
-            if match_fstring(parts, node, source, captures, config) {
                 Some(node)
             } else {
                 None
@@ -2675,7 +2637,8 @@ fn matches_node<'a>(
                 return None;
             }
             if let Some(text) = text {
-                return (node_text(node, source) == text.as_str()).then_some(node);
+                return crate::literals::token_matches(kind, node_text(node, source), text,
+                    &config.pattern_matching).then_some(node);
             }
             let actual: Vec<_> = node.children(&mut node.walk())
                 .filter(|n| !n.is_extra()).collect();
@@ -3053,60 +3016,6 @@ fn match_sequence(
     true
 }
 
-fn fstring_text(text: &str) -> String {
-    text.replace("{{", "{").replace("}}", "}")
-}
-
-fn match_fstring(
-    parts: &[FStringPart],
-    node: Node,
-    source: &[u8],
-    captures: &mut Captures,
-    config: &LanguageConfig,
-) -> bool {
-    if node.kind() != config.pattern_matching.string {
-        return false;
-    }
-    let mut cursor = node.walk();
-    let actual_parts: Vec<Node> = node
-        .children(&mut cursor)
-        .filter(|n| n.kind() == "string_content" || n.kind() == "interpolation")
-        .collect();
-
-    if actual_parts.len() != parts.len() {
-        return false;
-    }
-
-    for (i, p) in parts.iter().enumerate() {
-        let actual = actual_parts[i];
-        match p {
-            FStringPart::Text(t) => {
-                if actual.kind() != "string_content" {
-                    return false;
-                }
-                if fstring_text(node_text(actual, source)) != *t {
-                    return false;
-                }
-            }
-            FStringPart::Expr(pnode) => {
-                if actual.kind() != "interpolation" {
-                    return false;
-                }
-                let mut c = actual.walk();
-                let inner = actual.children(&mut c).find(|n| n.is_named());
-                if let Some(inner_node) = inner {
-                    if matches_node(inner_node, source, pnode, captures, config).is_none() {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
 /*
 fn match_generator(
     pattern: &ComprehensionGenerator,
@@ -3380,7 +3289,14 @@ fn walk_with_ancestors<'a, F>(
     if crate::namespaces::crosses_boundary(node, config) {
         return;
     }
-    callback(node, ancestors);
+    // Adjacent string tokens are one expression. Still descend into embedded
+    // code, e.g. the arguments of a call inside an interpolation.
+    let string_part = config.pattern_matching.python_literals
+        && node.kind() == config.pattern_matching.string
+        && ancestors.last().is_some_and(|n| n.kind() == "concatenated_string");
+    if !string_part {
+        callback(node, ancestors);
+    }
     ancestors.push(node);
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
@@ -3915,29 +3831,6 @@ fn parameter_to_ir<'a>(
     dict
 }
 
-#[cfg(feature = "python")]
-fn string_content(py: Python, node: Node, source: &[u8], raw: bool) -> Option<String> {
-    let mut value = String::new();
-    let mut start = node.start_byte();
-    for escape in node
-        .named_children(&mut node.walk())
-        .filter(|n| !raw && n.kind() == "escape_sequence")
-    {
-        value.push_str(std::str::from_utf8(&source[start..escape.start_byte()]).ok()?);
-        let bytes = pyo3::types::PyBytes::new(py, &source[escape.byte_range()]);
-        value.push_str(
-            &bytes
-                .call_method1("decode", ("unicode_escape",))
-                .ok()?
-                .extract::<String>()
-                .ok()?,
-        );
-        start = escape.end_byte();
-    }
-    value.push_str(std::str::from_utf8(&source[start..node.end_byte()]).ok()?);
-    Some(value)
-}
-
 #[cfg(test)]
 mod span_tests {
     use super::*;
@@ -4147,37 +4040,6 @@ fn node_to_ir<'a>(
             }
         }
         dict.set_item("generators", generators).unwrap();
-        return dict;
-    }
-    let string_prefix = if kind == pm.string {
-        node_text(node, source)
-            .split(['\'', '"'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    } else {
-        String::new()
-    };
-    if kind == pm.string && string_prefix.contains('f') {
-        dict.set_item("type", "fstring").unwrap();
-        let parts = PyList::empty(py);
-        for child in &children {
-            let part = PyDict::new(py);
-            if child.kind() == "string_content" {
-                part.set_item("type", "fstring_text").unwrap();
-                part.set_item("value", fstring_text(node_text(*child, source)))
-                    .unwrap();
-            } else if child.kind() == "interpolation" {
-                part.set_item("type", "fstring_expr").unwrap();
-                if let Some(expression) = child.named_child(0) {
-                    part.set_item("value", ir(expression)).unwrap();
-                }
-            } else {
-                continue;
-            }
-            parts.append(part).unwrap();
-        }
-        dict.set_item("parts", parts).unwrap();
         return dict;
     }
     if kind == pm.lambda {
@@ -4431,74 +4293,26 @@ fn node_to_ir<'a>(
         return dict;
     }
 
-    // Literals
-    if kind == config.pattern_matching.integer {
-        dict.set_item("type", "integer").unwrap();
-        dict.set_item("value", node_text(node, source)).unwrap();
+    // Both compilers and the matcher use the same literal conversions.
+    if kind == pm.integer || kind == pm.float {
+        let raw = node_text(node, source);
+        let value = crate::literals::number(raw, kind, pm);
+        dict.set_item("type", if kind == pm.integer { "integer" } else { "float" }).unwrap();
+        dict.set_item("value", value.as_ref()).unwrap();
         return dict;
     }
-    if kind == config.pattern_matching.float {
-        dict.set_item("type", "float").unwrap();
-        dict.set_item("value", node_text(node, source)).unwrap();
-        return dict;
-    }
-    if kind == config.pattern_matching.string {
+    if kind == pm.string || kind == "concatenated_string" {
         dict.set_item("type", "string").unwrap();
-        if !children.iter().any(|n| n.kind() == "string_start") {
-            dict.set_item("value", node_text(node, source)).unwrap();
-            return dict;
-        }
-        // Decode only CST string-content and escape nodes, never executable
-        // source. This retains literal normalization without a second parser.
-        if string_prefix.contains('b') {
-            dict.set_item("type", "unsupported").unwrap();
-        } else {
-            let value: Option<String> = children
-                .iter()
-                .filter(|n| n.kind() == "string_content")
-                .map(|n| string_content(py, *n, source, string_prefix.contains('r')))
-                .collect();
-            if let Some(value) = value {
-                dict.set_item(
-                    "value",
-                    pyo3::types::PyString::new(py, &value).repr().unwrap(),
-                )
-                .unwrap();
+        dict.set_item("value", node_text(node, source)).unwrap();
+        if pm.python_literals {
+            if let Some(value) = crate::literals::string(node, source) {
+                dict.set_item("decoded", value.as_ref()).unwrap();
             } else {
-                dict.set_item("type", "unsupported").unwrap();
+                // Interpolations (including conversions and format specifiers)
+                // are matched by the same syntax tree as other expressions.
+                return syntax_to_ir(py, node, source, config);
             }
         }
-        return dict;
-    }
-    if kind == "concatenated_string" {
-        let mut value = String::new();
-        for child in &children {
-            let prefix = node_text(*child, source)
-                .split(['\'', '"'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if prefix.contains('b') || prefix.contains('f') {
-                dict.set_item("type", "unsupported").unwrap();
-                return dict;
-            }
-            for content in child
-                .named_children(&mut child.walk())
-                .filter(|n| n.kind() == "string_content")
-            {
-                let Some(part) = string_content(py, content, source, prefix.contains('r')) else {
-                    dict.set_item("type", "unsupported").unwrap();
-                    return dict;
-                };
-                value.push_str(&part);
-            }
-        }
-        dict.set_item("type", "string").unwrap();
-        dict.set_item(
-            "value",
-            pyo3::types::PyString::new(py, &value).repr().unwrap(),
-        )
-        .unwrap();
         return dict;
     }
     if kind == config.pattern_matching.true_literal {
@@ -4904,7 +4718,7 @@ fn syntax_to_ir<'a>(
         .children(&mut node.walk())
         .filter(|n| !n.is_extra())
         .collect();
-    if children.is_empty() {
+    if children.is_empty() || crate::literals::atomic(node, &config.pattern_matching) {
         dict.set_item("text", node_text(node, source)).unwrap();
     } else {
         let patterns = PyList::empty(py);

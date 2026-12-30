@@ -72,6 +72,26 @@ def test_concrete_language_pattern_matches_python_cli(tmp_path, file, source, pa
     assert actual.stdout.strip() == expected.stdout.strip() == "1"
 
 
+def test_literal_pattern_matches_python_cli(tmp_path):
+    (tmp_path / "sample.py").write_text(
+        'emit("hello", 42, name)\nemit("he" "llo", 0x2a, name)\n'
+        "emit('hello', 4_2, name)\nemit('hello', 0x2b, name)\n"
+    )
+    args = ["find", 'emit("hello", 42, $X)', "sample.py", "--output=count"]
+    native, python = _run(args, tmp_path), _py(args, tmp_path)
+    assert native.returncode == python.returncode == 0, (native.stderr, python.stderr)
+    assert native.stdout.strip() == python.stdout.strip() == "3"
+
+
+@pytest.mark.parametrize("pattern", ['f"{$X}"', 'f"{$X!r}"', 'f"{$X:.2f}"'])
+def test_fstring_pattern_matches_python_cli(tmp_path, pattern):
+    (tmp_path / "prices.py").write_text("a = f'{x}'\nb = f'{x!r}'\nc = f'{x:.2f}'\nd = f'{x:.3f}'\n")
+    args = ["find", pattern, "prices.py", "--output=count"]
+    native, python = _run(args, tmp_path), _py(args, tmp_path)
+    assert native.returncode == python.returncode == 0, (native.stderr, python.stderr)
+    assert native.stdout.strip() == python.stdout.strip() == "1"
+
+
 @pytest.mark.parametrize("file,source,pattern,replacement,expected", [
     ("facts.dl", "old(1).\nold(2).\n", "old($X).", "fresh($X).", "fresh(1).\nfresh(2).\n"),
     ("a.sql", "SELECT name FROM users;\nSELECT age FROM users ;\n", "SELECT $X FROM users;",

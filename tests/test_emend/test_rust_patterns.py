@@ -228,6 +228,30 @@ class TestRustIRCompilation:
         assert ir["type"] == "string"
         assert len(_rust_match([("sample.py", "x = 'hello'\ny = 'other'\n")], literal)) == 1
 
+    @pytest.mark.parametrize("literal", ['"hello"', "'hello'", "r'hello'", "'he' 'llo'", r"'he\x6clo'"])
+    def test_string_compares_values_on_both_sides(self, literal):
+        source = (
+            'send("hello")\nsend(r"hello")\nsend("""hello""")\n'
+            'send("he" "llo")\nsend("he\\x6clo")\nsend("he\\u006clo")\n'
+            'send(b"hello")\nsend(f"hello")\nsend("hell")\nsend("HELLO")\n'
+            'send(r"he\\x6clo")\n'
+        )
+        assert len(_rust_match([("sample.py", source)], f"send({literal})")) == 6
+
+    @pytest.mark.parametrize("literal", ["42", "0x2a", "4_2", "0b101010", "0o52"])
+    def test_integer_compares_values_on_both_sides(self, literal):
+        source = "xs = [42, 0x2A, 4_2, 0b101010, 0o52, 43, 42.0, '42']\n"
+        assert len(_rust_match([("sample.py", source)], literal)) == 5
+
+    def test_float_compares_values_on_both_sides(self):
+        source = "xs = [42., 4.2e1, 4_2.00, 42, 42.01, '42.0']\n"
+        assert len(_rust_match([("sample.py", source)], "42.0")) == 3
+
+    def test_literal_matches_whole_expression_only(self):
+        source = 'msg = "hello" " world"\nexact = "" "hello"\n'
+        matches = _rust_match([("sample.py", source)], '"hello"')
+        assert [match[5] for match in matches] == ['"" "hello"']
+
     def test_funcdef(self):
         ir = compile_pattern_to_rust_ir("def foo($...ARGS):")
         assert ir is not None
