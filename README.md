@@ -60,6 +60,11 @@ emend mcp --transport sse --port 8080  # SSE transport
 
 The optional extra installs MCP SDK v2 (`mcp>=2.0`).
 
+On Linux, the experimental [Pi wrapper and RL environment](benchmarks/agent/README.md)
+can run a one-off agent with `emend-pi`, or run and replay isolated MCP
+episodes for Lean, Python, Rust and TypeScript. Offline training and replay
+work without Pi or model credentials.
+
 #### Adding emend to Claude Code
 
 The quickest way is the `claude mcp add` CLI:
