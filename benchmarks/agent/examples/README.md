@@ -9,7 +9,9 @@ These eight `emend-rl-v1` traces contain public tool actions from `gpt-6-luna` o
 | `rust` | `rust/multiswe/tokio-rs__bytes-469` |
 | `typescript` | `typescript/multiswe/remix-run__react-router-10612` |
 
-These are fresh sessions on revision `0905cb3`. Each pair used one worker slot, seed 23, low thinking and the long limits. The arms had independent Pi and MCP sessions. We captured the calls with `rl capture` and verified all eight traces on both a wheel and a clean editable build. We also submitted the recorded actions twice through `rl serve` after an invalid action and a reset. Both runs reproduced the full traces, including the starting budget, feedback and reward. The implementation fingerprint was `54a9d847392891b98aec58e2d3b194e57ba45003a3c67bbe89a27c9dd82adec2`.
+We sampled these calls on `0905cb3` using one worker slot per pair, seed 23, low reasoning and the long limits. The two arms had independent Pi and MCP sessions. We captured the calls with `rl capture`. Git revision `f74d04a` contains the original traces for the `0905cb3` runtime.
+
+These copies use the reviewed runtime at `05c94c1`. We reran every recorded action in fresh workers. Only `runtime.implementation` changed, from `54a9d847392891b98aec58e2d3b194e57ba45003a3c67bbe89a27c9dd82adec2` to `5406ae9524eaa1e17ba6aa6f8ef2efd8fb83395f1272704d9e7d5e7b90a24105`. The observations, budgets, rewards and submission digests matched. All eight traces replayed on both a wheel and a clean editable install. For each example we also sent an invalid action to `rl serve`, then ran two complete rollouts with a fresh reset before each in the same process. Both produced the full recorded trace.
 
 For example, to collect a new pair and save its assisted trace, choose a new directory under `$HOME` and run the following commands.
 
