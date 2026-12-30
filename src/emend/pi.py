@@ -25,10 +25,11 @@ For symbols use search, then its file.py::name for references or rename.
 Preview multi-file changes first. Stay in scope and report what you verified."""
 CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
-FILE_PROMPT = f"""If given the complete source, start with the change. Otherwise read first.
+FILE_PROMPT = f"""If given the complete source, start with rewrite or edit. Otherwise read first.
 {_EDIT_GUIDE}
-Preserve arguments verbatim. Add parentheses only when applying a new operator to a capture.
-Check feedback and correct errors. Report what changed."""
+For example, use rewrite(pattern="send", replacement="emit") to change a name in code only.
+Preserve arguments. Parenthesize captures under a new operator. Keep the final newline.
+Fix any errors and report what changed."""
 
 
 def agent_args(model: str, thinking: str, system: str, task: str) -> list[str]:
