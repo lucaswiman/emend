@@ -27,9 +27,10 @@ CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope bef
 Preview changes and apply only if authorized. Report what you verified."""
 FILE_PROMPT = f"""If given the complete source, start with rewrite or edit. Otherwise read first.
 {_EDIT_GUIDE}
-For example, use rewrite(pattern="send", replacement="emit") to change a name in code only.
+For example, rewrite(pattern="send", replacement="emit") also changes declarations.
+For a subset, match the full construct. Check the reported count.
 Preserve arguments. Parenthesize captures under a new operator. Keep the final newline.
-Fix any errors and report what changed."""
+Fix errors and report what changed."""
 
 
 def agent_args(model: str, thinking: str, system: str, task: str) -> list[str]:
