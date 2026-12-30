@@ -280,6 +280,8 @@ def _probe_summary(header, rows):
         misses = check_cases(rows, thinking, suite=suite)
         result = dict(suite=suite, thinking=thinking, exact_edits=len(rows) - len(misses), misses=misses,
                       calls=sum(len(row["calls"]) for row in rows))
+        if all("mixed_edits" in row for row in rows):
+            result["mixed_edits"] = sum(row["mixed_edits"] for row in rows)
     else:
         # Multi-file and proof probes record complete fixtures and action arguments.
         if not rows or len(rows) != header["cases"] or digest(rows) != header["records_hash"]:

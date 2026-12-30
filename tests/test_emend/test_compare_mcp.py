@@ -423,6 +423,8 @@ def test_example_audit_rejects_duplicate_or_incomplete_sessions():
         audit([dict(rows[0], reported_turns=0), *rows[1:]])
     with pytest.raises(ValueError, match="session"):
         audit([dict(rows[0], session=""), *rows[1:]])
+    with pytest.raises(ValueError, match="mixed"):
+        audit([dict(rows[0], calls=[["read", False]], mixed_edits=1), *rows[1:]])
 
 
 def test_control_export_checks_the_unassisted_prompt(tmp_path):

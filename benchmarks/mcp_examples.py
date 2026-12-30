@@ -141,6 +141,8 @@ def run(case, thinking):
         return dict(scope=case.scope, name=case.name, files=sorted(f.name for f in path.parent.iterdir()),
                     source=path.read_bytes().decode() if path.is_file() and not path.is_symlink() else None,
                     session=digest(raw["session"]),
+                    mixed_edits=sum("Mixed matches (" in c.get("result", "") for c in raw["calls"]
+                                    if c["tool"] == "mcp__emend__edit"),
                     calls=[[c["tool"].removeprefix("mcp__emend__"), c.get("error")] for c in raw["calls"]],
                     **{k: raw[k] for k in (*TOKENS, "turns", "reported_turns", "provider_levels",
                                            "reasoning", "total_tokens", "status")})
@@ -156,6 +158,11 @@ def check_cases(rows, thinking="low", *, suite="basic"):
             raise ValueError("Changed case order or missing or reused session")
         seen.add(row["session"])
         validate_meter(row, thinking)
+        if "mixed_edits" in row:
+            count = row["mixed_edits"]
+            edits = sum(name == "edit" for name, _ in row["calls"])
+            if type(count) is not int or not 0 <= count <= edits:
+                raise ValueError("Invalid count of mixed edits")
         if not passed(case, row):
             misses.append((case.scope, case.name))
     return misses
