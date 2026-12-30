@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from .curriculum import digest, index_for, release, schedule, select
 from .isolate import read_sources, runtime, write_sources
 from .public_data import canonical
-from .run import grade, LONG, sha, system, worker
+from .run import grade, LONG, sha, system, task_prompt, worker
 
 FORMAT = "emend-rl-v1"
 FINISH = {"name": "finish", "description": "End the episode and grade the current submission.",
@@ -130,7 +130,7 @@ class EmendEnv:
                 session(self._path, task, self._arm, self._index, self._budget))
             self._names = {spec["name"] for spec in self._server.tools}
             prompt = system(task, self._budget) + "\nCall finish when done. A verified proof ends the episode."
-            obs = {"system": prompt, "prompt": task.prompt, "tools": [*self._server.tools, FINISH],
+            obs = {"system": prompt, "prompt": task_prompt(task, self._arm), "tools": [*self._server.tools, FINISH],
                    "remaining": self._remaining()}
             self._record = {"format": FORMAT, "release": self._release, "runtime": runtime(task),
                             "config": dict(self._config, seed=self._seed), "initial": obs,
@@ -236,7 +236,8 @@ def capture(path):
         if manifest["runtime"] != env._record["runtime"] or manifest["index_sha256"] != index_hash:
             raise ValueError("Pi runtime or catalog changed")
         if (row["start"] != sha(task.files) or row["task_hash"] != sha([task.prompt, task.tests])
-                or row["system"] != system(task, budget)):
+                or row["system"] != system(task, budget)
+                or row.get("prompt_hash") != sha(task_prompt(task, row["arm"]))):
             raise ValueError("Pi task or prompt changed")
         done = cut = False
         for i, call in enumerate(row["calls"], 1):

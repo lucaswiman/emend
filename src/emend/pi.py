@@ -22,7 +22,7 @@ then the returned file.py::name for references or rename. Preview changes, then
 repeat with apply=true if authorized. Stay in scope and report what you verified."""
 CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
-FILE_PROMPT = """Read the file first. For repeated calls, try rewrite with a suggested pattern.
+FILE_PROMPT = """Use the supplied source, or call read if absent. For repeated calls try rewrite.
 Preserve arguments verbatim. Add parentheses only when applying a new operator to a capture.
 For local edits replace unique text. Check feedback and correct errors. Report what changed."""
 
@@ -215,6 +215,7 @@ def edit_file(args, task, prompt):
     """Stage a single-file edit. A normal session and a parseable result permit publication."""
     from emend.edit_session import _generate_diff, encode_like, publish_verified_source
     from emend.emend_core import validate_syntax
+    from emend.file_context import with_source
     from emend.language_registry import is_source_file
 
     project = args.project.resolve(strict=True)
@@ -225,7 +226,11 @@ def edit_file(args, task, prompt):
     original = path.read_bytes()
     system = (prompt or FILE_PROMPT) + (
         "\nEdit the temporary copy with the tools. Checks cover syntax only. Do not claim tests ran.")
-    flags = agent_args(args.model, args.thinking, system, f"{relative}\n{task}")
+    if prompt is None and len(original) <= 4096:
+        task = with_source(task, relative, original.decode().replace("\r\n", "\n"), assist=True)
+    else:
+        task = f"{relative}\n{task}"
+    flags = agent_args(args.model, args.thinking, system, task)
     with tempfile.TemporaryDirectory(prefix="emend-edit-") as folder:
         staged = Path(folder) / path.name
         staged.write_bytes(original)

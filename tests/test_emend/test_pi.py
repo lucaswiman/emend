@@ -181,6 +181,7 @@ def test_focused_editor_stages_and_validates_a_copy(tmp_path, monkeypatch, apply
 
     def propose(args, flags, folder):
         assert folder != tmp_path
+        assert "const x = before();" in flags[-1]
         assert [p.name for p in folder.iterdir()] == ["client.ts"]
         (folder / "client.ts").write_text("const x = after();\n")
         return {"status": "ok", "model": "test"}
@@ -206,3 +207,21 @@ def test_focused_editor_stages_and_validates_a_copy(tmp_path, monkeypatch, apply
     args.file = Path("../outside.ts")
     with pytest.raises(ValueError):
         pi.edit_file(args, "update", None)
+
+
+@pytest.mark.parametrize("prompt,size", [("custom", 1), (None, 5000)])
+def test_large_or_custom_file_prompt_leaves_source_on_demand(tmp_path, monkeypatch, prompt, size):
+    from argparse import Namespace
+    import emend.pi as pi
+
+    source = "value = '" + "x" * size + "'\n"
+    target = tmp_path / "input.py"
+    target.write_text(source)
+    args = Namespace(file=Path("input.py"), project=tmp_path, apply=False, thinking="low", model="test")
+    def inspect(args, flags, folder):
+        assert flags[-1] == "input.py\nReview"
+        assert (folder / "input.py").read_text() == source
+        return {"status": "ok", "model": "test"}
+    monkeypatch.setattr(pi, "_file_session", inspect)
+    result = pi.edit_file(args, "Review", prompt)
+    assert result["syntax_ok"] and not result["diff"]

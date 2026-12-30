@@ -11,7 +11,7 @@ from statistics import median
 
 from benchmarks.agent.curriculum import digest, index_for, release, select
 from benchmarks.agent.public_data import canonical
-from benchmarks.agent.run import LONG, sha, system
+from benchmarks.agent.run import LONG, sha, system, task_prompt
 from benchmarks.compare_mcp import ARMS, schedule
 
 TOKENS = ("input", "cache_read", "cache_write", "output")
@@ -133,8 +133,10 @@ def read_trial(path, task, arm, header):
         raise ValueError(f"Different runtime for {key}")
     fields = dict(language=task.language, split=task.split, task=task.name, family=task.family,
                   arm="emend", start=sha(task.files), task_hash=sha([task.prompt, task.tests]),
-                  system=system(task, header["budget"]), budget=header["budget"],
+                  system=system(task, header["budget"], inline="prompt_hash" in row), budget=header["budget"],
                   model=header["model"], thinking=header["thinking"])
+    if "prompt_hash" in row:
+        fields["prompt_hash"] = sha(task_prompt(task, "emend"))
     if any(row.get(k) != v for k, v in fields.items()):
         raise ValueError(f"Task, model or prompt changed for {task.id} {arm}")
 

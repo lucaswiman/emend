@@ -46,7 +46,7 @@ def export(root, output):
             for r in rows:
                 task = tasks[r["task"]]
                 if (sha(task.files) != r["start"] or sha([task.prompt, task.tests]) != r["task_hash"]
-                        or system(task, metadata["budget"]) != r["system"]):
+                        or system(task, metadata["budget"], inline=False) != r["system"]):
                     raise ValueError(f"Task or prompt drift for {task.id}")
                 tally = Counter(c["tool"].removeprefix("mcp__emend__") for c in r["calls"])
                 submission = r.get("proof")

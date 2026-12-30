@@ -120,7 +120,7 @@ def test_export_checks_fixture_hashes_and_preserves_only_public_actions(tmp_path
     header = dict(settings, implementations={"after": "v"}, runtimes={})
     row = dict(_observed("private-session", 30, False), model="m", thinking="low", arm="emend",
                split=task.split, language=task.language, task=task.name, budget=LONG, family=task.family,
-               seconds=1.4, start=sha(task.files), end=sha(task.files), system=system(task, LONG),
+               seconds=1.4, start=sha(task.files), end=sha(task.files), system=system(task, LONG, inline=False),
                task_hash=sha([task.prompt, task.tests]), files=task.files, text="private-answer",
                calls=[dict(tool="mcp__emend__read", args={}, result="public feedback", error=False)])
     trial = tmp_path / (task.name + "-emend")

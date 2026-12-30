@@ -410,10 +410,31 @@ def test_core_task_lock_and_trace_validation(simulated):
         replay(record)
 
 
+@pytest.mark.parametrize("lang", ["rust", "typescript", "python"])
+def test_first_observation_contains_only_public_editable_source_and_optional_hints(simulated, lang):
+    from benchmarks.agent.curriculum import select
+    from benchmarks.agent.rl import EmendEnv
+    from benchmarks.agent.run import task_prompt
+
+    task = next(t for t in select(language=lang, suite="migration") if t.name == "tag_4")
+    source = task.files[json.loads(task.files["public.json"])["file"]]
+    for arm in ("raw", "emend"):
+        with EmendEnv(language=lang, arm=arm) as env:
+            obs, _ = env.reset(options={"id": task.id})
+            assert obs["prompt"] == task_prompt(task, arm)
+            assert source in obs["prompt"] and task.prompt in obs["prompt"]
+            assert ("4 × tag($A)" in obs["prompt"]) == (arm == "emend")
+            assert task.tests not in obs["prompt"] and task.files["public.json"] not in obs["prompt"]
+            assert obs["remaining"]["calls"] == 40
+            assert "Use read to inspect" not in obs["system"]
+    lean = select(language="lean")[0]
+    assert task_prompt(lean, "emend") == task_prompt(lean, "raw") == lean.prompt
+
+
 def test_live_capture_reexecutes_every_public_action_and_checks_matching_environment(simulated, tmp_path):
     from benchmarks.agent.curriculum import release, select
     from benchmarks.agent.rl import capture, replay
-    from benchmarks.agent.run import LONG, sha, system
+    from benchmarks.agent.run import LONG, sha, system, task_prompt
 
     task = select(language="python", suite="migration")[0]
     manifest = dict(suite=task.suite, release=release(), budget=LONG, seed=11,
@@ -425,6 +446,7 @@ def test_live_capture_reexecutes_every_public_action_and_checks_matching_environ
     result = dict(status="ok", task=task.name, language="python", arm="raw", split="train",
                   start=sha(task.files), task_hash=sha([task.prompt, task.tests]), end=sha(last),
                   files=last, system=system(task, LONG), budget=LONG, verified=True,
+                  prompt_hash=sha(task_prompt(task, "raw")),
                   text="extra model response",
                   calls=[dict(tool="mcp__emend__write", args={"source": "answer"},
                               result="answer", error=False)])
@@ -435,6 +457,7 @@ def test_live_capture_reexecutes_every_public_action_and_checks_matching_environ
     assert "extra model response" not in str(record)
     assert replay(record) == record
     for field, change in [("status", "error"), ("verified", False), ("system", "other prompt"),
+                          ("prompt_hash", "other observation"),
                           ("calls", [dict(result["calls"][0], result="changed feedback")])]:
         path.write_text(json.dumps({**result, field: change}))
         with pytest.raises(ValueError):

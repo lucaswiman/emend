@@ -1,35 +1,15 @@
 """Small MCP interface for editing one known file with optional validation."""
 from __future__ import annotations
 
-from collections import Counter
 from pathlib import Path
-from string import ascii_uppercase
 from typing import Callable
 
 from pydantic import StrictBool
 
 from emend.edit_session import EditSession, encode_like, literal_edit, publish_verified_source
-from emend.language_registry import detect_language, load_config
+from emend.file_context import file_view
 from emend.mcp.dispatch import EmendServer
-from emend.transform import find_pattern, replace_pattern
-
-
-def call_patterns(path: Path) -> list[str]:
-    """Suggest patterns for repeated calls, counting nested arguments structurally."""
-    language = detect_language(path)
-    if not language:
-        return []
-    syntax = load_config(language).get("pattern_matching", {})
-    if not syntax.get("call") or syntax.get("concrete_syntax"):
-        return []
-    counts = Counter()
-    for match in find_pattern("$F($...ARGS)", str(path)):
-        fn = match.captures["F"]
-        arity = len(match.capture_spans.get("ARGS", []))
-        if fn.isidentifier() and 1 <= arity <= 8:
-            args = ", ".join("$" + c for c in ascii_uppercase[:arity])
-            counts[f"{fn}({args})"] += 1
-    return [f"{n} × {pattern}" for pattern, n in counts.most_common(6) if n > 1]
+from emend.transform import replace_pattern
 
 
 def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes: int | None = None):
@@ -40,12 +20,7 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
     @app.action(read_only=True)
     def read() -> str:
         """Read the current editable source."""
-        source = path.read_text()
-        if assist and (patterns := call_patterns(path)):
-            return (source + "\n--- End of source ---\n"
-                    "Repeated calls for rewrite(pattern, replacement)\n"
-                    + "\n".join(patterns))
-        return source
+        return file_view(path, path.read_text(), assist=assist)
 
     def change(before: bytes, source: str, details: str):
         after = encode_like(before, source)

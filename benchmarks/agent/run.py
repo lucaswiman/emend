@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 
+from emend.file_context import with_source
 from emend.pi import agent_args, run_agent
 from emend.pi_sandbox import connection, python_command
 from .curriculum import index_for, release, select
@@ -40,7 +41,8 @@ explicit map hypotheses in order, then derive the consequences on the other spac
 For paired goals establish the common facts once and finish with exact ⟨..., ...⟩.
 For a negative goal introduce the missing instance, derive the forbidden conclusion, then
 apply the negative hypothesis. Check both the type and direction of each map."""
-CODE = """Use read to inspect your file. For repeated calls, if rewrite is available, try it FIRST.
+# Keep the read-first prompts for validation of the original studies.
+READ_FIRST = """Use read to inspect your file. For repeated calls, if rewrite is available, try it FIRST.
 It works for Python, Rust and TypeScript. One rewrite changes every occurrence.
 Example: pattern="old($A, $B)", replacement="new(($A) + 1, $B)". Nested arguments work.
 Otherwise edit literal text or write the full file. Parenthesize compound expressions.
@@ -53,9 +55,16 @@ For a witness construct it with refine and solve each obligation. Use the compil
 context and errors to repair your proof. When stuck try a genuinely different strategy.
 No sorry, admit, native_decide, commands, declarations, IO or extra axioms.
 Use prove with your entire proof beginning with by. Stop on VERIFIED."""
-STDIO = """Use read to inspect the starter and write to submit the whole program.
+READ_STDIO = """Use read to inspect the starter and write to submit the whole program.
 No third-party libraries or external state. Follow the input and output formats exactly.
 Edits run the two public tests. Think through edge cases before you finish."""
+CODE = """The editable source is below. For repeated calls try rewrite first if available.
+Preserve arguments and signatures. Parenthesize a capture if applying a new operator to it.
+Otherwise use edit for exact text or write for the full file. Edits run two public checks.
+Check edge cases before finishing."""
+STDIO = """Use write to submit the complete program. The starter is below.
+Follow the I/O format exactly. No external state or third-party libraries.
+Edits run two public tests. Consider edge cases before finishing."""
 
 
 def sha(data):
@@ -101,8 +110,21 @@ def grade(task, arm, files, proof, index, budget=LONG):
         return json.loads(response.stdout)
 
 
-def system(task, budget):
-    language = LEAN if task.language == "lean" else CODE
+def task_prompt(task, arm):
+    if task.language == "lean":
+        return task.prompt
+    target = json.loads(task.files["public.json"])["file"]
+    return with_source(task.prompt, Path(target), task.files[target], assist=arm == "emend")
+
+
+def system(task, budget, *, inline=True):
+    if task.language != "lean":
+        if task.suite == "rlvr":
+            language = STDIO if inline else READ_STDIO
+        else:
+            language = CODE if inline else READ_FIRST
+        return (BASE + "\n" + language).format(**budget)
+    language = LEAN
     if task.suite in ("routes", "transfers"):
         language += ROUTES
     if task.suite == "transfers":
@@ -115,8 +137,6 @@ If a direct proof is apparent, try it now. Otherwise inspect goals if available.
 Use lookup for two short fragments together, e.g. "IsCompact image".
 Search by names of mathematical concepts. If a name is unknown, look it up
 before guessing a new spelling. When stuck prove a smaller intermediate fact."""
-    elif task.suite == "rlvr":
-        language = STDIO
     return (BASE + "\n" + language).format(**budget)
 
 
@@ -126,16 +146,17 @@ def episode(task, arm, out, index, model, thinking, budget):
     trial = out / f"{task.name}-{arm}"
     trial.mkdir(mode=0o700)
     prompt = system(task, budget)
+    request = task_prompt(task, arm)
     result = {"task": task.name, "arm": arm, "family": task.family, "split": task.split,
               "language": task.language, "budget": budget, "model": model, "thinking": thinking,
               "started": datetime.now(timezone.utc).isoformat(), "start": sha(task.files),
-              "system": prompt, "task_hash": sha([task.prompt, task.tests]),
+              "system": prompt, "task_hash": sha([task.prompt, task.tests]), "prompt_hash": sha(request),
               "status": "error", "verified": False}
     try:
         with tempfile.TemporaryDirectory(prefix="emend-trial-") as tmp:
             workspace = Path(tmp) / "trial"
             write_sources(workspace, task.files)
-            flags = agent_args(model, thinking, prompt, task.prompt)
+            flags = agent_args(model, thinking, prompt, request)
             with connection(worker(workspace, task, arm, "serve", index, budget)) as prefix:
                 limits = {k: budget[k] for k in ("timeout", "max_output", "max_calls")}
                 result.update(run_agent([*prefix, *flags], **limits))
