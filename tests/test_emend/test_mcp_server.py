@@ -341,6 +341,84 @@ def test_agent_rejects_reserved_rename_before_preview_or_apply(tmp_path, monkeyp
         assert path.read_text() == source
 
 
+@pytest.mark.parametrize("operation,options", [
+    ("move", {"destination": "elsewhere", "copy_only": True}),
+    ("move", {"destination": "elsewhere", "no_update_imports": True}),
+    ("move", {"destination": "elsewhere", "dedent": True}),
+    ("rename", {"to": "data", "docs": True}),
+    ("rename", {"to": "data", "no_hierarchy": True}),
+    ("rename", {"to": "data", "unsure": True}),
+])
+def test_standard_module_transform_rejects_unused_flags(tmp_path, monkeypatch, operation, options):
+    monkeypatch.chdir(tmp_path)
+    module = tmp_path / "models.py"
+    module.write_text("VALUE = 42\n")
+    args = dict(operation=operation, selector=module.name, apply=True, **options)
+    with pytest.raises(ToolError, match="Unsupported arguments"):
+        asyncio.run(mcp_app.call_tool("transform", args))
+    assert module.read_text() == "VALUE = 42\n"
+    assert not (tmp_path / "data.py").exists()
+    assert not (tmp_path / "elsewhere").exists()
+
+
+@pytest.mark.parametrize("extension,definition,client", [
+    ("py", "def old(): pass\n", "from pkg.helpers import old\nold()\n"),
+    ("ts", "export function old() {}\n", 'import {old} from "./pkg/helpers";\nold();\n'),
+    ("rs", "pub fn old() {}\n", "mod pkg;\nuse pkg::helpers::old;\nfn main() { old(); }\n"),
+])
+def test_agent_nested_selectors_use_the_markerless_workspace(tmp_path, monkeypatch, extension, definition, client):
+    from emend.project_config import find_project_root
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pkg").mkdir()
+    helper = Path(f"pkg/helpers.{extension}")
+    caller = Path(f"main.{extension}")
+    helper.write_text(definition)
+    caller.write_text(client)
+    configure_profile("agent")
+    selector = f"{helper}::old"
+    assert find_project_root(helper) == helper.resolve().parent
+
+    async def exercise():
+        result = await mcp_app.call_tool("references", dict(selector=selector))
+        assert caller.name in result.content[0].text
+        preview = await mcp_app.call_tool("rename", dict(selector=selector, to="updated"))
+        assert caller.name in preview.content[0].text and caller.read_text() == client
+        await mcp_app.call_tool("rename", dict(selector=selector, to="updated", apply=True))
+
+    asyncio.run(exercise())
+    assert caller.read_text() == client.replace("old", "updated")
+    assert helper.read_text() == definition.replace("old", "updated")
+    assert find_project_root(helper) == helper.resolve().parent
+
+
+def test_module_transform_reverts_imports_when_file_rename_fails(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = tmp_path / "models.py"
+    module.write_text("VALUE = 42\n")
+    client = tmp_path / "client.py"
+    source = b'import models\r\nkey = "models"\r\nprint(models.VALUE)\r\n'
+    client.write_bytes(source)
+    args = dict(operation="rename", selector=module.name, to="data")
+    preview = transform(**args)
+    assert "import data" in preview and client.read_bytes() == source
+
+    def fail_relocation(path, target):
+        assert path == module
+        assert b"import data" in client.read_bytes()
+        raise OSError("Could not rename file")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail_relocation)
+        with pytest.raises(OSError, match="Could not rename file"):
+            transform(**args, apply=True)
+    assert module.exists() and not (tmp_path / "data.py").exists()
+    assert client.read_bytes() == source
+    transform(**args, apply=True)
+    assert not module.exists() and (tmp_path / "data.py").read_text() == "VALUE = 42\n"
+    assert client.read_bytes() == b'import data\r\nkey = "models"\r\nprint(data.VALUE)\r\n'
+
+
 def test_unknown_mcp_tool_is_a_cli_usage_error():
     result = subprocess.run(
         [sys.executable, "-m", "emend.cli", "tool", "mcp", "--schema", "--tools", "search,searhc"],

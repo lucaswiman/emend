@@ -13,10 +13,10 @@ from emend.file_context import PAGE_SIZE, read_page, syntax_issue
 from emend.language_registry import is_source_file
 from emend.mcp.analyze import reference_rows
 from emend.mcp.checks import CheckScope
-from emend.mcp.dispatch import EmendServer, PageOffset, source_files
-from emend.mcp.edit import modify, preview, replace
+from emend.mcp.dispatch import EmendServer, PageOffset, source_file, source_files
+from emend.mcp.edit import modify, preview, replace, require_symbol
 from emend.mcp.find import code_matches, display_path, search as find
-from emend.transform import get_symbol_source, rename_symbol
+from emend.transform import rename_symbol
 
 Nonempty = Annotated[str, Field(min_length=1)]
 
@@ -35,16 +35,9 @@ def _bounded(fn):
     return call
 
 
-def _source(path: str) -> Path:
-    file = Path(path)
-    if not file.is_file() or not is_source_file(file):
-        raise ToolError(f"Expected one existing supported source file, got {path!r}.")
-    return file
-
-
 def read(path: Nonempty, offset: PageOffset = 0) -> str:
     """Read source verbatim. Use the character offset shown to fetch the next page."""
-    return read_page(_source(path), offset)
+    return read_page(source_file(path), offset)
 
 
 def _check_scope(target, path):
@@ -150,23 +143,10 @@ def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "text", "sum
                      f"{hit.match.matched_text or hit.match.node_text or ''}" for hit in rows) or "No matches."
 
 
-def _require_symbol(selector: str, *, component=False):
-    parsed = parse_extended_selector(selector)
-    if (not parsed.file_path or not parsed.symbol_path or bool(parsed.component) != component
-            or parsed.has_file_glob() or parsed.has_wildcards() or parsed.pseudo_class
-            or parsed.type_filter or parsed.line_start is not None):
-        example = "file.py::name[body]" if component else "file.py::name"
-        raise ToolError(f"Give one exact selector such as {example}.")
-    _source(parsed.file_path)
-    if not component:
-        get_symbol_source(parsed)
-    return parsed
-
-
 def references(selector: Nonempty, kind: Literal["all", "reads", "writes", "calls"] = "all") -> str:
     """List resolved uses of file.py::name. Dynamic dispatch may be missed."""
     lines = []
-    rows = reference_rows(_require_symbol(selector), writes_only=kind == "writes",
+    rows = reference_rows(require_symbol(selector), writes_only=kind == "writes",
                           reads_only=kind == "reads", calls_only=kind == "calls", warn=lines.append)
     for row in rows:
         tags = [tag for tag in ("definition", "import", "write") if row.get(f"is_{tag}")]
@@ -204,7 +184,7 @@ def rewrite(path: Nonempty, pattern: Nonempty, replacement: str, apply: StrictBo
 def edit(path: Nonempty, old: Nonempty, new: str, all_matches: StrictBool = False,
          apply: StrictBool = False) -> str:
     """Replace exact text from read. Require one occurrence unless all_matches. Preview unless apply."""
-    file = _source(path)
+    file = source_file(path)
     before = file.read_bytes()
     source, count = literal_edit(before, old, new, all_matches=all_matches)
     after = encode_like(before, source)
@@ -220,7 +200,7 @@ def edit(path: Nonempty, old: Nonempty, new: str, all_matches: StrictBool = Fals
 
 def set_component(selector: Nonempty, value: str, apply: StrictBool = False) -> str:
     """Preview replacing a component like file.py::name[body] with just its contents. Set apply to write."""
-    _require_symbol(selector, component=True)
+    require_symbol(selector, component=True)
     diff = modify(selector, value, apply=apply)
     if not diff:
         return "No change."
@@ -229,7 +209,7 @@ def set_component(selector: Nonempty, value: str, apply: StrictBool = False) -> 
 
 def rename(selector: Nonempty, to: Nonempty, apply: StrictBool = False) -> str:
     """Rename file.py::name and resolved uses. Check dynamic calls in the preview. Set apply to write."""
-    parsed = _require_symbol(selector)
+    parsed = require_symbol(selector)
     if parsed.symbol_path[-1] == to:
         return "No change."
     diffs = rename_symbol(parsed, to, apply=apply)

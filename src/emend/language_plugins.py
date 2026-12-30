@@ -49,31 +49,28 @@ NOQA_PATTERN: str = r'noqa\b(?:\s*:\s*(.*))?'
 # ABCs
 # ---------------------------------------------------------------------------
 
-def relocate_relative_imports(source: str, old_path: str, new_path: str, project_root: str) -> str:
-    """Keep outbound import targets stable when a module changes packages."""
-    from pathlib import Path
-    import os
-    from emend import emend_core
-    from emend.language_registry import detect_language, load_config
-    from emend.project_config import module_name_for_file
+@dataclass(frozen=True)
+class ModuleChange:
+    """The physical paths and configured import identities for one relocation."""
 
-    old, new = Path(old_path), Path(new_path)
-    language = detect_language(old_path)
-    language_config = load_config(language)
-    config = language_config.get("imports", {})
-    resolution = config.get("resolution")
-    if resolution not in {"python", "node"} or old.parent == new.parent:
-        return source
-    tree = emend_core.parse_source(source, old.suffix.lstrip("."))
-    transform = emend_core.PyFileTransform(source)
+    project_root: str
+    source: Path
+    destination: Path
+    old_module: str
+    new_module: str
+
+
+def module_specifiers(source, path, language_config, resolver, *, require_literal=False):
+    """Yield the actual module nodes of static imports, re-exports and loader calls."""
+    from emend import emend_core
+
+    config = language_config["imports"]
     pattern = language_config["pattern_matching"]
+    tree = emend_core.parse_source(source, path.suffix.lstrip("."))
     builtin_calls = set()
     if config.get("module_loader_calls"):
-        resolver = emend_core.PyScopeResolver(project_root, old.suffix.lstrip("."))
-        resolver.index_file(str(old), source)
-        builtin_calls = {start for qn, _, _, start, _, kind, _ in resolver.references_in_file(str(old))
+        builtin_calls = {start for qn, _, _, start, _, kind, _ in resolver.references_in_file(str(path))
                          if kind == "call" and qn.startswith("builtins.")}
-    data = source.encode()
     nodes = [tree.root]
     while nodes:
         node = nodes.pop()
@@ -90,11 +87,36 @@ def relocate_relative_imports(source: str, old_path: str, new_path: str, project
                 arguments = node.child_by_field_name(pattern["args_field"])
                 args = arguments.named_children() if arguments is not None else []
                 if not args or args[0].kind != pattern["string"]:
-                    raise ValueError("Cannot relocate a computed module import")
+                    if require_literal:
+                        raise ValueError("Cannot relocate a computed module import")
+                    continue
                 module = args[0]
-        if module is None:
-            continue
-        spelling = data[module.start_byte:module.end_byte].decode()
+        if module is not None:
+            yield module
+
+
+def relocate_relative_imports(source: str, old_path: str, new_path: str, project_root: str) -> str:
+    """Keep outbound import targets stable when a module changes packages."""
+    from pathlib import Path
+    import os
+    from emend import emend_core
+    from emend.language_registry import detect_language, load_config
+    from emend.project_config import module_name_for_file
+
+    old, new = Path(old_path), Path(new_path)
+    language = detect_language(old_path)
+    if not language:
+        raise ValueError(f"Unsupported module type: {old_path}")
+    language_config = load_config(language)
+    config = language_config.get("imports", {})
+    resolution = config.get("resolution")
+    if resolution not in {"python", "node"} or old.parent == new.parent:
+        return source
+    transform = emend_core.PyFileTransform(source)
+    resolver = emend_core.PyScopeResolver(project_root, old.suffix.lstrip("."))
+    resolver.index_file(str(old), source)
+    for module in module_specifiers(source, old, language_config, resolver, require_literal=True):
+        spelling = module.text()
         if resolution == "node" and "\\" in spelling:
             raise ValueError("Cannot relocate an escaped module specifier")
         if resolution == "python" and spelling.startswith("."):
@@ -118,6 +140,20 @@ def relocate_relative_imports(source: str, old_path: str, new_path: str, project
 
 class ImportHandler(ABC):
     """Abstract interface for import extraction and manipulation."""
+
+    def prepare_module_change(self, change: ModuleChange) -> str:
+        """Validate identifier-based modules and return a required substring in consumers."""
+        from emend import emend_core
+
+        name = change.destination.stem
+        ext = change.source.suffix.lstrip(".")
+        if not name.isidentifier() or emend_core.is_reserved_binding(ext, name, False):
+            raise ValueError(f"Invalid module name {name!r}")
+        return change.source.stem
+
+    def rewrite_module(self, source: str, path: Path, resolver, change: ModuleChange) -> str:
+        """Update imports, references and exports bound to a relocated file."""
+        raise ValueError(f"Module relocation is unsupported for {path.suffix}")
 
     @abstractmethod
     def extract_imports(self, source: str) -> str:

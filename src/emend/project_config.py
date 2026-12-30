@@ -162,6 +162,19 @@ _ROOT_MARKERS = (
 )
 
 
+_workspace: ContextVar[Path | None] = ContextVar("emend_workspace", default=None)
+
+
+@contextmanager
+def project_workspace(root: Path):
+    """Supply a project fallback for requests in a workspace without markers."""
+    token = _workspace.set(root.resolve())
+    try:
+        yield
+    finally:
+        _workspace.reset(token)
+
+
 def find_project_root(
     start: str | Path = ".", *, markers: tuple[str, ...] = _ROOT_MARKERS,
 ) -> Path:
@@ -175,6 +188,9 @@ def find_project_root(
             return candidate
         if any((candidate / marker).exists() for marker in markers):
             return candidate
+    workspace = _workspace.get()
+    if workspace is not None and path.is_relative_to(workspace):
+        return workspace
     return path
 
 

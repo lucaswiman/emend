@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Annotated, Any
 
 import anyio
@@ -11,7 +12,18 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field, StrictInt
 
+from emend.project_config import project_workspace
+
 PageOffset = Annotated[StrictInt, Field(ge=0)]
+
+
+def source_file(path: str) -> Path:
+    from emend.language_registry import is_source_file
+
+    file = Path(path)
+    if not file.is_file() or not is_source_file(file):
+        raise ToolError(f"Expected one existing supported source file, got {path!r}.")
+    return file
 
 
 def source_files(paths, *, language=None, strict=True):
@@ -65,7 +77,12 @@ class EmendServer(MCPServer):
         # handlers on worker threads. Keep reads, edits, their checks and
         # proof budgets in request order within this workspace.
         async with self._action_lock:
-            return await super().call_tool(name, arguments, context)
+            # Without a manifest, a nested selector otherwise drops all
+            # consumers outside its own directory from references and rename.
+            root = arguments.get("project") if arguments else None
+            workspace = Path(root) if isinstance(root, str) and root else Path.cwd()
+            with project_workspace(workspace):
+                return await super().call_tool(name, arguments, context)
 
 
 mcp_app = EmendServer(

@@ -58,8 +58,6 @@ pub fn mcp_tools_schema() -> Value {
                     "to": { "type": "string", "description": "New name for rename." },
                     "where": { "type": "string", "description": "Not implemented natively." },
                     "docs": { "type": "boolean", "default": false, "description": "Not implemented natively." },
-                    "no_hierarchy": { "type": "boolean", "default": false, "description": "Not implemented natively." },
-                    "unsure": { "type": "boolean", "default": false, "description": "Not implemented natively." },
                     "copy_only": { "type": "boolean", "default": false, "description": "Not implemented natively." },
                     "dedent": { "type": "boolean", "default": false, "description": "Not implemented natively." },
                     "no_update_imports": { "type": "boolean", "default": false, "description": "Not implemented natively." },

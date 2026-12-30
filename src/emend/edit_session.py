@@ -1,4 +1,5 @@
 """A request-local source snapshot for composing edits before publication."""
+from collections.abc import Callable
 from contextvars import ContextVar
 import difflib
 from io import StringIO
@@ -162,8 +163,8 @@ def encode_like(original: bytes, source: str) -> bytes:
     return b"".join(line + ending for line, ending in zip(after, endings)) + after[-1]
 
 
-def publish_changes(changes: dict[Path, tuple[bytes, bytes]]) -> None:
-    """Replace existing files one at a time, undoing earlier saves on failure."""
+def publish_changes(changes: dict[Path, tuple[bytes, bytes]], *, finalize: Callable[[], None] | None = None) -> None:
+    """Roll back earlier saves if a write or the final module relocation fails."""
     from emend.language_plugins import VerificationError
 
     if len(changes) > 1:
@@ -176,6 +177,8 @@ def publish_changes(changes: dict[Path, tuple[bytes, bytes]]) -> None:
         for path, (before, after) in changes.items():
             publish_verified_source(path, before, after)
             saved.append(path)
+        if finalize is not None:
+            finalize()
     except (OSError, VerificationError) as failure:
         unrestored = []
         for path in reversed(saved):

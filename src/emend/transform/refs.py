@@ -60,13 +60,12 @@ def find_references(
     if not symbol_name:
         raise ValueError("Symbol path is required for find_references")
 
-    scan_root = project_path if project_path else _find_project_root(selector.file_path)
-    module_root = _find_project_root(selector.file_path)
+    module_root = _find_project_root(project_path or selector.file_path)
     target_module = _normalize_module_qn(_file_to_module(selector.file_path, module_root))
     symbol_qn = ".".join(selector.symbol_path)
     target_qn = f"{target_module}.{symbol_qn}" if target_module else symbol_qn
 
-    graph = _get_or_build_fact_graph(scan_root, require_sources=selector.language)
+    graph = _get_or_build_fact_graph(module_root, require_sources=selector.language)
 
     graph.warn_incomplete_references(selector.language, warn=warn)
     filters = dict(
@@ -123,13 +122,12 @@ def find_callers(
     if not symbol_name:
         raise ValueError("Symbol path is required for find_callers")
 
-    scan_root = project_path if project_path else _find_project_root(selector.file_path)
-    module_root = _find_project_root(selector.file_path)
+    module_root = _find_project_root(project_path or selector.file_path)
     target_module = _normalize_module_qn(_file_to_module(selector.file_path, module_root))
     symbol_qn = ".".join(selector.symbol_path)
     target_qn = f"{target_module}.{symbol_qn}" if target_module else symbol_qn
 
-    graph = _get_or_build_fact_graph(scan_root, require_sources=selector.language)
+    graph = _get_or_build_fact_graph(module_root, require_sources=selector.language)
 
     call_facts = graph.callers_datalog(target_qn, namespace=graph.namespace_for_file(selector.file_path))
 
@@ -168,13 +166,12 @@ def find_callees(
     if not Path(file_path).exists():
         raise ValueError(f"File not found: {file_path}")
 
-    scan_root = project_path if project_path else _find_project_root(file_path)
-    module_root = _find_project_root(file_path)
+    module_root = _find_project_root(project_path or file_path)
     target_module = _normalize_module_qn(_file_to_module(file_path, module_root))
     symbol_qn = ".".join(selector.symbol_path)
     target_qn = f"{target_module}.{symbol_qn}" if target_module else symbol_qn
 
-    graph = _get_or_build_fact_graph(scan_root, require_sources=selector.language)
+    graph = _get_or_build_fact_graph(module_root, require_sources=selector.language)
 
     call_facts = graph.callees_datalog(target_qn, namespace=graph.namespace_for_file(selector.file_path))
 
@@ -209,8 +206,7 @@ def generate_graph(
     if not Path(file_path).exists():
         raise FileNotFoundError(f"File not found: {file_path}")
 
-    scan_root = project_path if project_path else _find_project_root(file_path)
-    module_root = _find_project_root(file_path)
+    module_root = _find_project_root(project_path or file_path)
 
     try:
         rel_path = str(Path(file_path).resolve().relative_to(Path(module_root).resolve()))
@@ -218,7 +214,7 @@ def generate_graph(
         rel_path = file_path
 
     from emend.language_registry import detect_language
-    graph = _get_or_build_fact_graph(scan_root, require_sources=detect_language(file_path))
+    graph = _get_or_build_fact_graph(module_root, require_sources=detect_language(file_path))
     edge_pairs = graph.graph_datalog(file_path=rel_path)
 
     # Keep identities until presentation so same-named methods cannot merge.

@@ -13,6 +13,7 @@ from pydantic import Field, StrictBool, StrictInt
 from emend.component_selector import parse_extended_selector
 from emend.transform import (
     find_pattern_in_project,
+    get_symbol_source,
     replace_pattern,
     rename_symbol,
     move_symbol,
@@ -23,7 +24,7 @@ from emend.transform import (
 )
 from emend import ast_commands
 
-from emend.mcp.dispatch import mcp_app, source_files
+from emend.mcp.dispatch import mcp_app, source_file, source_files
 
 
 def preview(diff: str) -> str:
@@ -116,27 +117,36 @@ def modify(
         return f"Error: unknown mode '{mode}'. Use 'set', 'add', or 'remove'."
 
 
+def require_symbol(selector: str, *, component=False):
+    parsed = parse_extended_selector(selector)
+    if (not parsed.file_path or not parsed.symbol_path or bool(parsed.component) != component
+            or parsed.has_file_glob() or parsed.has_wildcards() or parsed.pseudo_class
+            or parsed.type_filter or parsed.line_start is not None):
+        example = "file.py::name[body]" if component else "file.py::name"
+        raise ToolError(f"Give one exact selector such as {example}.")
+    source_file(parsed.file_path)
+    if not component:
+        get_symbol_source(parsed)
+    return parsed
+
+
 def rename(
     selector: Annotated[str, Field(description="Symbol selector (file.py::name) or module path (file.py). Uses :: for symbols, bare path for modules.")],
     to: Annotated[str, Field(description="New name for the symbol or module.")],
     apply: Annotated[bool, Field(description="Write changes to disk. Default is dry-run.")] = False,
     docs: Annotated[bool, Field(description="Also rename in docstrings (symbol mode only).")] = False,
-    no_hierarchy: Annotated[bool, Field(description="Don't rename in class hierarchy (symbol mode only).")] = False,
-    unsure: Annotated[bool, Field(description="Rename uncertain occurrences (symbol mode only).")] = False,
     project: Annotated[str | None, Field(description="Project root directory.")] = None,
 ) -> str:
     """Rename a symbol or module across the project, updating all references."""
     from emend.cli_base import format_module_rename_move, format_symbol_rename_move
 
     if "::" in selector:
-        parsed = parse_extended_selector(selector)
+        parsed = require_symbol(selector)
         diffs = rename_symbol(
             parsed,
             to,
             project,
-            in_hierarchy=not no_hierarchy,
             docs=docs,
-            unsure=unsure,
             apply=apply,
         )
         return format_symbol_rename_move(diffs, apply=apply)
@@ -165,7 +175,7 @@ def move(
     from emend.cli_base import format_module_rename_move, format_symbol_rename_move
 
     if "::" in selector:
-        parsed = parse_extended_selector(selector)
+        parsed = require_symbol(selector)
         diffs = move_symbol(
             parsed,
             destination,
@@ -186,7 +196,7 @@ def move(
 def transform(
     operation: Annotated[str, Field(description="Operation: replace, edit, add, remove, rename, move.")],
     apply: Annotated[StrictBool, Field(description="Write changes to disk. Default is dry-run.")] = False,
-    selector: Annotated[str | None, Field(description="For edit, specify a component such as file.py::func[body] and supply only its new contents. For rename/move, use file.py::func.")] = None,
+    selector: Annotated[str | None, Field(description="For edit, specify a component such as file.py::func[body] and supply only its new contents. For rename/move, use file.py::func or a module path file.py.")] = None,
     value: Annotated[str | None, Field(description="New component value for edit/add operations.")] = None,
     before: Annotated[str | None, Field(description="Insert before this name (add operation).")] = None,
     after: Annotated[str | None, Field(description="Insert after this name (add operation).")] = None,
@@ -198,8 +208,6 @@ def transform(
     to: Annotated[str | None, Field(description="Target name for rename operation.")] = None,
     where: Annotated[str | None, Field(description="Compatibility scope constraint for replace.")] = None,
     docs: Annotated[StrictBool, Field(description="Rename docs in rename operation.")] = False,
-    no_hierarchy: Annotated[StrictBool, Field(description="Disable hierarchy-aware symbol rename.")] = False,
-    unsure: Annotated[StrictBool, Field(description="Rename uncertain occurrences.")] = False,
     copy_only: Annotated[StrictBool, Field(description="Copy instead of move for move operation.")] = False,
     dedent: Annotated[StrictBool, Field(description="Dedent moved/copied symbol body.")] = False,
     no_update_imports: Annotated[StrictBool, Field(description="Skip import updates for move operation.")] = False,
@@ -216,11 +224,14 @@ def transform(
         "edit": {"selector", "value"},
         "add": {"selector", "value", "before", "after", "at"},
         "remove": {"selector"},
-        "rename": {"selector", "to", "docs", "no_hierarchy", "unsure", "project"},
+        "rename": {"selector", "to", "docs", "project"},
         "move": {"selector", "destination", "copy_only", "dedent", "no_update_imports", "project"},
     }
     if op not in allowed:
         return json.dumps({"error": f"Unknown operation {operation!r}. Use: {', '.join(allowed)}."})
+    if selector and "::" not in selector:
+        allowed["rename"] = {"selector", "to", "project"}
+        allowed["move"] = {"selector", "destination", "project"}
     if unused := options.keys() - allowed[op]:
         raise ToolError(f"Unsupported arguments for {op}: {', '.join(sorted(unused))}")
     if op == "replace":

@@ -81,9 +81,8 @@ def _graph_symbol(symbol: str, direction: str, transitive: bool, depth: int | No
     if not sym_name:
         return json.dumps({"error": "Could not parse symbol from selector."})
 
-    module_root = _find_project_root(sel.file_path) if sel.file_path else (project or ".")
-    scan_root = project or module_root
-    fg = AnalysisStore.open(scan_root).query_facts(require_sources=sel.language if sel.file_path else None)
+    module_root = _find_project_root(project or sel.file_path or ".")
+    fg = AnalysisStore.open(module_root).query_facts(require_sources=sel.language if sel.file_path else None)
 
     if sel.file_path:
         target_module = _normalize_module_qn(_file_to_module(sel.file_path, module_root))

@@ -3,7 +3,25 @@
 import pytest
 
 from emend.component_selector import ExtendedSelector
-from emend.transform import rename_symbol, warm_caches
+from emend.transform import find_callers, find_references, rename_symbol, warm_caches
+
+
+@pytest.mark.parametrize("ext,definition,consumer", [
+    ("py", "def old(): pass\n", "from pkg.source import old\ndef run(): old()\n"),
+    ("ts", "export function old() {}\n", "import {old} from './pkg/source';\nfunction run() { old(); }\n"),
+    ("rs", "pub fn old() {}\n", "use crate::pkg::source::old;\nfn run() { old(); }\n"),
+])
+def test_explicit_project_is_the_boundary_for_nested_source_without_markers(tmp_path, ext, definition, consumer):
+    (tmp_path / "pkg").mkdir()
+    target, caller = tmp_path / f"pkg/source.{ext}", tmp_path / f"consumer.{ext}"
+    target.write_text(definition)
+    caller.write_text(consumer)
+    selector = ExtendedSelector(str(target), ["old"])
+    assert str(caller) in {r.file_path for r in find_references(selector, project_path=str(tmp_path))}
+    assert str(caller) in {c.file_path for c in find_callers(selector, project_path=str(tmp_path))}
+    rename_symbol(selector, "updated", project_path=str(tmp_path), apply=True)
+    assert target.read_text() == definition.replace("old", "updated")
+    assert caller.read_text() == consumer.replace("old", "updated")
 
 
 @pytest.mark.parametrize("alias", ["alias", "stuff"])
