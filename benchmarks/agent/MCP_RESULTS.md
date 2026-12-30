@@ -97,6 +97,8 @@ For each bundled extension we asked Luna to make a small two-site edit in a new 
 | `d83840f` | Off | 19/19 | 19/19 | 89,515 |
 | `3b1552f` | Low | 19/19 | 19/19 | 86,555 |
 | `3b1552f` | Off | 19/19 | 19/19 | 93,289 |
+| `0905cb3` | Low | 19/19 | 19/19 | 84,702 |
+| `0905cb3` | Off | 19/19 | 19/19 | 92,740 |
 
 On the first run, two Jinja edits were missing or incomplete despite normal Pi exits. We made previews explicit and directed an authorized agent to save each requested change with `apply=true`. One CommonJS task took two failed search calls before recovering on the second run. The low run at `d83840f` had no tool errors. The off run had one failed `check` call after the TSX edit. These examples are small, and several extensions share the same task. Treat them as smoke checks. Reasoning off took more tokens here even though both settings made every edit.
 
@@ -116,18 +118,18 @@ The `selective` cases add nested expressions, comments, strings and similar name
 | `919bf12` | Off | 37/38 | 75 | 99,476 | 38/38 | 63 | 88,498 |
 | `b07c351` | Low | 38/38 | 70 | 93,920 | 36/38 | 67 | 94,117 |
 | `b07c351` | Off | 38/38 | 76 | 100,761 | 38/38 | 73 | 98,139 |
-| `0905cb3` | Low | — | — | — | 36/38 | 74 | 92,998 |
-| `0905cb3` | Off | — | — | — | 31/38 | 84 | 104,449 |
+| `0905cb3` | Low | 38/38 | 67 | 84,702 | 36/38 | 74 | 92,998 |
+| `0905cb3` | Off | 38/38 | 74 | 92,740 | 31/38 | 84 | 104,449 |
 | `a14cad2` | Low | 38/38 | 73 | 90,925 | 34/38 | 75 | 93,263 |
 | `a14cad2` | Off | 37/38 | 79 | 98,680 | 35/38 | 84 | 104,884 |
 
-At `3b1552f` all five missed edits involved a Jinja comment or a SQL string. A single structural rewrite can solve each of the selective tasks. We tried shared instructions on bare names, captures and exact text. They worked in all 76 project sessions. We rejected this version because of the focused editor. Ten of its thirteen missed edits were whole-file writes that dropped the final newline. The other three changed the wrong occurrences.
+At `3b1552f` all five missed edits involved a Jinja comment or a SQL string. A single structural rewrite can solve each selective task. We verified the [example patterns](../../docs/commands.rst#work-with-the-agent-profile) on the selected wheel through `agent` and `core` over stdio. For each extension we checked search, lint, preview, the exact edit, the other files and the final search and lint results. We tried shared instructions on bare names, captures and exact text. They worked in all 76 project sessions. We rejected this version because of the focused editor. Ten of its thirteen missed edits were whole-file writes that dropped the final newline. The other three changed the wrong occurrences.
 
 At `919bf12` we directed the single-file agent to begin with a local change, gave an example of a bare name and reminded it about the final newline. All 76 selective edits succeeded. In both basic runs, one Datalog edit matched the declaration as well as the two requested facts. That failed the basic-edit requirement at each setting. The project tools also gained a fallback from a bare name to structural uses when no declaration is in scope.
 
 At `b07c351` we called out declaration matches explicitly. Luna completed 150 of 152 edits, but at low reasoning it still changed a Jinja comment twice. Its 36 selective successes at low fell short of the original 37. The original prompts and editing tool descriptions were restored. The independent search corrections remain.
 
-We kept **`0905cb3`**, the original instructions with the search corrections. Its selective checks are fresh runs. We scheduled the basic checks on this build after selection. On the selective checks it got 18/19 project and 18/19 focused edits right at low, and 17/19 and 14/19 at off. The variation across these runs is a reason to require tests or review before publishing an edit.
+We kept **`0905cb3`**, the original instructions with the search corrections. Its selective checks are fresh runs. Luna made all 76 basic edits correctly after selection, with no calls marked as errors. On the selective checks it got 18/19 project and 18/19 focused edits right at low, and 17/19 and 14/19 at off. The variation across these runs is a reason to require tests or review before publishing an edit.
 
 At `a14cad2` a broad literal edit reported whether matches lay inside comments, literals or other text. Across all four checks the notice appeared six times, all in focused selective sessions. None used `undo` and all six ended with incorrect edits. The off run improved on selective edits, but the low run missed its minimum of 37. A basic Datalog edit at off also changed a declaration. The four checks used 387,752 tokens, 3.31% more than `3b1552f`. We removed the diagnostic. These observations do not show that the notice caused those mistakes. It appeared only after a risky edit had already been attempted.
 
