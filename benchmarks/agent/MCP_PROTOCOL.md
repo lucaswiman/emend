@@ -231,7 +231,7 @@ Use Bash, a new output directory, the locked Python dependencies, and the compil
 ```bash
 git fetch --no-tags https://github.com/lucaswiman/emend.git \
     refs/pull/302/head:refs/benchmarks/emend/mcp-302
-git merge-base --is-ancestor 70b7e44 refs/benchmarks/emend/mcp-302
+git merge-base --is-ancestor f410a29 refs/benchmarks/emend/mcp-302
 ```
 
 We checked this fetch in an empty repository and verified that all revisions in the table were reachable. Run the following from the checkout containing the replay controller.
@@ -352,13 +352,13 @@ The script checks the implementation and record digests and sends each recorded 
 
 ### Compare the project fixes with the sampled version
 
-We froze sampling at `0905cb3`. A subsequent review changed project matching, rule evaluation, migrations, store cleanup and request ordering. It also preserved source bytes across mixed line endings and stopped renames and reference queries when a relevant source was unreadable. To repeat our offline check of the same seven projects on `70b7e44`, use `build_mcp_snapshot` and the `controller` and `archive` paths above. The comparison requires the exact implementation fingerprint you name and prints both identities. Omitting `--compare-build` still requires the build that produced the archive.
+We froze sampling at `0905cb3`. A subsequent review changed project matching, rule evaluation, migrations, store cleanup and request ordering. The editor now rejects overlapping starts for a unique text replacement and preserves blank lines when a file mixes CR and LF. Renames and reference queries stop when a relevant source is unreadable. To repeat our offline check of the same seven projects on `f410a29`, use `build_mcp_snapshot` and the `controller` and `archive` paths above. The comparison requires the exact implementation fingerprint you name and prints both identities. Omitting `--compare-build` still requires the build that produced the archive.
 
 ```bash
-build_mcp_snapshot 70b7e44
-review_build=4c8501d8f9b910773a35bd2d71aec1af0aff78e84f70a5cb33b5579c1763985a
+build_mcp_snapshot f410a29
+review_build=45b08d02ecfff7f866a1b3a9452d019a5c6b154d7261c65aea170a116dd3f778
 (
-    cd "$base/70b7e44"
+    cd "$base/f410a29"
     PYTHONPATH="$PWD" .venv-rl/bin/python "$controller" "$archive" --compare-build "$review_build"
 )
 ```
@@ -368,10 +368,10 @@ For the gym, compare the same recorded policies against the reviewed build. Keep
 ```bash
 for study in final-low final-off release-control release-effort; do
     python -m benchmarks.replay_mcp "$d/$study.jsonl.gz" --arm after \
-        --checkout "$base/70b7e44" --compare-build "$review_build" --jobs 3 --pi-client
+        --checkout "$base/f410a29" --compare-build "$review_build" --jobs 3 --pi-client
 done
 python -m benchmarks.replay_mcp "$d/release-effort.jsonl.gz" --arm before \
-    --checkout "$base/70b7e44" --compare-build "$review_build" --jobs 3 --pi-client
+    --checkout "$base/f410a29" --compare-build "$review_build" --jobs 3 --pi-client
 ```
 
 To check the raw arm, repeat the last command with `release-control.jsonl.gz`. Expect a nonzero exit for the two [concurrent edits](#concurrent-edits-in-the-original-server). Check the final submissions separately with the outcome check above. Comparing builds tests the recorded actions. A policy given different observations could choose different actions.
