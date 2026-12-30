@@ -79,6 +79,7 @@ def summarize(rows):
         savings_pct=_savings(a["total_tokens"], b["total_tokens"]),
         common_savings_pct=_savings(a["common_tokens"], b["common_tokens"]),
         fewer=sum(p["before"]["total_tokens"] > p["after"]["total_tokens"] for p in rows),
+        common_fewer=sum(p["before"]["total_tokens"] > p["after"]["total_tokens"] for p in both),
         median_saved=median(p["before"]["total_tokens"] - p["after"]["total_tokens"] for p in rows),
     )
     return result
@@ -86,7 +87,7 @@ def summarize(rows):
 
 def intervals(rows, families, draws=10000):
     """Resample clusters of related tasks and translations, preserving each task pair."""
-    totals = defaultdict(lambda: [0, 0, 0, 0])
+    totals = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
     for p in rows:
         a, b = p["before"], p["after"]
         t = totals[families[p["id"]]]
@@ -94,17 +95,27 @@ def intervals(rows, families, draws=10000):
         t[1] += b["total_tokens"]
         t[2] += b["verified"] - a["verified"]
         t[3] += 1
+        if a["verified"] and b["verified"]:
+            t[4] += a["total_tokens"]
+            t[5] += b["total_tokens"]
     clusters = [totals[k] for k in sorted(totals)]
     rng = random.Random(8817)
-    tokens, gain = [], []
+    tokens, gain, common = [], [], []
     for _ in range(draws):
-        a, b, delta, n = map(sum, zip(*rng.choices(clusters, k=len(clusters))))
+        a, b, delta, n, ca, cb = map(sum, zip(*rng.choices(clusters, k=len(clusters))))
         tokens.append(_savings(a, b))
         gain.append(round(100 * delta / n, 2))
+        if ca:
+            common.append(_savings(ca, cb))
+
     def bounds(xs):
+        if not xs:
+            return None
         xs.sort()
-        return [xs[int(q * (draws - 1))] for q in (0.025, 0.975)]
-    return dict(families=len(clusters), savings_pct=bounds(tokens), solve_delta_pp=bounds(gain))
+        return [xs[int(q * (len(xs) - 1))] for q in (0.025, 0.975)]
+
+    return dict(families=len(clusters), savings_pct=bounds(tokens), solve_delta_pp=bounds(gain),
+                common_savings_pct=bounds(common))
 
 
 def read_trial(path, task, arm, header):
@@ -220,6 +231,21 @@ def load(path):
     return header, tasks, rows, excluded
 
 
+def session_count(studies):
+    """Check for contamination across study directories, including superseded attempts."""
+    seen = set()
+    for _, _, active, excluded in studies:
+        for pair in active + excluded:
+            for arm in ARMS:
+                session = pair[arm]["session"]
+                if not session:
+                    continue
+                if session in seen:
+                    raise ValueError("Repeated Pi session across studies")
+                seen.add(session)
+    return len(seen)
+
+
 def report(header, tasks, rows, excluded):
     groups = defaultdict(list)
     families = {}
@@ -227,11 +253,17 @@ def report(header, tasks, rows, excluded):
         task = tasks[pair["id"]]
         # Group translations and parameter variants, including across languages.
         families[task.id] = task.suite, task.family
-        for name in (task.language, task.split, f"{task.split}/{task.language}/{task.suite}"):
+        for name in (task.language, task.split, f"{task.language}/{task.suite}",
+                     f"{task.split}/{task.language}", f"{task.split}/{task.language}/{task.suite}"):
             groups[name].append(pair)
+    summaries = {k: summarize(v) for k, v in sorted(groups.items())}
+    for name, pairs in groups.items():
+        if "/" not in name:
+            summaries[name]["ci95"] = intervals(pairs, families)
     return dict(model=header["model"], thinking=header["thinking"], release=header["release"],
                 excluded_pairs=len(excluded), all=summarize(rows), ci95=intervals(rows, families),
-                groups={k: summarize(v) for k, v in sorted(groups.items())})
+                discarded_tokens={a: sum(p[a]["total_tokens"] or 0 for p in excluded) for a in ARMS},
+                groups=summaries)
 
 
 def regrade(tasks, rows, jobs):
@@ -261,11 +293,16 @@ def main():
     parser.add_argument("--export", type=Path, help="Create the archive from the raw study directory")
     parser.add_argument("--regrade", action="store_true", help="Run the isolated graders offline")
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--disjoint-with", nargs="+", type=Path, default=[],
+                        help="Check that no Pi session was reused across these archives")
     args = parser.parse_args()
     if args.export:
         export(args.export, args.archive)
     header, tasks, rows, excluded = load(args.archive)
     result = report(header, tasks, rows, excluded)
+    if args.disjoint_with:
+        studies = [(header, tasks, rows, excluded), *map(load, args.disjoint_with)]
+        result["unique_sessions"] = session_count(studies)
     if args.regrade:
         result["audit"] = regrade(tasks, rows, args.jobs)
     print(json.dumps(result, indent=2, sort_keys=True))

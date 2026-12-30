@@ -117,6 +117,27 @@ def test_savings_include_failed_episodes_and_distinguish_common_successes():
     estimates = intervals(rows, families, draws=500)
     assert estimates == intervals(rows[::-1], families, draws=500)
     assert estimates["families"] == 2 and estimates["savings_pct"] == [30, 70]
+    assert estimates["common_savings_pct"] == [20, 20]
+    assert intervals(rows[1:], families, draws=100)["common_savings_pct"] is None
+
+
+def test_reports_keep_retry_costs_and_check_session_isolation_across_studies():
+    from types import SimpleNamespace
+    from benchmarks.compare_results import report, session_count
+
+    header = dict(model="m", thinking="low", release="r")
+    tasks = {"i": SimpleNamespace(id="i", suite="migration", language="rust", family="f", split="test")}
+    active = dict(id="i", before=_observed("a", 40, True), after=_observed("b", 30, True))
+    retry = dict(id="i", before=_observed("x", 11, False, "error"), after=_observed("y", 28, False))
+    study = header, tasks, [active], [retry]
+    result = report(*study)
+    assert result["groups"]["test/rust"]["savings_pct"] == 25
+    assert result["groups"]["rust"]["ci95"]["common_savings_pct"] == [25, 25]
+    assert result["discarded_tokens"] == {"before": 11, "after": 28}
+    assert session_count([study]) == 4
+    another = dict(id="i", before=_observed("y", 12, True), after=_observed("z", 44, True))
+    with pytest.raises(ValueError, match="session"):
+        session_count([study, (header, tasks, [another], [])])
 
 
 def test_export_checks_fixture_hashes_and_preserves_only_public_actions(tmp_path):
