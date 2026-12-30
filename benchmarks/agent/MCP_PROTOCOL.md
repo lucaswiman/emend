@@ -22,7 +22,7 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `control-off` | `06766bf` raw | `06766bf` | off → off | 617993 | 5 | All |
 | `final-off` | `3211595` | `3b1552f` | low → off | 622901 | 5 | All |
 | `final-low` | `3211595` | `3b1552f` | low → low | 271979 | 5 | All |
-| `release-effort` | selected release | same release | low → off | 702109 | 5 | All |
+| `release-effort` | `0905cb3` | `0905cb3` | low → off | 702109 | 5 | All |
 | `off-dev` | `3211595` | `204d1d8` | off → off | 4093 | 2 | Dev |
 | `starter-train` | `204d1d8` | `6fc7dd4` | low → low | 7814 | 2 | Code sample |
 | `direct-train` | `204d1d8` | `55b3e89` | low → low | 7814 | 2 | Code sample |
@@ -62,6 +62,8 @@ For both final comparisons we froze `3b1552f6a6dbaab9d431fd03cac2ecc87d889f08` w
 ### Isolate the reasoning setting
 
 The first low-to-off comparison changed the harness at the same time. It saved tokens overall and lost some file edits. To isolate reasoning, run one more complete comparison with **both sides on the same selected release** after the project editing checks. Compare low with off using seed 702109 and five workers, changing only the reasoning option. Keep all task splits, the long budget and the same replacement rule. Report file edits, complete programs and Lean separately as well as the overall result. Treat these as follow-ups on the same curriculum.
+
+We selected `0905cb3` when the mixed-match diagnostic missed its low selective threshold. The only runtime differences from `3b1552f` are in `src/emend/mcp/agent.py` for project search. Use the recorded builds for strict replay. Also compare the actions from the after arm of `final-low` and `final-off` with the selected build.
 
 To confirm that later changes to the standalone Pi prompts and project tools leave gym inputs unchanged, run the following in each built revision with the pinned toolchains on `PATH`. Compare the two output files with `cmp`. This covers the actual starting observation, including every action schema and the available budget, and the Pi system prompt for every assisted task. Replay still checks the full implementation hash.
 
@@ -130,6 +132,7 @@ build_mcp_snapshot() (
 )
 build_mcp_snapshot 3211595
 build_mcp_snapshot 3b1552f
+build_mcp_snapshot 0905cb3
 python -m benchmarks.replay_mcp "$d/final-low.jsonl.gz" --arm before \
   --checkout "$base/3211595" --jobs 3 --pi-client
 python -m benchmarks.replay_mcp "$d/final-low.jsonl.gz" --arm after \
@@ -142,6 +145,18 @@ By default a different error string or any action after termination fails replay
 
 * Pi can reject a missing or extra field before dispatch. The environment must also reject the action, and the schema and arguments must reproduce the exact Pi error hash. Subsequent actions and final grading are still checked.
 * Pi can continue talking to the MCP after the last permitted proof. In that case a second fresh MCP worker replays the entire sequence and checks every response. The proof server must refuse further submissions, the original file must remain unchanged, and the session must respect the call limit. The gym stops at its original terminal transition. Later calls still count toward provider usage and cannot earn a reward.
+
+### Compare recorded actions on a different build
+
+Use `--compare-build` with the exact implementation digest printed when building a snapshot. This separates a regression check on a new version from strict replay on the original implementation. The command checks the selected digest and retains the checks on dependencies, action feedback, submissions and rewards. It reports the source and comparison builds separately. The starting observations are checked [separately](#isolate-the-reasoning-setting).
+
+```bash
+release_build=54a9d847392891b98aec58e2d3b194e57ba45003a3c67bbe89a27c9dd82adec2
+for study in final-low final-off; do
+    python -m benchmarks.replay_mcp "$d/$study.jsonl.gz" --arm after \
+        --checkout "$base/0905cb3" --compare-build "$release_build" --jobs 3 --pi-client
+done
+```
 
 ### Replay multi-file projects
 
@@ -158,6 +173,49 @@ archive="$PWD/benchmarks/agent/results/mcp/projects-3b1552f.jsonl"
 
 The script checks the implementation and record digests and sends each recorded call to the real stdio server in a new offline workspace. It compares error flags, the file list and the exact bytes of each resulting file. It runs the Python programs, compiles and runs Rust and TypeScript, and verifies the accepted Lean proof again in a separate process. These project archives preserve actions and final files. Only the paired gym archives also check intermediate feedback hashes.
 
+### Check whether the tools can express the migrations
+
+This offline control supplies the right template to `rewrite`. It isolates capture, substitution and grading from the policy's choice of edit. It uses the answer key and must stay outside policy context. From a built checkout with the same compilers, run
+
+```bash
+python - <<'PY'
+import json
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from benchmarks.agent.curriculum import digest, select
+from benchmarks.agent.programs import MIGRATIONS
+from benchmarks.agent.rl import EmendEnv
+
+rules = {m.name: (m.old + "($A, $B)", m.new + "(" + m.replacement.format(a="$A", b="$B") + ")")
+         for m in MIGRATIONS}
+training = {"tag": "tag_with($A, 3)", "load": "load_page(1, $A)", "rank": "rank_in($A, 7)",
+            "retry_later": "queue_at(30, $A)", "bump": "increment($A, 2)", "assign": "bind_in(0, $A)"}
+
+def check(t):
+    if t.suite == "migration":
+        pattern, replacement = t.family + "($A)", training[t.family]
+    else:
+        pattern, replacement = rules[t.name]
+    with EmendEnv(split=t.split, language=t.language, suite=t.suite) as env:
+        env.reset(options={"id": t.id})
+        args = dict(pattern=pattern, replacement=replacement)
+        obs, _, done, cut, _ = env.step(dict(name="rewrite", arguments=args))
+        assert not obs["error"] and not done and not cut, (t.id, obs)
+        _, reward, done, cut, _ = env.step(dict(name="finish"))
+        assert reward == 1 and done and not cut, t.id
+        key = json.loads(t.tests)
+        expected = {**t.files, key["file"]: key["solution"]}
+        assert env.trace()["submission"] == digest([expected, None]), t.id
+    return t.suite, t.language
+
+tasks = [t for split in ("train", "dev", "test") for t in select(split=split)
+         if t.suite == "migration" or (t.suite == "editing" and t.name in rules)]
+assert len(tasks) == 111
+with ThreadPoolExecutor(max_workers=2) as pool:
+    print(Counter(pool.map(check, tasks)))
+PY
+```
+
 ## Sample new sessions
 
 Sampling needs a logged-in Pi and the external `pi-sandbox` launcher. Budget for both sides of every pair. The launcher and provider can keep their own settings and caches. New samples need not match earlier generations.
@@ -166,6 +224,9 @@ Sampling needs a logged-in Pi and the external `pi-sandbox` launcher. Budget for
 python -m benchmarks.compare_mcp --before "$base/3211595" --after "$base/3b1552f" \
   --out "$base/run" --seed 271979 --split all --thinking low --jobs 5 --retries 2
 python -m benchmarks.compare_results "$base/run.jsonl.gz" --export "$base/run"
+python -m benchmarks.compare_mcp --before "$base/0905cb3" --after "$base/0905cb3" \
+  --out "$base/release-effort" --seed 702109 --split all --thinking low --after-thinking off \
+  --jobs 5 --retries 2
 python -m benchmarks.mcp_examples "$base/extensions.jsonl" --run
 python -m benchmarks.mcp_examples "$base/extensions-off.jsonl" --run --thinking off
 ```

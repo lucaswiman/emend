@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from benchmarks.agent.curriculum import digest, index_for, release, select
-from benchmarks.agent.isolate import read_sources, write_sources
+from benchmarks.agent.isolate import _implementation, read_sources, write_sources
 from benchmarks.agent.rl import EmendEnv, session
 
 
@@ -101,6 +101,8 @@ def main():
     parser.add_argument("--pi-client", action="store_true",
                         help="Also verify Pi field errors and post-terminal MCP replies separately")
     parser.add_argument("--checkout", type=Path, help="Checkout with the matching native extension in src/emend")
+    parser.add_argument("--compare-build", metavar="SHA256",
+                        help="Compare behavior on this other pinned implementation. Keep all other checks.")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -116,11 +118,21 @@ def main():
             cmd.extend(["--task", name])
         if args.pi_client:
             cmd.append("--pi-client")
+        if args.compare_build is not None:
+            cmd.extend(["--compare-build", args.compare_build])
         env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root), str(root / "src")]))
         return subprocess.run(cmd, cwd=root, env=env).returncode
     header, *records = map(json.loads, gzip.decompress(args.archive.read_bytes()).splitlines())
     if header["release"] != release() or header["records_hash"] != digest(records):
         raise ValueError("Changed curriculum or archive")
+    implementation = header["implementations"][args.arm]
+    label = "exact RL replays"
+    if args.compare_build is not None:
+        if args.compare_build != _implementation():
+            parser.error("The implementation in this checkout does not match --compare-build")
+        print(f"Recorded build {implementation}, comparison build {args.compare_build}", flush=True)
+        implementation = args.compare_build
+        label = "matching RL replays on comparison build"
     tasks = {t.id: t for split in header["splits"] for t in select(split=split)}
     active = [p for p in records if p["before"]["status"] != "error" and p["after"]["status"] != "error"
               and (not args.task or p["id"] in args.task)]
@@ -130,7 +142,7 @@ def main():
     def audit(pair):
         task = tasks[pair["id"]]
         key = "lean-project" if task.language == "lean" and not task.mathlib_only else task.language
-        runtime = dict(header["runtimes"][key], implementation=header["implementations"][args.arm])
+        runtime = dict(header["runtimes"][key], implementation=implementation)
         try:
             return play(task, pair[args.arm], header["seed"], header["budget"], runtime,
                         pi_client=args.pi_client, environment=header.get("environments", {}).get(args.arm, "emend"))
@@ -149,7 +161,7 @@ def main():
                 extra += result[1]
             if n % 50 == 0:
                 print(f"{args.arm}: checked {n}/{len(active)}", flush=True)
-    print(f"{args.arm}: {exact}/{len(active)} exact RL replays")
+    print(f"{args.arm}: {exact}/{len(active)} {label}")
     if client:
         print(f"{client} additional episodes reproduced with {errors} verified Pi preflight errors "
               f"and {extra} post-terminal MCP replies")

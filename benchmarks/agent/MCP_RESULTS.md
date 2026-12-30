@@ -61,6 +61,10 @@ The biggest savings came from complete programs. File editing lost six tasks and
 
 Four superseded pairs on three tasks used another 450,577 recorded tokens. Both sides of each affected pair were discarded and rerun. The retained sessions include two stops at the call limit and one at the output limit. Calls marked as errors fell from six to one, while rejected Lean proofs rose from 649 to 720.
 
+### A deterministic check of the migration failures
+
+At `3b1552f` and `0905cb3` a [control with the correct rewrite templates](MCP_PROTOCOL.md#check-whether-the-tools-can-express-the-migrations) produced the exact reference file and earned the hidden-test reward on all 111 SDK migrations. Each episode used a single `rewrite` followed by `finish`. Each language contributed 24 training tasks and 13 development or test tasks. This establishes that the tools can express the required changes, including reordered and repeated captures under arithmetic operators. Luna had to infer the templates itself.
+
 ## Training experiments
 
 These are paired tuning runs. None of these sessions contribute to the complete comparisons. The code experiments reused a fixed selection of 33 training tasks. The first two Lean experiments reused 36 training tasks with thinking off. Every pair and every repetition started with fresh sessions.
@@ -121,7 +125,7 @@ At `b07c351` we called out declaration matches explicitly. Luna completed 150 of
 
 ## Multi-file and proof probes
 
-The original Pi default (`search`, `references`, `transform`, `check`) had 48 top-level input properties. The new `agent` profile has eight actions with 24 properties. Serializing the tools array from `--schema` as compact UTF-8 JSON took 6,135 bytes originally, 2,848 at `06766bf` and 2,883 with literal search and the syntax fallback. These sizes describe the project interface. The gym uses focused tools.
+The original Pi default (`search`, `references`, `transform`, `check`) had 48 top-level input properties. The new `agent` profile has eight actions with 24 properties. Serializing the tools array from `--schema` as compact UTF-8 JSON took 6,135 bytes originally, 2,848 at `06766bf`, 2,883 at `3b1552f` and **2,894 bytes** at `0905cb3`. These sizes describe the project interface. The gym uses focused tools.
 
 With thinking off, seven additional fresh sessions passed the following checks on `06766bf`.
 

@@ -541,6 +541,37 @@ def test_pi_can_receive_a_refusal_after_the_last_gym_attempt_but_no_extra_grade(
         replay_mcp.play(task, row, 3, dict(budget, max_calls=1), {}, pi_client=True, environment="raw")
 
 
+def test_cross_build_replay_pins_the_compared_build_and_keeps_every_other_runtime_field(monkeypatch, capsys):
+    import sys
+    from benchmarks import replay_mcp
+    from benchmarks.agent.isolate import _implementation
+    from benchmarks.compare_results import load
+
+    path = Path(replay_mcp.__file__).parent / "agent/results/mcp/direct-train.jsonl.gz"
+    header, tasks, rows, _ = load(path)
+    task = tasks[rows[0]["id"]]
+    args = ["replay", str(path), "--arm", "after", "--task", task.id]
+    checked = []
+
+    def play(task, row, seed, budget, runtime, **kwargs):
+        checked.append(runtime)
+        return 0, 0
+
+    monkeypatch.setattr(replay_mcp, "play", play)
+    monkeypatch.setattr(sys, "argv", args)
+    assert replay_mcp.main() == 0
+    assert "exact RL replays" in capsys.readouterr().out
+    args.extend(["--compare-build", "wrong"])
+    with pytest.raises(SystemExit):
+        replay_mcp.main()
+    assert "implementation" in capsys.readouterr().err
+    args[-1] = _implementation()
+    assert replay_mcp.main() == 0
+    assert "comparison build" in capsys.readouterr().out
+    assert checked == [dict(header["runtimes"][task.language], implementation=sha)
+                       for sha in (header["implementations"]["after"], args[-1])]
+
+
 def test_project_replay_requires_the_recorded_runtime_and_complete_suite(tmp_path, monkeypatch):
     import json
     from benchmarks import replay_projects
