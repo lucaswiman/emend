@@ -48,3 +48,14 @@ failed attempts. It does not generate proof scripts or run an automatic solver.
   for the primary endpoint. The secondary measures are descriptive.
   This fixed set is a sample of related implication proofs in one project.
   It cannot establish generalization to other projects or smaller checkpoints.
+
+## Long-session follow-up
+
+Specified after the short block and before starting the follow-up. The nine-call
+results were 28/30 in each arm. Repeat **all** 30 pairs with seed 304, three
+slots, up to 40 tool calls, 16 proof submissions, 12,000 generated tokens at
+message boundaries and 900 seconds. Use the identical catalog, model, tools and
+prompts, with just the call and submission numbers updated. The endpoint for
+this follow-up is verified success at the **full** budget. Report early
+success curves and voluntary stops separately. Score this independently,
+without pooling attempts or choosing the better result for a task.

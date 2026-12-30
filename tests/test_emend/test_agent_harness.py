@@ -69,3 +69,44 @@ def test_workbook_only_exposes_masked_statement():
         assert t.files["Task.lean"].endswith(":= by sorry\n")
         assert t.prompt.count(":= by") == 1
         assert "exact " not in t.prompt and t.prompt.count("import ") == 12
+
+
+@pytest.mark.parametrize("lang", ["python", "rust", "typescript"])
+def test_code_tasks_hide_oracle(lang):
+    import json
+    from benchmarks.agent.programs import programs
+    cases = list(programs(lang))
+    assert len({task.name for task in cases}) == len(cases)
+    assert sum(t.split == "test" for t in cases) == 16
+    for t in cases:
+        grading = json.loads(t.tests)
+        public = json.loads(t.files["public.json"])
+        assert len(grading["cases"]) > len(public["cases"])
+        assert "solution" not in public and t.tests not in t.prompt
+        assert grading["solution"] not in t.prompt
+        assert len(t.files) == 2
+
+
+def test_long_budget_reaches_agent_and_proof_server(monkeypatch):
+    from benchmarks.agent import run
+    from benchmarks.agent.tasks import DEV
+
+    monkeypatch.setattr(run, "offline", lambda *args, **kwargs: ["bwrap"])
+    for settings, attempts in [(run.SHORT, 4), (run.LONG, 16)]:
+        system = run.system(DEV[0], settings)
+        assert f"{settings['max_calls']} tool calls" in system
+        assert f"{attempts} proof submissions" in system
+        assert run.worker(".", DEV[0], "raw", "serve", "catalog", settings)[-1] == str(attempts)
+
+
+def test_program_grader_hides_reference_and_rejects_harness_edits():
+    from benchmarks.agent.programs import programs
+    from benchmarks.agent.run import grading_input
+    import json
+
+    case = next(programs("rust"))
+    data = json.loads(grading_input(case, case.files, None))
+    assert "solution" not in data and "old_api" not in data
+    assert len(data["cases"]) > 2
+    with pytest.raises(ValueError, match="public"):
+        grading_input(case, dict(case.files, **{"public.json": "{}"}), None)

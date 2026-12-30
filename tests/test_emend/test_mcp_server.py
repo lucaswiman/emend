@@ -258,6 +258,31 @@ def test_transform_replace_dry_run(tmp_path):
     assert p.read_text() == "print('hello')\n"
 
 
+@pytest.mark.parametrize("filename,source", [
+    ("client.py", "def run(n):\n    return old(1, n) + old(n + 1, 2)\n"),
+    ("client.ts", "function run(n: number) { return old(1, n) + old(n + 1, 2); }\n"),
+    ("client.rs", "fn run(n: i64) -> i64 { old(1, n) + old(n + 1, 2) }\n"),
+])
+def test_focused_structural_edits_and_undo(tmp_path, filename, source):
+    from emend.mcp.file import file_server
+
+    target = tmp_path / filename
+    target.write_text(source)
+    checks = []
+    app = file_server(target, lambda: checks.append(1) or "ok")
+    tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    assert "2" in tools["matches"]("old($X, $Y)")
+    assert "2" in tools["rewrite"]("old($X, $Y)", "new_api($Y, $X)")
+    assert "new_api(n, 1) + new_api(2, n + 1)" in target.read_text()
+    assert checks == [1]
+    tools["undo"]()
+    assert target.read_text() == source
+    tools["edit"]("old", "other")
+    assert "other" not in target.read_text()
+    assert tools["write"](source) and target.read_text() == source
+    assert "rewrite" not in {t.name for t in file_server(target, lambda: "", assist=False)._tool_manager.list_tools()}
+
+
 def test_edit_without_component_returns_actionable_error(tmp_path):
     path = tmp_path / "sample.py"
     original = "def greet(name): return name\n"

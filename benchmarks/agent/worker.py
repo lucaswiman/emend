@@ -32,11 +32,11 @@ def check_proof(proof):
 
 
 if __name__ == "__main__":
-    mode, language, arm = sys.argv[1:]
+    mode, language, arm, attempts = sys.argv[1:]
     if language == "lean":
         target = "Task.lean::trial[proof]"
         if mode == "serve":
-            serve(target, "/signatures", arm == "emend", 4)
+            serve(target, "/signatures", arm == "emend", int(attempts))
         elif mode == "grade":
             print(json.dumps(check_proof(sys.stdin.read())))
     else:
