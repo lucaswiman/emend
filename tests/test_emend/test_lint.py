@@ -697,6 +697,17 @@ def test_multiline_fixes_follow_suppressions_and_preserve_other_edits(tmp_path, 
     assert [v.rule_name for v in violations] == ["split", "upgrade"]
 
 
+def test_empty_migration_replacement_deletes_only_the_match(tmp_path):
+    path = tmp_path / "client.py"
+    path.write_text("deprecated(1)\nstay(2)\n")
+    rules = [
+        LintRule("cleanup", "deprecated($X)", "Remove", replace=""),
+        LintRule("advice", "stay($X)", "Review"),
+    ]
+    assert {v.rule_name for v in run_lint(rules, [str(path)], fix=True)} == {"cleanup", "advice"}
+    assert path.read_text() == "\nstay(2)\n"
+
+
 def test_bulk_fix_keeps_all_originals_if_a_later_edit_is_invalid(tmp_path):
     files = [tmp_path / "a.py", tmp_path / "b.py"]
     sources = ["old(1)\n", "other(2)\n"]

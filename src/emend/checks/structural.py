@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from emend.checks.pattern_rules import path_matches_rule_globs
 from emend.checks.violations import PolicyViolation
 
 if TYPE_CHECKING:
     from emend.policy import Policy
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -21,6 +19,8 @@ class StructuralCheck:
     inside: str | None = None
     not_inside: str | None = None
     where: str | None = None
+    languages: tuple[str, ...] = ()
+    files: tuple[str, ...] = ()
 
 
 def run_structural_check(
@@ -29,9 +29,16 @@ def run_structural_check(
     file_path: str,
     source: str,
     language: str,
+    *,
+    project_root: str | None = None,
 ) -> "list[PolicyViolation]":
     """Run a structural pattern check using transform.find_pattern."""
     from emend.transform import find_pattern
+
+    if check.languages and language not in check.languages:
+        return []
+    if not path_matches_rule_globs(file_path, check.files, project_root=project_root):
+        return []
 
     matches = find_pattern(
         check.pattern,

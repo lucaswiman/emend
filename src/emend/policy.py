@@ -26,7 +26,6 @@ from emend.checks.rule_model import (
     CompiledDatalogCheck,
     CompiledDeadCodeRule,
     CompiledFlowRule,
-    CompiledPolicy as RulePolicy,
     CompiledPolicyCheck,
     CompiledRuleDocument,
     CompiledSequenceCheck,
@@ -98,6 +97,7 @@ def _adapt_compiled_check(check: CompiledPolicyCheck) -> PolicyCheck:
     if isinstance(payload, CompiledStructuralCheck):
         return StructuralCheck(
             payload.pattern, payload.inside, payload.not_inside, payload.where,
+            languages=payload.languages, files=payload.files,
         )
     if isinstance(payload, CompiledTypeCheck):
         return TypeCheck(payload.symbol_pattern, payload.expected_type, payload.kind)
@@ -122,13 +122,6 @@ def _adapt_compiled_check(check: CompiledPolicyCheck) -> PolicyCheck:
     raise TypeError(f"Unsupported compiled policy payload: {type(payload).__name__}")
 
 
-def _adapt_compiled_policy(policy: RulePolicy) -> Policy:
-    return Policy(
-        policy.name, policy.description, policy.severity,
-        [_adapt_compiled_check(check) for check in policy.checks],
-    )
-
-
 def _parse_check(raw: dict) -> PolicyCheck:
     """Back-compatible single-check adapter through the canonical compiler."""
     document = compile_rules_document({
@@ -141,6 +134,7 @@ def load_policies(
     config_path: str | Path | None = None,
     *,
     compiled: CompiledRuleDocument | None = None,
+    kind: str | None = None,
 ) -> list[Policy]:
     """Adapt a canonical compiled document to the established policy API."""
     document = compiled or load_compiled_rules(config_path)
@@ -152,7 +146,13 @@ def load_policies(
         document.policies if document.has_policies_section
         else document.unified_policies
     )
-    policies = [_adapt_compiled_policy(policy) for policy in selected]
+    policies = []
+    for policy in selected:
+        if not policy.enabled:
+            continue
+        checks = [_adapt_compiled_check(c) for c in policy.checks if kind is None or c.kind == kind]
+        if checks or kind is None:
+            policies.append(Policy(policy.name, policy.description, policy.severity, checks))
     errors = validate_policies(policies)
     if errors:
         raise ValueError("\n".join(errors))
@@ -323,6 +323,8 @@ def run_policy_checks(
         except BUG_EXCEPTIONS:
             raise
         except Exception:
+            if strict_files:
+                raise
             logger.warning("Compiled policy flow evaluation failed", exc_info=True)
             evaluated = []
         violations.extend(PolicyViolation(
@@ -347,7 +349,8 @@ def run_policy_checks(
                 try:
                     if isinstance(check, StructuralCheck):
                         violations.extend(
-                            _run_structural_check(check, policy, file_path, source, file_language)
+                            _run_structural_check(check, policy, file_path, source, file_language,
+                                                  project_root=project_path)
                         )
                     elif isinstance(check, TypeCheck):
                         violations.extend(
@@ -362,7 +365,9 @@ def run_policy_checks(
                         )
                 except BUG_EXCEPTIONS:
                     raise
-                except Exception:
+                except Exception as error:
+                    if strict_files:
+                        raise ValueError(f"Policy {policy.name!r} failed on {file_path}: {error}") from error
                     logger.warning(
                         "Policy %r check failed on %s",
                         policy.name, file_path,

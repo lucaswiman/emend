@@ -453,9 +453,30 @@ def test_literal_search_locates_text_for_edit_without_parsing_it_as_a_pattern(tm
     assert len(hits) < 300 and hits.count(needle) == 3 and f"view.j2:3 {needle}" in hits
 
 
-def test_all_registered_languages_have_agent_examples():
-    from emend.language_registry import get_all_languages
-    assert set(_LANGUAGE_EXAMPLES) == set(get_all_languages())
+def test_one_migration_selects_the_right_rules_in_a_mixed_project(tmp_path, monkeypatch):
+    from emend.language_registry import get_all_languages, get_extensions
+    from emend.transform import find_pattern
+
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / ".emend/rules.yaml"
+    config.parent.mkdir()
+    rules, edits, locations = {}, {}, []
+    for language in get_all_languages():
+        source, pattern, replacement, old, new = _LANGUAGE_EXAMPLES[language]
+        rules[language] = dict(language=language, find=pattern, replace=replacement)
+        for ext in get_extensions(language):
+            path = tmp_path / "папка α" / f"sample.{ext}"
+            path.parent.mkdir(exist_ok=True)
+            original = source.replace("\n", "\r\n").encode()
+            path.write_bytes(original)
+            edits[path] = original.replace(old.encode(), new.encode())
+            hit, = find_pattern(pattern, str(path))
+            locations.append((language, str(path), hit.line, hit.col))
+    config.write_text(json.dumps({"rules": rules}))
+    report = json.loads(check())
+    assert sorted((r["rule"], r["file"], r["line"], r["col"]) for r in report) == sorted(locations)
+    assert len(json.loads(check(fix=True))) == len(edits)
+    assert {path: path.read_bytes() for path in edits} == edits
 
 
 @pytest.mark.parametrize("profile", ["agent", "core"])
@@ -799,6 +820,50 @@ def test_check_fix_does_not_run_pattern_rules_for_project_kinds(tmp_path, kind):
     assert path.read_text() == source
     check(paths=[str(path)], config=str(config), kind="match", fix=True)
     assert path.read_text() == "new(1)\n"
+
+
+def test_checks_skip_disabled_rules_and_policies_even_when_fixing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / ".emend/rules.yaml").write_text(json.dumps({
+        "rules": {
+            "skip": {"find": "old($X)", "replace": "bad($X)", "enabled": False},
+            "migrate": {"find": "other($X)", "replace": "new($X)"},
+        },
+        "policies": [
+            {"name": "off", "enabled": False, "checks": [{"type": "structural", "pattern": "old($X)"}]},
+            {"name": "notice", "checks": [{"type": "structural", "pattern": "other($X)"}]},
+        ],
+    }))
+    file = tmp_path / "client.py"
+    file.write_text("old(1)\nother(2)\n")
+    for filters in ({"rule": "skip"}, {"rule": "off"}, {"rule": "notice", "mode": "lint"},
+                    {"rule": "migrate", "mode": "policy"}, {"rule": "migrate", "kind": "flow"}):
+        with pytest.raises(ToolError, match=filters["rule"]):
+            asyncio.run(mcp_app.call_tool("check", dict(filters, fix=True)))
+        assert file.read_text() == "old(1)\nother(2)\n"
+    assert {r["rule"] for r in json.loads(check(fix=True))} == {"migrate", "notice"}
+    assert file.read_text() == "old(1)\nnew(2)\n"
+    assert _agent_tools()["check"]() == "No violations."
+
+
+@pytest.mark.parametrize("invalid", [
+    {"rules": {"broken": {"find": "old($X"}}},
+    {"policies": [{"name": "broken", "checks": [{"type": "structural", "pattern": "old($X"}]}]},
+])
+def test_unusable_rule_fails_both_profiles_before_migration(tmp_path, monkeypatch, invalid):
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / ".emend/rules.yaml"
+    config.parent.mkdir()
+    rules = {**invalid.get("rules", {}), "migrate": {"find": "old($X)", "replace": "new($X)"}}
+    config.write_text(json.dumps(dict(invalid, rules=rules)))
+    path = tmp_path / "client.py"
+    path.write_text("old(1)\n")
+    with pytest.raises(ToolError, match="broken"):
+        asyncio.run(mcp_app.call_tool("check", {"fix": True}))
+    assert path.read_text() == "old(1)\n"
+    with pytest.raises(ToolError, match="broken"):
+        _agent_tools()["check"]()
 
 
 def test_agent_preview_delimits_both_sides_without_trailing_newlines(tmp_path):
@@ -1853,12 +1918,17 @@ def test_scoped_check_uses_rules_in_the_target_project(tmp_path, monkeypatch):
     for root, name in [(tmp_path, "outer"), (checkout, "inner")]:
         (root / ".emend").mkdir()
         (root / ".emend/rules.yaml").write_text(json.dumps({
-            "rules": {name: {"find": "old($X)", "files": ["src/**"], "message": "migrate"}},
+            "rules": {name: {"find": "old($X)", "files": ["src/**"], "language": "python", "message": "migrate"}},
         }))
     (src / "a.py").write_text("old(1)\n")
-    check = _agent_tools()["check"]
-    assert "inner" in check(str(src))
-    assert "inner" in check("repo/src/a.py")
+    (src / "b.ts").write_text("old(2)\n")
+    (checkout / "other.py").write_text("old(3)\n")
+    for mode in ("lint", "policy", "all"):
+        hit, = json.loads(check(paths=["repo"], mode=mode))
+        assert hit["rule"] == "inner" and hit["file"] == str(src / "a.py")
+    agent_check = _agent_tools()["check"]
+    assert "inner" in agent_check(str(src))
+    assert "inner" in agent_check("repo/src/a.py")
 
 
 def test_directory_patterns_and_rules_use_the_same_lines_as_read(tmp_path, monkeypatch):

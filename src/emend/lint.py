@@ -13,8 +13,9 @@ from emend.checks.rule_model import CompiledRuleDocument
 
 logger = logging.getLogger(__name__)
 
-from emend.transform import find_pattern, extract_pattern_literals
-from emend.transform.patterns import rewrite_matches
+from emend.transform import find_pattern
+from emend.transform.patterns import compile_matcher, rewrite_matches
+from emend.transform.project_iter import required_pattern_names
 from emend.edit_session import EditSession, read_pattern_sources, write_source
 from emend.checks.rules_config import (
     DeadCodeConfig,
@@ -115,13 +116,8 @@ def run_lint(
     Returns:
         List of LintViolation objects
     """
-    if rule_filter:
+    if rule_filter is not None:
         rules = [r for r in rules if r.name == rule_filter]
-
-    # Build per-file language map for auto-detection
-    file_languages: dict[str, str] = {}
-    for fp in paths:
-        file_languages[fp] = _detect_file_language(fp, fallback=language or "python")
 
     # Separate flow rules, DSL rules, and pattern rules
     flow_rules = [r for r in rules if r.flows_from and r.flows_to]
@@ -129,8 +125,8 @@ def run_lint(
     pattern_rules = [r for r in rules if not (r.flows_from and r.flows_to) and not r.dsl]
 
     # Split pattern rules into find-only and fix rules
-    find_only_rules = [r for r in pattern_rules if not (fix and r.replace)]
-    fix_rules = [(r, r.replace) for r in pattern_rules if fix and r.replace]
+    find_only_rules = [r for r in pattern_rules if not fix or r.replace is None]
+    fix_rules = [(r, r.replace) for r in pattern_rules if fix and r.replace is not None]
 
     violations = []
 
@@ -138,195 +134,60 @@ def run_lint(
     from emend import emend_core
     all_file_contents = dict(read_pattern_sources(paths, [], strict=strict_files))
 
-    # Update file_languages for files resolved by the Rust reader (may
-    # differ from the input paths when symlinks or canonical paths are
-    # involved).
-    for fp in all_file_contents:
-        if fp not in file_languages:
-            file_languages[fp] = _detect_file_language(fp, fallback=language or "python")
+    file_languages = {fp: _detect_file_language(fp, fallback=language or "python")
+                      for fp in all_file_contents}
 
-    # Pre-filter per rule using already-read content (no extra I/O).
-    # Also respects per-rule language scope.
+    # Compile and scan together only when the files use the same grammar.
+    # In particular TS and TSX can share a rule, but not a parse tree.
     from emend.language_registry import grammar_extension
-    rule_file_sets: dict[str, set[str]] = {}
-    for rule in find_only_rules:
-        literals = {}
-        matching: set[str] = set()
-        for fpath, content in all_file_contents.items():
-            if not _path_matches_rule_globs(fpath, rule.files, project_root=project_path):
-                continue
-            lang = file_languages[fpath]
-            if not _rule_matches_language(rule, lang):
-                continue
-            dialect = grammar_extension(fpath, lang)
-            if dialect not in literals:
-                literals[dialect] = extract_pattern_literals(rule.find, lang, extension=dialect)
-            if all(lit in content for lit in literals[dialect]):
-                matching.add(fpath)
-        rule_file_sets[rule.name] = matching
+    from emend.pattern import parse_pattern
 
-    # --- Rust fast-path: batch process compatible find-only rules ---
-    # Group files by detected language so pattern compilation uses the
-    # correct tree-sitter grammar.
-    from emend.pattern import compile_pattern_to_rust_ir, compile_constraint_to_rust_ir
-
-    # Discover which languages are present among candidate files
-    langs_present: set[str] = set()
-    for rule in find_only_rules:
-        for fp in rule_file_sets.get(rule.name, set()):
-            langs_present.add(file_languages.get(fp, language))
-
-    # noqa_ranges cache: lazily built per file when matches are found
     noqa_ranges_cache: dict[str, list[tuple[int, int, set[str] | None]]] = {}
+    dialects: dict[tuple[str, str], list[str]] = {}
+    if find_only_rules:
+        for path, lang in file_languages.items():
+            dialects.setdefault((lang, grammar_extension(path, lang)), []).append(path)
 
-    # Track fallback rules per language
-    all_fallback_rules_by_lang: dict[str, list[LintRule]] = {}
-
-    for lang in langs_present:
-        lang_files = {fp for fp in all_file_contents
-                      if file_languages.get(fp, language) == lang}
-
-        rust_rules = []
-        fallback_rules = []
+    for (lang, extension), files in dialects.items():
+        matchers = []
+        selected = []
+        candidates: set[str] = set()
         for rule in find_only_rules:
             if not _rule_matches_language(rule, lang):
                 continue
-            # Only consider this rule if it has candidate files in this language
-            rule_lang_files = rule_file_sets.get(rule.name, set()) & lang_files
-            if not rule_lang_files:
-                continue
-            # The Rust batch scanner (find_multi_patterns_in_files) only
-            # supports Python files.  Route non-Python languages to the
-            # single-file fallback path which uses find_pattern().
-            if lang != "python":
-                fallback_rules.append(rule)
-                continue
-            ir = compile_pattern_to_rust_ir(rule.find, language=lang)
-            if ir is None:
-                fallback_rules.append(rule)
-                continue
-            ni_ir = compile_constraint_to_rust_ir(rule.not_inside, language=lang) if rule.not_inside else None
-            if rule.not_inside is not None and ni_ir is None:
-                fallback_rules.append(rule)
-                continue
-            rust_rules.append((rule, ir, ni_ir))
-
-        all_fallback_rules_by_lang[lang] = fallback_rules
-
-        # Batched scan for this language group
-        all_rust_files = set()
-        for rule, _ir, _ni_ir in rust_rules:
-            all_rust_files |= (rule_file_sets.get(rule.name, set()) & lang_files)
-        rust_file_pairs = [
-            (fp, all_file_contents[fp])
-            for fp in all_rust_files
-            if fp in all_file_contents
-        ]
-
-        if rust_file_pairs and rust_rules:
-            patterns_for_batch = [(ir, ni_ir) for _rule, ir, ni_ir in rust_rules]
-            batch_matches = emend_core.find_multi_patterns_in_files(
-                rust_file_pairs, patterns_for_batch
-            )
-            for rule_idx, file_path_str, line, _col, _end_line, _end_col, text in batch_matches:
-                rule = rust_rules[rule_idx][0]
-                if file_path_str not in rule_file_sets.get(rule.name, set()):
-                    continue
-
-                if file_path_str not in noqa_ranges_cache:
-                    src = all_file_contents.get(file_path_str, "")
-                    file_lang = file_languages.get(file_path_str, language)
-                    noqa_ranges_cache[file_path_str] = _build_noqa_ranges(
-                        src, file_lang, file_path_str,
-                    )
-
-                if is_noqa_suppressed(line, rule.name, noqa_ranges_cache[file_path_str]):
-                    continue
-
-                violations.append(LintViolation(
-                    rule_name=rule.name,
-                    message=rule.message,
-                    file_path=file_path_str,
-                    line=line,
-                    end_line=_end_line,
-                    match_text=text.strip(),
-                ))
-
-    # Determine files that need single-file processing (remaining find rules)
-    files_needing_processing: set[str] = set()
-    for lang, fb_rules in all_fallback_rules_by_lang.items():
-        lang_files = {fp for fp in all_file_contents
-                      if file_languages.get(fp, language) == lang}
-        for rule in fb_rules:
-            files_needing_processing |= (rule_file_sets.get(rule.name, set()) & lang_files)
-
-    # --- Single-file find rules ---
-    def _process_file_fallback(file_path: str) -> list[LintViolation]:
-        source = all_file_contents.get(file_path)
-        if source is None:
-            return []
-        file_lang = file_languages.get(file_path, language)
-        fb_rules = all_fallback_rules_by_lang.get(file_lang, [])
-        file_violations: list[LintViolation] = []
-        # Build noqa ranges lazily: only when a rule actually produces matches.
-        noqa_ranges: list[tuple[int, int, set[str] | None]] | None = None
-        # Build line-offset table lazily for extracting match text from source.
-        line_starts: list[int] | None = None
-        for rule in fb_rules:
-            if file_path not in rule_file_sets.get(rule.name, set()):
+            scope = {p for p in files if _path_matches_rule_globs(p, rule.files, project_root=project_path)}
+            if not scope:
                 continue
             try:
-                matches = find_pattern(
-                    rule.find,
-                    file_path,
-                    not_inside=rule.not_inside,
-                    source_override=source,
-                    language=file_lang,
-                )
-            except BUG_EXCEPTIONS:
-                raise
-            except Exception:
-                logger.debug(
-                    "find_pattern failed for rule %s on %s", rule.name, file_path, exc_info=True
-                )
+                parse_pattern(rule.find).oracle_constraints(None)
+                pattern, _, negative = compile_matcher(rule.find, lang, extension, None, rule.not_inside)
+            except ValueError as error:
+                if strict_files:
+                    raise ValueError(f"Rule {rule.name!r} failed for .{extension}: {error}") from error
+                logger.debug("Cannot compile rule %s for .%s", rule.name, extension, exc_info=True)
                 continue
-            if not matches:
-                continue
-            # First match for this file: build noqa ranges now
-            if noqa_ranges is None:
-                noqa_ranges = _build_noqa_ranges(source, file_lang, file_path)
-            # Build line-offset table on first match (once per file)
-            if line_starts is None:
-                line_starts = [0]
-                for i, ch in enumerate(source):
-                    if ch == '\n':
-                        line_starts.append(i + 1)
-            for match in matches:
-                if is_noqa_suppressed(match.line or 0, rule.name, noqa_ranges):
-                    continue
-                # Extract match text from source using line/col positions
-                if match.matched_text is not None:
-                    match_text = match.matched_text.strip()
-                elif (match.line and match.col is not None
-                      and match.end_line and match.end_col is not None):
-                    start = line_starts[match.line - 1] + match.col
-                    end = line_starts[match.end_line - 1] + match.end_col
-                    match_text = source[start:end].strip()
-                else:
-                    match_text = ""
-                file_violations.append(LintViolation(
-                    rule_name=rule.name,
-                    message=rule.message,
-                    file_path=file_path,
-                    line=match.line or 0,
-                    end_line=match.end_line,
-                    match_text=match_text,
-                ))
-        return file_violations
+            for name in required_pattern_names(pattern):
+                scope = {p for p in scope if name in all_file_contents[p]}
+            if scope:
+                matchers.append((pattern, negative))
+                selected.append((rule, scope))
+                candidates.update(scope)
+        if not candidates:
+            continue
 
-    for fp in paths:
-        if fp in files_needing_processing:
-            violations.extend(_process_file_fallback(fp))
+        pairs = [(p, all_file_contents[p]) for p in files if p in candidates]
+        hits = emend_core.find_multi_patterns_in_files(pairs, matchers, extension=extension)
+        for index, path, line, col, end_line, _, text in hits:
+            rule, scope = selected[index]
+            if path not in scope:
+                continue
+            if path not in noqa_ranges_cache:
+                noqa_ranges_cache[path] = _build_noqa_ranges(all_file_contents[path], lang, path)
+            if not is_noqa_suppressed(line, rule.name, noqa_ranges_cache[path]):
+                violations.append(LintViolation(
+                    rule_name=rule.name, message=rule.message, file_path=path,
+                    line=line, col=col, end_line=end_line, match_text=text.strip(),
+                ))
 
     # --- Flow rules: one occurrence evaluator over the whole snapshot ---
     if flow_rules or compiled_flows:
@@ -364,6 +225,8 @@ def run_lint(
         except BUG_EXCEPTIONS:
             raise
         except Exception as error:
+            if strict_files:
+                raise
             # No flow rule was evaluated: that is not the same as no
             # violations, so say it where the caller will see it.
             logger.warning("Flow rules were not evaluated: %s", error, exc_info=True)
@@ -398,7 +261,7 @@ def run_lint(
             source = all_file_contents.get(result.file_path)
             if source is not None and result.file_path not in noqa_ranges_cache:
                 noqa_ranges_cache[result.file_path] = _build_noqa_ranges(
-                    source, file_languages.get(result.file_path, language), result.file_path,
+                    source, file_languages[result.file_path], result.file_path,
                 )
             if not is_noqa_suppressed(
                 violation.line, violation.rule_name,
@@ -417,7 +280,7 @@ def run_lint(
             source = all_file_contents.get(file_path)
             if source is None:
                 continue
-            file_lang = file_languages.get(file_path, language)
+            file_lang = file_languages[file_path]
 
             # Build noqa ranges for this file
             if file_path not in noqa_ranges_cache:
@@ -485,6 +348,8 @@ def run_lint(
         except BUG_EXCEPTIONS:
             raise
         except Exception:
+            if strict_files:
+                raise
             logger.debug("Dead code analysis failed", exc_info=True)
 
     # --- Duplicate code analysis (if configured) ---
@@ -501,6 +366,8 @@ def run_lint(
         except BUG_EXCEPTIONS:
             raise
         except Exception:
+            if strict_files:
+                raise
             logger.debug("Duplicate code analysis failed", exc_info=True)
 
     # Inspect the original snapshot before publishing any migration fixes.

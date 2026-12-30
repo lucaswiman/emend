@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _required_names(node: dict | None) -> list[str]:
+def required_pattern_names(node: dict | None) -> list[str]:
     """Only exact callee and attribute names are safe textual prefilters.
 
     Literal spellings can differ after parsing. A capture constraint like
@@ -28,9 +28,9 @@ def _required_names(node: dict | None) -> list[str]:
         return []
     kind = node["type"]
     if kind == "call":
-        return _required_names(node["func"])
+        return required_pattern_names(node["func"])
     if kind == "attr" and isinstance(node["attr"], str):
-        return [*_required_names(node["value"]), node["attr"]]
+        return [*required_pattern_names(node["value"]), node["attr"]]
     if kind == "name" and isinstance(node["value"], str):
         return [node["value"]]
     return []
@@ -38,7 +38,7 @@ def _required_names(node: dict | None) -> list[str]:
 
 def extract_pattern_literals(pattern_str: str, language: str = "python", *, extension=None) -> list[str]:
     from emend.pattern import compile_pattern_to_rust_ir
-    return _required_names(compile_pattern_to_rust_ir(pattern_str, language, extension=extension))
+    return required_pattern_names(compile_pattern_to_rust_ir(pattern_str, language, extension=extension))
 
 
 @dataclass
@@ -98,7 +98,7 @@ def find_pattern_in_project(
         if len(paths) == 1 or current_edit_session() is not None:
             contents = [(p, read_source(p)) for p in paths]
         else:
-            contents = read_pattern_sources(paths, _required_names(pattern), strict=strict_files)
+            contents = read_pattern_sources(paths, required_pattern_names(pattern), strict=strict_files)
         if not contents:
             continue
         if scope is not None or imported_from is not None or scope_local or type_oracle is not None:

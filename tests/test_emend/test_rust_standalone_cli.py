@@ -1265,9 +1265,14 @@ def test_check_honours_enabled_and_language(tmp_path: Path) -> None:
         "  ts-rule:\n    find: 'print($X)'\n    language: typescript\n"
     )
     root = _lint_project(tmp_path, rules, {"src/web.ts": "export function f(x: string) {\n  print(x);\n}\n"})
-    res = _run(["check", ".", "--json"], root)
-    assert res.returncode == 1, res.stderr
-    assert sorted((v["rule"], Path(v["file"]).name) for v in json.loads(res.stdout)) == [
+    args = ["check", ".", "--json"]
+    native = _run(args, root)
+    # A directory defaults to Python in the Typer CLI. Select both languages.
+    python = [_py(["-L", lang, *args], root) for lang in ("python", "typescript")]
+    for res in (native, *python):
+        assert res.returncode == 1, res.stderr
+    assert _violation_keys(native.stdout) == sorted(key for res in python for key in _violation_keys(res.stdout))
+    assert sorted((v["rule"], Path(v["file"]).name) for v in json.loads(native.stdout)) == [
         ("py-rule", "app.py"),
         ("ts-rule", "web.ts"),
     ]

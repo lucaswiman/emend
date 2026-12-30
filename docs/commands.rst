@@ -342,7 +342,9 @@ Useful options:
 
 - ``--config`` -- path to ``rules.yaml``
 - ``--rule`` -- run one named rule
-- ``--kind`` -- restrict to ``match``, ``flow``, ``deadcode``, or ``type``
+- ``--kind`` -- select ``match``, ``flow``, ``deadcode``,
+  ``duplicate-code``, ``structural``, ``type``, ``datalog``,
+  ``custom`` or ``sequence``
 - ``--fix`` -- apply auto-fixes for match rules
 - ``--json`` -- structured output
 
@@ -353,6 +355,11 @@ Examples:
    emend check src/
    emend check src/ --kind flow
    emend check src/ --rule no-print --fix
+
+Set ``enabled: false`` on a rule or policy to exclude it from checks
+and fixes. Omit ``replace`` for a report-only pattern. An explicit
+``replace: ""`` deletes the matching text during a fix. The check reports
+policy violations on the original files. Run it again after applying the fixes.
 
 ``lint`` and ``policy`` remain available for focused workflows and compatibility
 with older configs.  They fall back to ``.emend/rules.yaml`` when possible.
@@ -402,9 +409,11 @@ can be selected. Inspect ``--schema`` for the selected profile.
 All profiles reject unrecognized arguments. Use JSON booleans for write
 flags. In the standard profile, ``transform`` also rejects filters for a
 different operation. To narrow a ``replace``, use ``where``.
-Omit ``check.paths`` for the whole project. If you
-specify scopes, each must select supported files. Check the resulting
-diff after ``fix=true``.
+Omit ``check.paths`` for the whole project. Each explicit scope must
+select supported files. A named rule must be enabled and match the selected
+``mode`` and ``kind``. A pattern the checker cannot compile for a selected
+grammar is a tool error. In a mixed project, scope language-specific rules
+with ``language`` or ``files``. Check the resulting diff after ``fix=true``.
 
 Work with the agent profile
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -423,7 +432,9 @@ Work with the agent profile
 * ``references(selector)`` lists resolved uses of one symbol. Dynamic calls
   can be missed. Lean references need current compiler indexes.
 * ``check(path=".", rule="")`` reports violations of project rules.
-  An empty rule selection checks all configured rules. In an unconfigured
+  An empty rule selection checks all enabled rules. Pattern matches use
+  one-based lines and zero-based byte columns. Repeated findings on the
+  same line are grouped with a count. In an unconfigured
   project it checks whole-file Tree-sitter syntax and reports the first
   problem per file with one-based line and character column. Requesting a
   specific rule still requires a rules file. Neither mode runs tests.

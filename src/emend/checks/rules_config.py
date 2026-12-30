@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path
@@ -383,7 +383,7 @@ def compile_flow_rule(
         languages=languages,
         files=files,
         exclude_paths=local_excludes or exclude_paths,
-        enabled=bool(flow.get("enabled", raw.get("enabled", True))),
+        enabled=bool(raw.get("enabled", True) and flow.get("enabled", True)),
         options=freeze_options(option_values),
     )
 
@@ -503,11 +503,13 @@ def _unified_policy(
             expand_pattern_macros(yaml_key(raw, "within", "inside"), macros),
             expand_pattern_macros(yaml_key(raw, "not_within", "not_inside"), macros),
             raw.get("where"),
+            languages=_str_tuple(raw.get("language")),
+            files=_str_tuple(raw.get("files")),
         )
         checks.append(CompiledPolicyCheck(
             f"{prefix}:structural", "structural", structural,
         ))
-    if flow:
+    if flow and flow.enabled:
         checks.append(CompiledPolicyCheck(flow.rule_id, "flow", flow))
     deadcode = _compile_deadcode(raw.get("deadcode"), rule_name=name, rule_id=f"{prefix}:deadcode")
     if deadcode and deadcode.enabled:
@@ -592,6 +594,8 @@ def _policy_check(
         payload = CompiledStructuralCheck(
             str(pattern), yaml_key(raw, "inside", "within"),
             yaml_key(raw, "not_inside", "not_within"), raw.get("where"),
+            languages=_str_tuple(raw.get("language")),
+            files=_str_tuple(raw.get("files")),
         )
     elif kind == "type":
         symbol, expected = yaml_key(raw, "symbol_pattern"), yaml_key(raw, "expected_type")
@@ -780,10 +784,9 @@ def compile_rules_document(
                 raw.get("deadcode"), rule_name=name, rule_id=f"rule:{name}:deadcode",
             )
             if candidate and raw.get("message"):
-                candidate = CompiledDeadCodeRule(
-                    **{**candidate.__dict__, "message": str(raw["message"])}
-                )
-            embedded_deadcode = embedded_deadcode or candidate
+                candidate = replace(candidate, message=str(raw["message"]))
+            if raw.get("enabled", True):
+                embedded_deadcode = embedded_deadcode or candidate
         else:
             patterns.append(_compiled_pattern(name, raw, macros))
         flow = compile_flow_rule(
@@ -792,7 +795,7 @@ def compile_rules_document(
         )
         if flow:
             flows.append(flow)
-        if raw.get("enabled") is not False:
+        if raw.get("enabled", True):
             policy = _unified_policy(name, raw, macros, flow)
             if policy:
                 unified_policies.append(policy)

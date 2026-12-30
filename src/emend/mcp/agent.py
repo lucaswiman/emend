@@ -1,5 +1,5 @@
 """Small, typed project actions for agents. Execution stays in the standard MCP handlers."""
-from collections import Counter
+from collections import defaultdict
 from functools import wraps
 from pathlib import Path
 from typing import Annotated, Literal
@@ -186,11 +186,14 @@ def check(path: Nonempty = ".", rule: str = "") -> str:
         count = len(scope.files)
         return f"{note} Parsed {count} file{'s' if count != 1 else ''}."
     rows = scope.run(rule=rule or None)
-    counts = Counter(
-        f"{display_path(r.file_path)}:{r.line}:{r.col} {r.severity} {r.rule_name} {r.message}"
-        for r in rows
-    )
-    return "\n".join(f"{n} × {line}" if n > 1 else line for line, n in counts.items()) or "No violations."
+    columns = defaultdict(list)
+    for r in rows:
+        location = f"{display_path(r.file_path)}:{r.line}"
+        columns[location, f"{r.severity} {r.rule_name} {r.message}"].append(r.col)
+    return "\n".join(
+        f"{loc}:{cols[0]} {detail}" if len(cols) == 1 else f"{len(cols)} × {loc} {detail}"
+        for (loc, detail), cols in columns.items()
+    ) or "No violations."
 
 
 def rewrite(path: Nonempty, pattern: Nonempty, replacement: str, apply: StrictBool = False) -> str:

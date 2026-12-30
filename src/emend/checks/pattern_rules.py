@@ -110,7 +110,7 @@ def detect_file_language(file_path: str, fallback: str = "python") -> str:
 
 def path_matches_rule_globs(
     file_path: str,
-    globs: list[str] | None,
+    globs: list[str] | tuple[str, ...] | None,
     *,
     project_root: str | Path | None = None,
 ) -> bool:
@@ -133,6 +133,8 @@ def load_rules(
     rules: list[LintRule] = []
     for rule in document.pattern_rules:
         flow = flows.get(rule.name)
+        if not rule.enabled or (flow and not flow.enabled):
+            continue
         sanitizers = [endpoint.pattern for endpoint in flow.sanitizers] if flow else []
         language: str | list[str] | None = None
         if len(rule.languages) == 1:

@@ -125,6 +125,8 @@ class CompiledStructuralCheck:
     inside: str | None = None
     not_inside: str | None = None
     where: str | None = None
+    languages: tuple[str, ...] = ()
+    files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
