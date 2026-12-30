@@ -50,6 +50,8 @@ The hook uses Pi 1.12's `turn_end` event after a terminal verifier response. It 
 
 Run `final-off` once on all 855 tasks with `3211595` at low reasoning against the finished runtime with reasoning off. Use `--seed 622901 --split all --thinking low --after-thinking off --jobs 5 --retries 2`. Choose the prompt by the training rule above, freeze the implementation and record its Git revision before sampling. Keep this run separate from `direct-off`. The primary measures remain total tokens across all pairs and verified count, with common successes as a sensitivity check. This is a replication on a known task set. The first complete result and portions of the direct runs were available when planning it.
 
+The complete `direct-low` results were available before planning `final-low`. Run a second independent comparison on the same two frozen revisions as `final-off` with both sides at low reasoning. Use `--seed 271979 --split all --thinking low --jobs 5 --retries 2`. This checks the effect at matched reasoning on the shipped version. Use the same endpoints, include all failures and publish both studies irrespective of the outcome. The baseline sessions are fresh for each comparison.
+
 The report also separates programming tasks (`programs`) by public fixture type. `stdio` is whole-program submission and `file` is the remaining file editing tasks. Inspect both when comparing raw and assisted agents, since only the latter group of programming tasks exposes different tools in that comparison.
 
 ## Audit an archive
