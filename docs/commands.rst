@@ -333,6 +333,10 @@ check, lint, and policy
 
 ``check`` is the canonical rules entry point.  It reads
 ``.emend/rules.yaml`` by default and can run match, flow, deadcode, and type rules.
+Each rule runs once. Type and Datalog checks can appear under ``rules``
+alongside pattern rules or in a separate ``policies`` list. The combined
+report labels pattern matches ``match``. Requesting ``--kind structural``
+selects the policy view of those patterns.
 
 .. code-block:: text
 
@@ -360,7 +364,8 @@ Set ``enabled: false`` on a rule or policy to exclude it from checks
 and fixes. Omit ``replace`` for a report-only pattern. An explicit
 ``replace: ""`` deletes the matching text during a fix. The check reports
 policy violations on the original files. Run it again after applying the fixes.
-Use ``within`` or ``not-within`` to restrict both matches and edits to a
+If a policy cannot be evaluated, the MCP reports an error and skips the
+migration. Use ``within`` or ``not-within`` to restrict both matches and edits to a
 structural scope. See :doc:`linting` for examples.
 
 ``lint`` and ``policy`` remain available for focused workflows and compatibility

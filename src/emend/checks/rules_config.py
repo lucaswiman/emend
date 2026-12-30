@@ -531,24 +531,28 @@ def _unified_policy(
     deadcode = _compile_deadcode(raw.get("deadcode"), rule_name=name, rule_id=f"{prefix}:deadcode")
     if deadcode and deadcode.enabled:
         checks.append(CompiledPolicyCheck(deadcode.rule_id, "deadcode", deadcode))
-    type_raw = raw.get("type-check", raw.get("type_check"))
-    if isinstance(type_raw, dict):
+    if "type-check" in raw or "type_check" in raw:
+        type_raw = yaml_key(raw, "type_check")
+        if not isinstance(type_raw, dict):
+            raise ValueError(f"Rule {name!r} needs a type-check mapping")
         symbol = type_raw.get("selector") or yaml_key(type_raw, "symbol_pattern")
         expected = type_raw.get("expected") or yaml_key(type_raw, "expected_type")
-        if symbol and expected:
-            checks.append(CompiledPolicyCheck(
-                f"{prefix}:type", "type",
-                CompiledTypeCheck(str(symbol), str(expected), str(type_raw.get("kind", "has_type"))),
-            ))
+        if not symbol or not expected:
+            raise ValueError(f"Rule {name!r} needs a type-check selector and expected type")
+        checks.append(CompiledPolicyCheck(
+            f"{prefix}:type", "type",
+            CompiledTypeCheck(str(symbol), str(expected), str(type_raw.get("kind", "has_type"))),
+        ))
     if "datalog" in raw:
         datalog = raw["datalog"]
         query = datalog if isinstance(datalog, str) else (
             datalog.get("query") or datalog.get("cozoscript") if isinstance(datalog, dict) else None
         )
-        if query:
-            checks.append(CompiledPolicyCheck(
-                f"{prefix}:datalog", "datalog", CompiledDatalogCheck(str(query)),
-            ))
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError(f"Rule {name!r} needs a nonempty datalog query")
+        checks.append(CompiledPolicyCheck(
+            f"{prefix}:datalog", "datalog", CompiledDatalogCheck(query),
+        ))
     if not checks:
         return None
     return CompiledPolicy(
@@ -800,18 +804,20 @@ def compile_rules_document(
                 candidate = replace(candidate, message=str(raw["message"]))
             if raw.get("enabled", True):
                 embedded_deadcode = embedded_deadcode or candidate
-        else:
-            patterns.append(_compiled_pattern(name, raw, macros, structural))
         flow = compile_flow_rule(
             raw, rule_id=f"rule:{name}:flow", name=name,
             macros=macros, exclude_paths=top_excludes,
         )
         if flow:
             flows.append(flow)
+        if "deadcode" not in raw and (flow or "match" in raw or "find" in raw):
+            patterns.append(_compiled_pattern(name, raw, macros, structural))
         if raw.get("enabled", True):
             policy = _unified_policy(name, raw, structural, flow)
             if policy:
                 unified_policies.append(policy)
+            elif not flow and "deadcode" not in raw:
+                raise ValueError(f"Rule {name!r} has no recognized check")
 
     deadcode = _compile_deadcode(data.get("deadcode")) or embedded_deadcode
     if (

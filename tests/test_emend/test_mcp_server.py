@@ -853,6 +853,9 @@ def test_checks_skip_disabled_rules_and_policies_even_when_fixing(tmp_path, monk
     {"rules": {"broken": {"find": "old($X)", "not_inside": []}}},
     {"rules": {"broken": {"find": "old($X)", "within": "def", "not-within": "class"}}},
     {"rules": {"broken": {"find": "old($X)", "where": "def", "inside": "def"}}},
+    {"rules": {"broken": {"datalog": "?[x] := *missing_relation[x]"}}},
+    {"rules": {"broken": {"datalog": {}}}},
+    {"rules": {"broken": {"type-check": {"expected": "bool"}}}},
     {"policies": [{"name": "broken", "checks": [{"type": "structural", "pattern": "old($X"}]}]},
 ])
 def test_unusable_rule_fails_both_profiles_before_migration(tmp_path, monkeypatch, invalid):
@@ -868,6 +871,32 @@ def test_unusable_rule_fails_both_profiles_before_migration(tmp_path, monkeypatc
     assert path.read_text() == "old(1)\n"
     with pytest.raises(ToolError, match="broken"):
         _agent_tools()["check"]()
+
+
+def test_check_routes_each_rule_to_one_engine(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "demo.py").write_text("old(1)\n")
+    config = tmp_path / ".emend/rules.yaml"
+    config.parent.mkdir()
+    rules = {
+        "migration": {"find": "old($X)", "message": "Update the call"},
+        "audit": {"datalog": '?[file, line, message] <- [["demo.py", 1, "Audit this file"]]'},
+    }
+    policy = {"name": "notice", "checks": [{"type": "structural", "pattern": "old($X)"}]}
+
+    def rows(**filters):
+        return sorted((r["rule"], r["kind"]) for r in json.loads(check(**filters)))
+
+    config.write_text(json.dumps({"rules": rules}))
+    assert rows() == [("audit", "datalog"), ("migration", "match")]
+    assert rows(mode="lint") == [("migration", "match")]
+    assert rows(mode="policy") == [("audit", "datalog"), ("migration", "structural")]
+    assert rows(kind="structural") == [("migration", "structural")]
+    assert rows(rule="audit") == rows(kind="datalog") == [("audit", "datalog")]
+    assert "Audit this file" in _agent_tools()["check"](rule="audit")
+    config.write_text(json.dumps({"rules": rules, "policies": [policy]}))
+    assert rows() == [("audit", "datalog"), ("migration", "match"), ("notice", "structural")]
+    assert rows(kind="datalog") == [("audit", "datalog")]
 
 
 @pytest.mark.parametrize("field", ["within", "inside", "where"])

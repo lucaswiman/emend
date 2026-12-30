@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -135,6 +135,7 @@ def load_policies(
     *,
     compiled: CompiledRuleDocument | None = None,
     kind: str | None = None,
+    combined: bool = False,
 ) -> list[Policy]:
     """Adapt a canonical compiled document to the established policy API."""
     document = compiled or load_compiled_rules(config_path)
@@ -142,10 +143,17 @@ def load_policies(
         raise ValueError(
             "Policy config must be a YAML mapping with a top-level 'policies' or 'rules' key"
         )
-    selected = (
-        document.policies if document.has_policies_section
-        else document.unified_policies
-    )
+    selected = document.unified_policies
+    if combined or document.has_policies_section:
+        # The lint engine owns match, flow and deadcode under `rules`.
+        # An explicit structural filter asks for the policy view of a match.
+        kinds = {"type", "datalog"}
+        if kind == "structural":
+            kinds.add(kind)
+        selected = document.policies + tuple(
+            replace(rule, checks=checks) for rule in document.unified_policies
+            if (checks := tuple(c for c in rule.checks if c.kind in kinds))
+        )
     policies = []
     for policy in selected:
         if not policy.enabled:

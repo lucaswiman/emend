@@ -149,12 +149,11 @@ def run_checks(
         if kind in (None, "duplicate-code"):
             duplicate_code_config = load_duplicate_code_config(compiled=compiled)
 
-    # Only standalone policy mode adapts a rules-only document. In combined
-    # mode the lint engine already handles these rules.
+    # Policy-only checks (e.g. Datalog) may also be declared under rules.
     policies = []
     if (mode != "lint" and (kind is None or kind in POLICY_KINDS)
-            and (compiled.has_policies_section or (mode == "policy" and compiled.has_rules_section))):
-        policies = load_policies(compiled=compiled, kind=kind)
+            and (compiled.has_policies_section or compiled.has_rules_section)):
+        policies = load_policies(compiled=compiled, kind=kind, combined=mode != "policy")
 
     if strict and rule_name is not None:
         names = {r.name for r in (*lint_rules, *policies)}
@@ -175,6 +174,10 @@ def run_checks(
             paths, policies, language=language, project_path=project_path, strict_files=strict,
             compiled_flows=tuple(f for f in flows if f.name in names and kind in (None, "flow")),
         )
+        if strict or fix:
+            for result in violations:
+                if result.evaluation_error:
+                    raise ValueError(f"Policy {result.policy_name!r} failed: {result.message}")
         normalized.extend(_policy_violations_to_checks(violations))
 
     if lint_rules or deadcode_config or duplicate_code_config:
