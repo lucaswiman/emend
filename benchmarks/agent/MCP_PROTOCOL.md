@@ -125,6 +125,7 @@ Use Bash, a new output directory, the locked Python dependencies, and the compil
 ```bash
 set -euo pipefail
 umask 077
+d=benchmarks/agent/results/mcp
 base=$(mktemp -d)
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export SOURCE_DATE_EPOCH=1780000000
@@ -150,7 +151,7 @@ python -m benchmarks.replay_mcp "$d/final-low.jsonl.gz" --arm after \
   --checkout "$base/3b1552f" --jobs 3 --pi-client
 ```
 
-The compact replay sends actions to a fresh `EmendEnv` and checks feedback, the final submission digest and reward against the frozen runtime. Pi's final message maps to the environment's `finish`. Restrict playback to one task with `--task language/suite/name`.
+The compact replay sends actions to a fresh `EmendEnv` and checks feedback, the final submission digest and reward against the frozen runtime. Pi's final message maps to the environment's `finish`. Restrict playback to one task with `--task language/suite/name`. For `release-control` and `release-effort` use `--checkout "$base/0905cb3"` on both sides. For other archives, run `build_mcp_snapshot` for the matching revisions in the table, in the same shell.
 
 By default a different error string or any action after termination fails replay. The optional `--pi-client` flag audits two differences in client behavior and counts the affected sessions separately.
 
@@ -175,9 +176,9 @@ Use the same pinned compilers and Lean path as the gym. From the repository root
 
 ```bash
 controller="$PWD/benchmarks/replay_projects.py"
-archive="$PWD/benchmarks/agent/results/mcp/projects-3b1552f.jsonl"
+archive="$PWD/benchmarks/agent/results/mcp/projects-0905cb3.jsonl"
 (
-    cd "$base/3b1552f"
+    cd "$base/0905cb3"
     PYTHONPATH="$PWD" .venv-rl/bin/python "$controller" "$archive"
 )
 ```

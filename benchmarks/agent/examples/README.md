@@ -9,7 +9,7 @@ These eight `emend-rl-v1` traces contain public tool actions from `gpt-6-luna` o
 | `rust` | `rust/multiswe/tokio-rs__bytes-469` |
 | `typescript` | `typescript/multiswe/remix-run__react-router-10612` |
 
-These are fresh sessions on revision `0905cb3`. Each pair used one worker slot, seed 23, low thinking and the long limits. The arms had independent Pi and MCP sessions. We captured the calls with `rl capture` and verified all eight traces on both a wheel and a clean editable build. The implementation fingerprint was `54a9d847392891b98aec58e2d3b194e57ba45003a3c67bbe89a27c9dd82adec2`.
+These are fresh sessions on revision `0905cb3`. Each pair used one worker slot, seed 23, low thinking and the long limits. The arms had independent Pi and MCP sessions. We captured the calls with `rl capture` and verified all eight traces on both a wheel and a clean editable build. We also submitted the recorded actions twice through `rl serve` after an invalid action and a reset. Both runs reproduced the full traces, including the starting budget, feedback and reward. The implementation fingerprint was `54a9d847392891b98aec58e2d3b194e57ba45003a3c67bbe89a27c9dd82adec2`.
 
 For example, to collect a new pair and save its assisted trace, choose a new directory under `$HOME` and run the following commands.
 
