@@ -19,6 +19,10 @@ from benchmarks.agent.run import LONG
 from benchmarks.compare_results import intervals
 
 ARMS = ("direct", "raw", "emend")
+SAMPLING = {
+    "greedy": dict(temperature=0),
+    "qwen": dict(temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5),
+}
 
 
 def schedule(tasks, seed):
@@ -51,8 +55,9 @@ def _tool(spec):
 class Policy:
     """Use only public observations. Never pass a task id, private test, trace or reward to the model."""
 
-    def __init__(self, observation, arm, model, seed):
+    def __init__(self, observation, arm, model, seed, *, sampling="greedy"):
         self.model, self.seed = model, seed
+        self.sampling = sampling
         self.remaining = LONG["max_output"]
         self.field = None
         if arm == "direct":
@@ -75,7 +80,10 @@ class Policy:
         self.messages = [dict(role="system", content=system), dict(role="user", content=observation["prompt"])]
 
     def request(self):
-        return dict(model=self.model, messages=list(self.messages), seed=self.seed, temperature=0,
+        seed = self.seed
+        if self.sampling != "greedy":
+            seed = int(digest([seed, len(self.messages) // 2])[:8], 16) % (2**31)
+        return dict(model=self.model, messages=list(self.messages), seed=seed, **SAMPLING[self.sampling],
                     cache_prompt=False, max_tokens=self.remaining, stream=False,
                     response_format={"type": "json_object", "schema": self.schema})
 
@@ -86,15 +94,21 @@ class Policy:
 
     def advance(self, action, observation, tokens):
         self.remaining -= tokens
-        self.messages.extend([dict(role="assistant", content=canonical(action)),
+        text = canonical(action)
+        if self.sampling != "greedy" and isinstance(action, dict) and set(action) == {"name", "arguments"}:
+            # Echo the name first, as in the response grammar, even when an
+            # archived trace has alphabetically sorted object keys.
+            text = '{"name":' + canonical(action["name"]) + ',"arguments":' + canonical(action["arguments"]) + '}'
+        self.messages.extend([dict(role="assistant", content=text),
                               dict(role="user", content=canonical(observation))])
 
 
 def api(path, route, request=None):
     """Private Unix socket, optionally forwarded over SSH. No API keys, proxy or client state."""
-    connection = HTTPConnection("localhost", timeout=240)
+    # Requests from different environments queue behind a single GPU slot.
+    connection = HTTPConnection("localhost", timeout=LONG["timeout"])
     with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(240)
+        sock.settimeout(LONG["timeout"])
         sock.connect(str(path))
         connection.sock = sock
         body = json.dumps(request, ensure_ascii=False).encode() if request is not None else None
@@ -114,6 +128,7 @@ def decode(data, model):
     usage = data["usage"]
     prompt, generated = usage["prompt_tokens"], usage["completion_tokens"]
     if (data["model"] != model or data.get("timings", {}).get("cache_n") != 0
+            or usage.get("prompt_tokens_details", {}).get("cached_tokens", 0) != 0
             or type(prompt) is not int or type(generated) is not int or min(prompt, generated) < 1
             or usage["total_tokens"] != prompt + generated):
         raise ValueError("Unconfirmed local model, token count or empty cache")
@@ -124,7 +139,8 @@ def decode(data, model):
         raise ValueError("Unexpected server stop")
     try:
         reply = json.loads(choice["message"]["content"])
-    except json.JSONDecodeError:
+        canonical(reply).encode("utf-8")
+    except (json.JSONDecodeError, UnicodeEncodeError):
         reply = None
     return reply, prompt, generated
 
@@ -136,6 +152,16 @@ def _config(header, arm, name):
                 attempts=LONG["attempts"], max_calls=LONG["max_calls"])
 
 
+def _policy(header, initial, arm, name):
+    sampling = header.get("sampling", "greedy")
+    seed = header["seed"]
+    if sampling != "greedy":
+        # Use paired randomness. The same turn of each arm receives the
+        # same opaque seed, even when the observations differ.
+        seed = digest([seed, name])
+    return Policy(initial, arm, header["model"], seed, sampling=sampling)
+
+
 def episode(header, arm, name, path):
     """Use the same sandbox and independent grader even for the model with no tools."""
     started = time.monotonic()
@@ -143,7 +169,7 @@ def episode(header, arm, name, path):
     status = "ok"
     with EmendEnv(**_config(header, arm, name)) as env:
         initial, _ = env.reset(options={"id": name})
-        policy = Policy(initial, arm, header["model"], header["seed"])
+        policy = _policy(header, initial, arm, name)
         while True:
             request = policy.request()
             data = api(path, "/v1/chat/completions", request)
@@ -192,7 +218,7 @@ def check(header, arm, name, trial):
             raise ValueError("Unexpected controller action")
     elif status not in ("ok", "truncated") or bool(steps[-1]["truncated"]) != (status == "truncated"):
         raise ValueError("Unexpected rollout termination")
-    policy = Policy(trace["initial"], arm, header["model"], header["seed"])
+    policy = _policy(header, trace["initial"], arm, name)
     total = 0
     for i, turn in enumerate(turns):
         prompt, generated = turn["prompt"], turn["generated"]
@@ -283,6 +309,7 @@ def run(args):
     if len(models) != 1 or server["total_slots"] != 1:
         raise ValueError("Use a single local model with --parallel 1")
     header = dict(model=models[0]["id"], template=digest(server["chat_template"]),
+                  sampling=args.sampling,
                   context=server["default_generation_settings"]["n_ctx"],
                   adapter=sha256(Path(__file__).read_bytes()).hexdigest(),
                   split=args.split, seed=args.seed, jobs=args.jobs, budget=LONG, release=release(args.split))
@@ -324,6 +351,7 @@ def main():
     sample.add_argument("--out", type=Path, required=True)
     sample.add_argument("--split", choices=SPLITS, default="dev")
     sample.add_argument("--seed", type=int, required=True)
+    sample.add_argument("--sampling", choices=SAMPLING, default="greedy")
     sample.add_argument("--resume", action="store_true")
     sample.add_argument("--jobs", type=int, default=2)
     verify = commands.add_parser("check")

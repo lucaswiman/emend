@@ -185,3 +185,37 @@ def test_local_report_counts_model_failures_and_all_tokens():
     assert result["vs_direct"]["wins"] == 2 and result["vs_direct"]["losses"] == 0
     assert result["vs_raw"]["wins"] == 1 and result["vs_raw"]["losses"] == 0
     assert result["vs_raw"]["ci95"]["families"] == 2
+
+
+def test_seeded_qwen_policy_is_paired_varies_by_turn_and_preserves_the_action_format():
+    from benchmarks.local_mcp import Policy
+
+    observation = example("lean")["initial"]
+    policies = [Policy(observation, arm, "tiny", 4037, sampling="qwen")
+                for arm in ("direct", "raw", "emend")]
+    before, raw, after = [p.request() for p in policies]
+    assert before["seed"] == raw["seed"] == after["seed"]
+    assert {k: after[k] for k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty")} == {
+        "temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5,
+    }
+    move = {"arguments": {}, "name": "goals"}
+    response = {"result": "the statement", "remaining": {"calls": 39}, "error": False}
+    for policy in policies[1:]:
+        policy.advance(move, response, 16)
+    second = policies[-1].request()
+    assert second["seed"] != before["seed"]
+    assert second["seed"] == policies[1].request()["seed"]
+    assert second["messages"][-2]["content"] == '{"name":"goals","arguments":{}}'
+    assert policies[0].request() == before
+
+
+def test_model_cannot_submit_a_malformed_unicode_response():
+    from benchmarks.local_mcp import decode
+
+    data = dict(model="tiny", timings={"cache_n": 0},
+                choices=[dict(finish_reason="stop", message={"content": '{"proof":"\\ud800"}'})],
+                usage=dict(prompt_tokens=14, completion_tokens=8, total_tokens=22))
+    assert decode(data, "tiny") == (None, 14, 8)
+    data["usage"]["prompt_tokens_details"] = {"cached_tokens": 1}
+    with pytest.raises(ValueError):
+        decode(data, "tiny")

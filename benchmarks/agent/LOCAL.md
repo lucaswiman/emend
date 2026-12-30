@@ -42,6 +42,21 @@ before either test. Report every arm, with wins and losses on matched
 tasks and a paired 95% bootstrap interval over whole families. These
 intervals measure task mix, with one sample per task and arm.
 
+### Development protocol
+
+The first pilot at `a0a76bd` used greedy decoding. On the first
+topology exercise both interactive arms used their output allowance
+without completing a JSON action. Use a second pilot with `--sampling qwen`
+and seed 413321 on the same 17 tasks in fresh environments. Use the
+[publisher's non-thinking settings](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF#best-practices)
+with temperature 0.7, top-p 0.8, top-k 20, min-p 0 and presence penalty
+1.5. Pair each turn's seed across the three arms. This pilot also keeps
+the tool name first in the action history to match the response grammar.
+Choose between these settings by the total verified count across **all
+three** arms, breaking ties by fewer incomplete responses and then lower
+total usage. The pilot results can guide a further prompt experiment.
+Use fresh output paths and retain every completed comparison.
+
 ## Inference host
 
 The test machine has an 8 GiB RTX 4060 Ti and CUDA 12.6. Everything
@@ -100,6 +115,8 @@ Use a new output directory for every run.
 python -m benchmarks.local_mcp run --socket "$private/qwen.sock" \
   --split dev --seed 412721 --jobs 3 --out "$private/dev"
 python -m benchmarks.local_mcp check "$private/dev/episodes.jsonl.gz" --replay --jobs 2
+python -m benchmarks.local_mcp run --socket "$private/qwen.sock" \
+  --split dev --seed 413321 --sampling qwen --jobs 3 --out "$private/sampled"
 ```
 
 The archive contains the protocol, public actions, exact gym traces,
