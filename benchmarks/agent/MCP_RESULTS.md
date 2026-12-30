@@ -40,7 +40,7 @@ Luna gained 15 solves and lost 13. On the 802 tasks both policies solved, the ne
 
 Lean savings varied substantially. The 12 project checkpoints had only one success on each side. On the 20 standalone theorems the two policies solved nine and ten, with six in common. On transfers, solves fell from 48 to 47 and total tokens rose 31.70%. Across all 321 Lean tasks the median change was nine extra tokens. A few expensive tasks matter much more to the aggregate than to the median.
 
-One infrastructure error superseded a pair with 147,820 measured tokens. An independent grader confirmed all 1,710 retained outcomes and 1,382 rejected proof submissions.
+One infrastructure error superseded a pair with 147,820 measured tokens. An independent grader confirmed all 1,710 retained outcomes and 1,382 rejected proof submissions. Offline replay matched 852 original and 851 revised sessions directly. The other seven reproduced with six Pi argument rejections and one response after the final proof attempt.
 
 ## Revised instructions and tools with reasoning off
 
@@ -77,7 +77,7 @@ These are paired tuning runs. None of these sessions contribute to the complete 
 
 Simply including the starter left 23 initial reads in 33 tasks. Directing the policy to start with an edit and giving complete-program tasks a single checked submission tool eliminated all 33 initial reads. Calls fell from 66 to 35. In the Lean pilots, a small number of long proofs changed the totals substantially. The search experiment does not establish a token saving from ranking alone.
 
-We rejected the brief prompt under the [training rule](MCP_PROTOCOL.md#follow-up-on-proof-prompts). It cut calls to `goals` from 87 to 44. Practice solves fell from 21 to 16 and workbook solves from 115 to 113. Bridge solves held at 19. The savings did not meet the accuracy requirement. One infrastructure error superseded a pair with 170,633 recorded tokens. The original instructions remain the default. The independent grader confirmed all 328 outcomes and 723 rejections. Archive validation still knows the exact brief prompt.
+We rejected the brief prompt under the [training rule](MCP_PROTOCOL.md#follow-up-on-proof-prompts). It cut calls to `goals` from 87 to 44. Practice solves fell from 21 to 16 and workbook solves from 115 to 113. Bridge solves held at 19. The savings did not meet the accuracy requirement. One infrastructure error superseded a pair with 170,633 recorded tokens. The original instructions remain the default. The independent grader confirmed all 328 outcomes and 723 rejections. Replay matched 325 sessions directly and the other three with Pi argument checks. Archive validation still knows the exact brief prompt.
 
 The termination pilot used a separate sample of 12 training tasks at reasoning off. On the new side Pi stopped at the first verified answer in all 11 successes, with provider-request counts matching metered turns. On the missed task Luna ended its own session with one attempt left. The hook never fired there. One workbook proof took 46,844 tokens on the new side compared with 1,365 before. Total usage was essentially flat. All 24 sessions replayed exactly, and the common grader independently confirmed the outcomes and all 84 rejected attempts.
 

@@ -167,6 +167,14 @@ At `fd68ba1` the off selective count improved to 35. Two whole-file submissions 
 
 At `919bf12` all selective edits passed but a basic Datalog edit renamed a declaration as well as the requested facts. A final prompt check clarifies that a bare name includes declarations and asks the policy to check the reported count. Apply the original criteria against `3b1552f`. Retain the original guidance if this last candidate fails. The search corrections are independent of prompt selection.
 
+### Check feedback on broad literal edits
+
+The final prompt candidate missed the low selective threshold. We restored the original guidance at `0905cb3`. With prompts frozen, measure a separate tool change. A literal replacement that affects both code and a comment or literal reports counts for each kind of match. This is advisory. Intentional edits still work, and gym workers with their own test feedback are unchanged.
+
+Run the selective checks on `0905cb3` and on the build with feedback at both settings. Run the basic checks on the new build as well. Track how many calls actually return this message. Keep it if the new build passes every basic case, meets or exceeds the original `3b1552f` selective scores at each setting, and uses at most 10% more tokens across all four checks than `3b1552f`. Report both matched checks regardless of outcome. Do not infer that a difference came from a message on tasks where it never appeared. No further selection on these examples.
+
+### Project discovery
+
 For a separate search check, run `--suite discovery --thinking off` once on `3b1552f` and once on the selected release. Each of the 19 prompts omits the filename. The project has no local declaration of the target name. Each task asks for two changes while preserving a comment or string containing that name. Keep all outcomes and report successes, calls and tokens without further selection on this set.
 
 The discovery controller came after the first snapshot. Use the current controller with the selected checkout's Python, tools and prompts. For example, from the repository root after building the snapshots above, run
