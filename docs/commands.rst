@@ -373,21 +373,58 @@ Cross-repo identifier and module mappings.
 mcp
 ---
 
-Start the MCP server.
+Start the MCP server in the project root. Install the optional MCP SDK v2
+dependency with ``pip install 'emend[mcp]'``. MCP mode supports the same
+standard and free-threaded Python versions as the core CLI.
 
 .. code-block:: bash
 
-   emend mcp
-   emend mcp --transport sse --port 8080
-   emend mcp --profile core
+   emend tool mcp
+   emend tool mcp --transport sse --port 8080
+   emend tool mcp --profile agent
+   emend tool mcp --profile agent --schema
+   emend tool mcp --profile agent --tools read,search,references,check
 
-Profiles:
+Choose a profile
+~~~~~~~~~~~~~~~~
 
-- ``core`` -- search, transform/references/analyze/check, grammar reference
-- ``refactor`` -- alias for ``core``
-- ``expert`` -- ``refactor`` plus mappings
-- ``full`` -- canonical tools plus legacy compatibility tools
+The default ``core`` and its alias ``refactor`` offer ``search``,
+``transform``, ``references``, ``analyze``, ``check``, ``facts_query``
+and ``grammar_and_cookbook``. Both ``expert`` and ``full`` add ``mappings``.
+Use ``--tools`` to request specific tool names. The ``agent`` profile uses
+a separate set of smaller actions, with different arguments even for shared
+names. Inspect ``--schema`` for the selected profile.
 
-Install the optional MCP SDK v2 dependency with ``pip install 'emend[mcp]'``.
-MCP mode supports the same standard and free-threaded Python versions as the
-core CLI.
+Work with the agent profile
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``read(path)`` returns source text. For a long file, continue at the
+  suggested character offset. Newlines are normalized on read.
+* ``search(query, path=".")`` accepts a name, selector, file, directory
+  or pattern. A name search returns selectors suitable for subsequent actions.
+  Use ``mode="code"`` to match literal code that looks like a name.
+* ``references(selector)`` lists resolved uses of one symbol. Dynamic calls
+  can be missed. Lean references need current compiler indexes.
+* ``check(path=".", rule="")`` reports violations of project rules.
+  An empty rule selection checks all configured rules.
+* ``edit(path, old, new)`` changes one exact occurrence. Set ``all_matches=true``
+  to change every occurrence. ``rewrite(path, pattern, replacement)`` changes
+  every structural match in a file, glob or single-language directory.
+* ``set_component(selector, value)`` takes a selector such as
+  ``src/client.py::send[body]`` and just the new component contents.
+  ``rename(selector, to)`` takes a symbol such as ``src/client.py::send``.
+  Availability of components and rename support depends on the language.
+
+All four editing actions return a preview by default. Repeat with
+``apply=true`` to save. Previews of large changes can be truncated.
+Narrow the path to inspect the full diff before saving. A multi-file
+rewrite validates all proposed edits before publishing them. Inspect
+the working tree if a write is interrupted. For a read-only checkout,
+set ``EMEND_ANALYSIS_CACHE_DIR`` to a writable directory for the analysis
+store. It separates different project roots automatically.
+
+In a trusted Linux project, ``emend-pi`` starts a fresh agent with this
+profile and a private analysis cache. The project is mounted read-only
+unless ``--apply`` is given. Use ``--file`` for a staged syntax-checked
+edit or ``--proof`` for compiler verification of a single Lean proof.
+These focused modes supply their own tool sets.

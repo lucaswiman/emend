@@ -1,5 +1,7 @@
 # What did the harness buy Luna?
 
+For the later complete-gym token and reasoning comparisons, see the [MCP study](MCP_RESULTS.md). The results below use the earlier frozen interfaces.
+
 On the 44 constructed problems that transfer a property along a map, the agent with emend solved **44**, compared with **32** with ordinary signature search and Lean diagnostics. All 12 discordant pairs went the same way. The first model-free rendering of the same planner already solved **40**. Correcting a mistake in that rendering brought it to **44**. For this task family, a deterministic solver is a compelling first step.
 
 The 12 harder theorems from the project produced **one** assisted proof and **zero** baseline proofs. The additional 20 original theorems produced **12** assisted and **10** baseline proofs. The data support a narrow gain from specialized tools. Generalization to other projects and smaller models remains open. We used the same hosted model alias throughout and did no model training.

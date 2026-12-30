@@ -4,7 +4,7 @@ There are three entry points. All use real emend MCP tools.
 
 * `emend-pi` runs one agent in a trusted project, optionally limited to a proof or file.
 * `benchmarks.agent.rl` gives a policy an isolated task, tool observations and a terminal reward. It runs offline without Pi, model weights or an API key.
-* `benchmarks.agent.run` compares two tool sets on the same tasks using Pi. [Results](RESULTS.md) includes the hard Topology by Example cases and the solver-only controls.
+* `benchmarks.agent.run` compares two tool sets on the same tasks using Pi. [Results](RESULTS.md) includes the hard Topology by Example cases and the solver-only controls. The [MCP study](MCP_RESULTS.md) compares frozen revisions and provider reasoning levels.
 
 Run the Python examples from the repository root. The benchmarks and data are repository tools. Only `emend-pi` and its support modules ship as part of the Python package.
 
@@ -27,8 +27,6 @@ from benchmarks.agent.rl import EmendEnv, replay
 with EmendEnv(language="python", suite="migration", seed=13) as env:
     obs, info = env.reset(options={"id": "python/migration/tag_8"})
     print(obs["prompt"], [tool["name"] for tool in obs["tools"]])
-    obs, *_ = env.step({"name": "read"})
-    print(obs["result"])
     obs, *_ = env.step({
         "name": "rewrite",
         "arguments": {"pattern": "tag($A)", "replacement": "tag_with($A, 3)"},
@@ -44,7 +42,6 @@ For a policy outside Python, start `python -m benchmarks.agent.rl serve --langua
 
 ```jsonl
 {"op":"reset","options":{"id":"python/migration/tag_8"}}
-{"op":"step","action":{"name":"read","arguments":{}}}
 {"op":"step","action":{"name":"rewrite","arguments":{"pattern":"tag($A)","replacement":"tag_with($A, 3)"}}}
 {"op":"step","action":{"name":"finish"}}
 {"op":"trace"}
@@ -62,7 +59,19 @@ Use one `EmendEnv` per rollout worker. Keep the policy outside the controller an
 * By default a policy has 40 calls including up to 16 Lean proposals. Pass `max_calls` or `attempts` to adjust them. A custom trainer controls token and time limits. The paired Pi runner has additional limits and requires normal completion for program tasks.
 * `trace()` returns a JSON-serializable completed episode. Store it with the policy checkpoint, sampler settings and seed. Replay reruns actions in fresh workers and verifies the release, runtime, initial observation, every transition, submission digest and reward. It raises on a difference. Timing and model text are absent. Hosted generation can vary between requests.
 
-For a Lean policy such as CarveLean, translate a search into `lookup(query=...)`, simple name checks into `signatures(names=[...])` where available, and a whole proof into `prove(proof="by ...")`. Expose `goals` as its own action. Check the advertised schemas on reset. The checker accepts a single proof term, excluding auxiliary declarations. No shell action is available.
+### What the policy sees
+
+Read the advertised schemas on each reset. `finish` submits the current work. There is no shell action.
+
+| Task | First observation and actions |
+|---|---|
+| Function edit or migration | The prompt includes the starter file. Use `edit(old, new)` for unique text, `rewrite(pattern, replacement)` for structural matches, or `write(source)` for the entire file. Use `read` to refresh or `undo` to revert the latest change. |
+| Standard input and output | The starter is in the prompt. Submit a complete program with `write(source)`. Send the full corrected program if the public tests fail. |
+| Lean theorem | Use `prove(proof)` for one complete term beginning with `by`. `goals` shows the context and candidate premises, `lookup(query)` searches names and types, and `signatures(names)` checks up to eight exact names when available. |
+
+Program changes run two public tests automatically. A file remains editable after a failed check. The final reward comes from a separate grader. A proof may use local facts inside the term. Extra declarations are rejected. For a conjunction, the initial goal display can preview the two branches of `constructor`. A preview leaves the theorem untouched. After a failed proposal, `goals` requests the full available proof state, including hypotheses omitted from the shorter error response.
+
+The `raw` arm keeps the compiler, literal editing and public checks. It omits structural rewriting, repeated-call hints, goal retrieval and expanded search of imported theorem types. Both arms have the same actions on standalone input/output problems.
 
 ## Curriculum
 
@@ -110,9 +119,9 @@ emend-pi --project . --file client.ts --json \
 
 Replace the example filenames and selector with entries in your project. Use `-` for a task on stdin. Defaults are `--model gpt-6-luna --thinking low --max-calls 40 --attempts 16 --max-output 12000 --timeout 900`. Output tokens are checked at message boundaries. A final message can exceed the cap.
 
-* General mode mounts the project read-only and exposes `search,references,transform,check` by default. Use `--tools` to choose a subset. **General `--apply` grants direct write access to the project** for the whole run. Use a disposable worktree.
-* `--file` stages one Python, Rust or TypeScript file. It returns a diff. `--apply` publishes on normal completion and a successful syntax check. Run the project's own tests afterward. Structural suggestions, `matches` and `rewrite` complement literal edits, whole-file writes and undo.
+* General mode mounts the project read-only and starts the `agent` profile. It exposes `read`, `search`, `references`, `check`, `edit`, `rewrite`, `set_component` and `rename`. Analysis uses a temporary cache. Pass `--tools search,transform` to select from the general server's canonical tools instead. **General `--apply` grants direct write access to the project** throughout the run. A tool call must include `apply=true` to save a change. Use a disposable worktree and inspect the diff. A normal Pi exit alone does not establish task success.
+* `--file` stages one supported file and returns a diff. The default prompt includes the source up to 4,096 bytes. For larger inputs or custom prompts, use `read` and follow any continuation offset. The agent can `edit`, `rewrite`, `write` or `undo`. `--apply` publishes a changed file after normal completion and a successful Tree-sitter parse. This covers Python, TypeScript and JavaScript variants, Rust, Lean, HTML, CSS, SQL, Jinja2 and Datalog. Run the project's tests afterward. For Lean proof checking use `--proof`.
 * `--proof` masks one exact Lean proof. Use a trusted project with built dependencies. The agent gets a statement, search of imported signatures, goals, premise suggestions, exact name checks and proposal feedback. It returns the first verified term after rechecking it on a fresh snapshot. `--apply` publishes only that proof. Both focused modes refuse publication if the original source changed.
-* `--json` includes public calls, their arguments and outputs, timing and usage. Treat logs and saved traces like source code. Keep them private if they contain private code.
+* `--json` includes public calls, their arguments and outputs, timing and usage. `total_tokens` includes input, cache reads, cache writes and output. Reasoning is already part of output. Check `provider_levels` and `reported_turns` before comparing budgets. Treat logs and saved traces like source code. Keep them private if they contain private code.
 
 Pi can reach the provider and shares launcher settings and access credentials. The focused MCP workers and evaluators have separate, offline Bubblewrap namespaces with runtime mounts and a disposable task directory. Task isolation prevents accidental reuse across retries. Treat the setup as a research harness for controlled tasks. For hostile submissions, use separately provisioned workers with stronger resource and credential isolation.

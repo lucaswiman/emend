@@ -9,7 +9,17 @@ These eight `emend-rl-v1` traces contain public tool actions from `gpt-6-luna` o
 | `rust` | `rust/multiswe/tokio-rs__bytes-469` |
 | `typescript` | `typescript/multiswe/remix-run__react-router-10612` |
 
-Each pair used one worker slot, seed 23, low thinking and the long limits. The two arms had independent Pi and MCP sessions. We captured the calls with `rl capture`, then executed those actions in fresh environments at revision `56eb474` after an archive-reporting change. Every observation, action, reward, terminal flag and final submission digest matched. Each saved trace includes the updated implementation fingerprint and passed strict replay on a second clean build.
+These are fresh sessions on revision `06766bf`. Each pair used one worker slot, seed 23, low thinking and the long limits. The arms had independent Pi and MCP sessions. We captured the calls with `rl capture` and verified all eight traces on both a wheel and a clean editable build. The implementation fingerprint was `6f8987b85d329a405e0caf78071cc3b8117ab561d5e58865ffeb114d83bdb4e7`.
+
+For example, to collect a new pair and save its assisted trace, choose a new directory under `$HOME` and run the following commands.
+
+```bash
+out="$HOME/emend-python-example"
+python -m benchmarks.agent.run --language python --suite migration --split train \
+  --tasks load_8 --seed 23 --thinking low --jobs 1 --out "$out"
+python -m benchmarks.agent.rl capture "$out/load_8-emend/result.json" --out "$out/episode.json"
+python -m benchmarks.agent.rl replay "$out/episode.json"
+```
 
 Use the [pinned build](../REPRODUCE.md) and run from the repository root.
 

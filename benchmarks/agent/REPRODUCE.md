@@ -22,7 +22,9 @@ python -m benchmarks.agent.rl manifest
 python -m benchmarks.agent.results
 ```
 
-Two editable builds and a wheel with path remapping produced the same native extension SHA-256, `a5096011b07344d7c89bdf0016fb6407f231c453db58756fa544e9dc15480aef`, on the test machine. A different target, compiler, linker or build flags may produce a different binary. Keep the build for strict playback. To establish a fresh baseline on a different system, run `smoke` there and keep its traces.
+The wheel and an independent editable build at `06766bf` produced the same native extension SHA-256, `44f201c2b99ddfc6436382b5a87bb968713b30086fc59c38a66f3a00dcb82826`, on the test machine. The previous baseline at `3211595` used `a5096011b07344d7c89bdf0016fb6407f231c453db58756fa544e9dc15480aef`. A different target, compiler, linker or build flags may produce a different binary. Keep the build for strict playback. To establish a fresh baseline on a different system, run `smoke` there and keep its traces.
+
+For paired comparisons, use the [MCP study protocol](MCP_PROTOCOL.md). It explains how to build each recorded revision, verify the paired archives and reproduce tool interactions independently of hosted sampling.
 
 * Python candidates use system `/usr/bin/python3` (3.12.3 here). Rust candidates use `rustc`, edition 2021, linked by `gcc`.
 * For TypeScript put Node 24.19.0 and the `tsc` executable from TypeScript 5.9.3 on `PATH`. The worker uses the compiler package enclosing the resolved script, strict mode, ES2022 and CommonJS. No npm install runs during a task.

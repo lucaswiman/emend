@@ -163,17 +163,27 @@ analysis tools build or refresh the facts they need on demand.
 
 ## MCP Server
 
-The MCP server now uses a smaller discriminated tool surface:
+For a coding agent, start `emend tool mcp --profile agent` in the project root.
+Append `--schema` to inspect the tools without starting a server.
 
-1. **`search`** — Code search, symbol lookup, and summary listing
-2. **`transform`** — Pattern replace plus selector-based edits, adds, removes, copies, moves, and renames
-3. **`references`** — References, callers, and callees
-4. **`analyze`** — Graph, deadcode, impact, semantic context, and flow analysis
-5. **`check`** — Unified project rules from `.emend/rules.yaml`
-6. **`mappings`** — Cross-repo identifier and module mappings
-7. **`grammar_and_cookbook`** — Syntax reference and cookbook text
+| Task | Agent tools |
+|---|---|
+| Read source, find code or a symbol | `read`, `search` |
+| Inspect uses or lint a path | `references`, `check` |
+| Replace exact text or all matches of a pattern | `edit`, `rewrite` |
+| Edit a symbol component or rename a symbol | `set_component`, `rename` |
 
-See the [grammar_and_cookbook.rst](src/emend/grammar_and_cookbook.rst) reference for full command documentation.
+Project edits preview by default. Repeat a request with `apply=true` to save.
+For example, use `search(query="old($X)", path="src")` and inspect
+`rewrite(path="src", pattern="old($X)", replacement="modern($X, 1)")`
+before applying a migration to a single-language directory.
+
+The default `core` profile and its `refactor` alias expose `search`,
+`transform`, `references`, `analyze`, `check`, `facts_query` and
+`grammar_and_cookbook`. Both `expert` and `full` add `mappings`.
+Use these profiles for [advanced analysis and transformations](src/emend/grammar_and_cookbook.rst).
+The [Pi wrapper](benchmarks/agent/README.md#one-agent-with-pi) defaults to
+`agent` and has focused modes for a single file or a Lean proof.
 
 ## Usage
 

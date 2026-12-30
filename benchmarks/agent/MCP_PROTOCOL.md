@@ -1,0 +1,95 @@
+# Comparing MCP revisions on Luna
+
+The question is whether a small coding policy can solve the same tasks with less context or lower reasoning. See [results](MCP_RESULTS.md) for the measured effects and limitations. The [environment guide](README.md) covers running your own policy.
+
+## Experimental unit
+
+A pair consists of two independent Pi sessions on the same task. The complete comparisons each schedule all 855 tasks, once per side. The curriculum lock, source bytes, tests and signatures are identical across sides. Pi receives the task, a system prompt and the exposed tools. The agent has no access to previous sessions, reference solutions, graders or the checkout running the experiment. The MCP worker runs in a private offline Bubblewrap namespace. A separate worker grades the submission. For Lean, it runs the proof against the original declaration and checks its axiom dependencies.
+
+The budget per side is 900 seconds, 12,000 output tokens checked at message boundaries, 40 calls and up to 16 proof submissions. The first verified proof wins. Program tasks require normal completion and a passing submission. No best-of-N selection. The primary cost measure is cumulative provider tokens over all turns of all retained tasks, including failures. The paired quality measure is the number of independently verified submissions. We also report common successes, discordant pairs, and results by language and split.
+
+Within each split, language and suite, half the pairs start with each side, to within one task. The seed fixes sampling, assignment and pair order. Slots execute concurrently. Every side uses a new workspace, model session, MCP process, history and grader. The controller supersedes a **whole pair** only for an infrastructure error, up to two further pairs. An exhausted proof budget, output limit, time limit, unsuccessful attempt or failed test does not qualify. A partial directory without a status marker stops resumption. Check the archive for excluded attempts and measured usage. A provider error can leave incomplete usage.
+
+The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner checks model identity on every completed episode and the provider's actual reasoning level and metering on every retained turn. Here `off` maps to `none`. `minimal` maps to `low` and does not establish a lower reasoning level. We count input + cache reads + cache writes + output, including repeated context. Reasoning is already part of output. Token counts measure context use. They do not give a dollar cost.
+
+## Frozen comparisons
+
+| Archive stem | Before | After | Thinking before → after | Seed | Jobs | Tasks |
+|---|---|---|---|---:|---:|---|
+| `low` | `3211595` | `204d1d8` | low → low | 8817 | 5 | All |
+| `direct-low` | `3211595` | `06766bf` | low → low | 19037 | 5 | All |
+| `direct-off` | `3211595` | `06766bf` | low → off | 55459 | 5 | All |
+| `control-off` | `06766bf` raw | `06766bf` | off → off | 617993 | 5 | All |
+| `off-dev` | `3211595` | `204d1d8` | off → off | 4093 | 2 | Dev |
+| `starter-train` | `204d1d8` | `6fc7dd4` | low → low | 7814 | 2 | Code sample |
+| `direct-train` | `204d1d8` | `55b3e89` | low → low | 7814 | 2 | Code sample |
+| `proof-train` | `204d1d8` | `6677b21` | off → off | 9171 | 2 | Lean sample |
+| `lookup-train` | `6677b21` | `b274031` | off → off | 9171 | 3 | Lean sample |
+
+The first comparison holds the prompts fixed while pruning the file tools and changing proof feedback. The two direct comparisons include the revised MCP, prompts, starter presentation, and automatic checks. The control comparison keeps the revision and system prompt fixed. `--before-env raw` removes goal-directed retrieval, expanded imported search, structural rewriting and repeated-call hints. The raw policy retains literal edits, checks and compiler feedback. Input/output tasks present the same `write` action to both sides and serve as a negative control.
+
+Code pilots use `--split train --languages python rust typescript --per-suite 3`. Lean pilots use `--split train --languages lean --per-suite 12`. Each pilot samples before balancing the pair order. The code samples contain 33 tasks each, the Lean samples 36. Tune on training examples. Keep pilot and complete-study scores separate. Dev and test have appeared in earlier evaluations. Repeated runs measure variability on a known curriculum.
+
+Within a study the controller shares the after revision's passive Pi event reader across sides. Each side's prompt, worker, tool definitions, language plugins and native extension come from its own checkout. The shared reader lets the old revision report all usage fields. The reader hash is in each header. Starting with `lookup-train`, headers also record the Pi and launcher executable hashes, Pi version and retry limit. Archives contain hashed session ids, action arguments, feedback digests, submissions, rewards and usage. Keep raw event logs private.
+
+For uncertainty estimates, resample whole `(suite, family)` clusters, retaining translations, variants and both sides of each pair. Each of 10,000 draws samples as many clusters as in the original set with replacement. Report the 2.5th and 97.5th percentiles of total percentage savings and task-weighted pass-rate differences. Compute common-success savings only for draws with common successes. Intervals describe variability over these task families. They cannot capture future provider drift or establish equivalence of two policies.
+
+## Audit an archive
+
+From the repository root, use the [pinned build and toolchain](REPRODUCE.md). Summary, metering and session checks run without model access. Regrading needs the pinned compilers. Never run untrusted checkout code on the host.
+
+```bash
+d=benchmarks/agent/results/mcp
+python -m benchmarks.compare_results "$d/direct-low.jsonl.gz" \
+  --disjoint-with "$d/low.jsonl.gz" "$d/direct-off.jsonl.gz" "$d/control-off.jsonl.gz"
+python -m benchmarks.compare_results "$d/direct-low.jsonl.gz" --regrade --jobs 3
+python -m benchmarks.mcp_examples "$d/extensions-06766bf.jsonl"
+```
+
+The archive loader reconstructs the schedule, checks its digest, validates every pair including exclusions, and rejects duplicate sessions or mismatched provider levels and counts. Regrading runs the independent grader on the recorded submissions and checks that rejected proof candidates still fail. Use the full RL examples for strict comparisons of all recorded observations, including the initial state and budgets.
+
+## Rebuild and replay both sides
+
+Use Bash, a new output directory, the locked Python dependencies, and the compiler versions in [REPRODUCE.md](REPRODUCE.md). The editable build puts the native extension in each snapshot. Leave the comparison controller in the current checkout. The script below assumes these commits are present in your Git history.
+
+```bash
+set -euo pipefail
+umask 077
+base=$(mktemp -d)
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export SOURCE_DATE_EPOCH=1780000000
+build_mcp_snapshot() (
+    revision=$1
+    root="$base/$revision"
+    mkdir "$root"
+    git archive "$revision" | tar -x -C "$root"
+    git rev-parse "$revision" > "$root/REVISION"
+    cd "$root"
+    export RUSTFLAGS="--remap-path-prefix=$PWD=/emend --remap-path-prefix=$CARGO_HOME=/cargo"
+    uv venv --python 3.14.10t .venv-rl
+    uv pip install --python .venv-rl -r benchmarks/agent/requirements.txt
+    uv pip install --python .venv-rl --no-build-isolation --no-deps -e .
+    .venv-rl/bin/python -c 'from benchmarks.agent.isolate import _implementation; print(_implementation())'
+)
+build_mcp_snapshot 3211595
+build_mcp_snapshot 06766bf
+python -m benchmarks.replay_mcp "$d/direct-low.jsonl.gz" --arm before \
+  --checkout "$base/3211595" --jobs 3 --pi-client
+python -m benchmarks.replay_mcp "$d/direct-low.jsonl.gz" --arm after \
+  --checkout "$base/06766bf" --jobs 3 --pi-client
+```
+
+The compact replay sends each action to a fresh `EmendEnv` and checks feedback, the final submission digest and reward against the frozen runtime. Pi's final message maps to the environment's `finish`. By default, a different error string fails replay. With `--pi-client`, a missing or extra field that Pi rejected before dispatch can be counted separately if the environment also rejects it and the exact Pi error hash can be reproduced from the schema and arguments. The check still covers all subsequent actions and final grading. Restrict playback to one task with `--task language/suite/name`.
+
+## Sample new sessions
+
+Sampling needs a logged-in Pi and the external `pi-sandbox` launcher. Budget for both sides of every pair. The launcher and provider can keep their own settings and caches. New samples need not match earlier generations.
+
+```bash
+python -m benchmarks.compare_mcp --before "$base/3211595" --after "$base/06766bf" \
+  --out "$base/run" --seed 19037 --split all --thinking low --jobs 5 --retries 2
+python -m benchmarks.compare_results "$base/run.jsonl.gz" --export "$base/run"
+python -m benchmarks.mcp_examples "$base/extensions.jsonl" --run
+```
+
+For the lower setting use `--thinking low --after-thinking off --seed 55459`. For the active control use `06766bf` on both sides and `--before-env raw --thinking off --seed 617993`. Give each run a fresh output path. For a short check, add `--limit 4` to the paired command. To complete that same schedule, replace `--limit 4` with `--resume` and keep the other inputs identical. Export requires the complete schedule. The extension checks test both Pi editing modes against exact expected bytes and a Tree-sitter parse. They are independent of the gym.
