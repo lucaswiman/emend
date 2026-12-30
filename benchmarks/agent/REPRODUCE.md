@@ -122,6 +122,24 @@ done
 
 These checks compile the archived submissions, verify program oracles and broken starters, check the public Lean references, and compare the constructed books with single-attempt, model-free controls. Use fresh destinations each time. When summarizing `lean_controls`, filter out `split == "dev"`. The historical transfer rendering error is preserved in git at `8fc3125`.
 
+## Checking the challenge
+
+The [challenge lock](challenge/curriculum.lock.json) covers a separate 73-task
+release, `a06c77075d9eb3eda17601b8c83525dfcd16f574aeca16224453643afee9425d`.
+Use the same pinned tools as above. The controls need no model. The optional
+`--tbe` argument additionally rebuilds the theorem records from the pinned
+Git revision and compares every byte. Supply the repository root.
+
+```bash
+python -m benchmarks.agent.rl manifest --split challenge
+python -m benchmarks.agent.challenge.verify --tbe "$TBE/.." --jobs 3
+```
+
+Each Lean control must pass the component checker and plain Lean axiom audit.
+Every program must pass with its original SDK, fail unchanged with the new
+SDK and pass after the reference migration. The controller computes expected
+values independently of the emitted program text.
+
 ## Rebuilding the bundled data
 
 Rollouts use the committed subset without downloading anything. To verify provenance, fetch the inputs below from the immutable revisions in [data/SOURCES.md](data/SOURCES.md) into a separate folder `$inputs`. Keep exact bytes, including line endings.

@@ -104,6 +104,31 @@ python -m benchmarks.agent.rl serve --split test --language lean --suite checkpo
 
 Send `{"op":"reset","options":{"id":"lean/checkpoints/bijective_connectedComponentsMap_iff"}}` to the last command. For a paired comparison, start another process with `--arm raw` and use the same id with a fresh policy context.
 
+### Harder challenges
+
+Use `--split challenge` for [73 additional tasks](challenge/curriculum.lock.json).
+This split is separate from the 855-task gym. The paired runner keeps `--split all`
+on the original train, dev and test splits. Do not mix releases in one comparison.
+
+* The 37 `standalone` proofs come from separate Topology by Example modules.
+  The compiler sees the original Mathlib prerequisites and section context.
+  The learner sees an anonymous theorem with its proof masked. The target
+  module and its compiled dependencies from the project stay outside the sandbox.
+* The 36 `editing` tasks test 12 three-argument SDK migrations in Python, Rust
+  and TypeScript. The new API takes two arguments. Correct edits must preserve
+  the roles of nested expressions, units, direction and boundary conventions
+  at 12 sites. Group translations by family for analysis.
+
+```bash
+python -m benchmarks.agent.rl manifest --split challenge
+python -m benchmarks.agent.rl list --split challenge --language lean
+python -m benchmarks.agent.rl serve --split challenge --language rust
+```
+
+Use `EmendEnv(split="challenge", language="lean")` for a policy in Python.
+Use the [control checks](REPRODUCE.md#checking-the-challenge) to verify
+the original proofs, broken clients and reference migrations without Pi.
+
 ## One agent with Pi
 
 Install `emend[mcp]` or use the virtual environment above. Provide the local `pi-sandbox` launcher with `--ro`, `--rw` and `--mcp` support, Pi's `openai-codex` login and model access. Focused workflows and the paired runner use `/usr/bin/nc.openbsd` to connect to one private MCP socket. These external executables are separate from emend.

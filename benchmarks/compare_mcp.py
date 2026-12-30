@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 
-from benchmarks.agent.curriculum import digest, release, select
+from benchmarks.agent.curriculum import BASE_SPLITS, SPLITS, digest, release, select
 from benchmarks.agent.run import LONG
 
 ARMS = ("before", "after")
@@ -132,14 +132,17 @@ def checkout(path, code, *args, **kwargs):
     )
 
 
-def identity(path):
+def identity(path, *splits):
+    # Historical checkouts implement release() without any parameters.
+    args = ("challenge",) if "challenge" in splits else ()
     result = checkout(path, """
+import sys
 from benchmarks.agent.curriculum import release
 from benchmarks.agent.isolate import _implementation
-print(release(), _implementation())
-""", check=True)
+print(release(*sys.argv[1:]), _implementation())
+""", *args, check=True)
     curriculum, implementation = result.stdout.split()
-    if curriculum != release():
+    if curriculum != release(*splits):
         raise ValueError(f"Different curriculum at {path}")
     return implementation
 
@@ -149,7 +152,8 @@ def main():
     for arm in ARMS:
         parser.add_argument("--" + arm, type=Path, required=True, help="Checkout with built extension in src/emend")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--split", choices=["train", "dev", "test", "all"], default="dev")
+    parser.add_argument("--split", choices=(*SPLITS, "all"), default="dev",
+                        help="all covers the original 855 tasks. Select challenge separately.")
     parser.add_argument("--languages", nargs="+", choices=["lean", "python", "rust", "typescript"])
     parser.add_argument("--suites", nargs="+", help="Include only these suites in the selected splits")
     parser.add_argument("--per-suite", type=int, help="Sample this many tasks per split, language and suite")
@@ -168,7 +172,7 @@ def main():
         parser.error("Jobs and sample sizes must be positive, retries nonnegative")
     versions = {a: getattr(args, a).resolve(strict=True) for a in ARMS}
     observer = versions["after"] / "src/emend/pi.py"
-    splits = ("train", "dev", "test") if args.split == "all" else (args.split,)
+    splits = BASE_SPLITS if args.split == "all" else (args.split,)
     selection = {}
     if args.languages or args.per_suite:
         selection.update(languages=args.languages, per_suite=args.per_suite)
@@ -182,10 +186,10 @@ def main():
         parser.error("No tasks match this selection")
     thinking = args.thinking if args.after_thinking is None else dict(before=args.thinking, after=args.after_thinking)
     protocol = dict(schedule=plan, seed=args.seed, model=args.model, thinking=thinking,
-                    jobs=args.jobs, release=release(), budget=LONG,
+                    jobs=args.jobs, release=release(*splits), budget=LONG,
                     launcher=launcher(), retries=args.retries,
                     observer=sha256(observer.read_bytes()).hexdigest(),
-                    implementations={a: identity(p) for a, p in versions.items()})
+                    implementations={a: identity(p, *splits) for a, p in versions.items()})
     if selection:
         protocol["selection"] = selection
     environments = dict(before=args.before_env, after="emend")

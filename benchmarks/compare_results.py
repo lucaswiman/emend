@@ -207,7 +207,7 @@ def read_trial(path, task, arm, header):
 
 
 def _inputs(header):
-    if release() != header["release"] or header["budget"] != LONG:
+    if release(*header["splits"]) != header["release"] or header["budget"] != LONG:
         raise ValueError("Different curriculum or budget")
     if "environments" in header and header["environments"] != {"before": "raw", "after": "emend"}:
         raise ValueError("Unknown environment assignment")

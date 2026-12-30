@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 
-from .curriculum import digest, index_for, release, schedule, select
+from .curriculum import SPLITS, digest, index_for, release, schedule, select
 from .isolate import read_sources, runtime, write_sources
 from .public_data import canonical
 from .run import grade, LONG, sha, system, task_prompt, worker
@@ -71,7 +71,7 @@ class EmendEnv:
         self._record: dict = {}
         self._arm = arm
         self._budget = dict(max_calls=max_calls, attempts=attempts)
-        self._release = release()
+        self._release = release(split)
 
     def __enter__(self):
         return self
@@ -199,7 +199,7 @@ class EmendEnv:
 
 def replay(record):
     """Re-execute recorded actions without sampling a model. Fail on the first divergence."""
-    if record["format"] != FORMAT or record["release"] != release():
+    if record["format"] != FORMAT or record["release"] != release(record["config"]["split"]):
         raise ValueError("Trace format or curriculum mismatch")
     with EmendEnv(**record["config"]) as env:
         start = record["info"]
@@ -224,7 +224,7 @@ def capture(path):
     row = json.loads(path.read_bytes())
     manifest = json.loads((path.parent.parent / "manifest.json").read_bytes())
     if (row["status"] != "ok" or [row["task"], row["arm"]] not in manifest["schedule"]
-            or manifest.get("release") != release() or manifest["budget"] != row["budget"]):
+            or manifest.get("release") != release(row["split"]) or manifest["budget"] != row["budget"]):
         raise ValueError("Expected a completed run from this curriculum with matching budgets")
     # Pi can finish normally after rejecting a call before MCP dispatch.
     # A strict trace must never send that action for the first time.
@@ -288,7 +288,8 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("manifest", help="Verify the release lock and print counts and hashes")
+    verify = commands.add_parser("manifest", help="Verify the release lock and print counts and hashes")
+    verify.add_argument("--split", choices=SPLITS, default="train")
     playback = commands.add_parser("replay", help="Check all recorded transitions in fresh workers")
     playback.add_argument("files", nargs="+", type=Path)
     convert = commands.add_parser("capture", help="Check a completed paired Pi result and save its RL trace")
@@ -296,7 +297,7 @@ def main():
     convert.add_argument("--out", required=True, type=Path)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--seed", type=int, default=0)
-    common.add_argument("--split", choices=("train", "dev", "test"), default="train")
+    common.add_argument("--split", choices=SPLITS, default="train")
     common.add_argument("--language", choices=("lean", "python", "rust", "typescript"))
     common.add_argument("--suite")
     common.add_argument("--level", type=int)
@@ -308,9 +309,10 @@ def main():
     server.add_argument("--attempts", type=int, default=LONG["attempts"])
     args = parser.parse_args()
     if args.command == "manifest":
-        print(json.dumps(dict(manifest(), release=release()), indent=2))
+        data = manifest(challenge=args.split == "challenge")
+        print(json.dumps(dict(data, release=release(args.split)), indent=2))
     elif args.command == "list":
-        release()
+        release(args.split)
         tasks = select(split=args.split, language=args.language, suite=args.suite, level=args.level)
         for i, task in enumerate(schedule(tasks, args.seed, args.epoch), args.epoch * len(tasks)):
             print(canonical(dict(episode=i, id=task.id, level=task.level, family=task.family)))

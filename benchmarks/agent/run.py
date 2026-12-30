@@ -13,7 +13,7 @@ from emend.file_context import with_source
 from emend.pi import REWRITE_GUIDE, agent_args, run_agent
 from emend.pi_lean import proof_instructions
 from emend.pi_sandbox import connection, python_command
-from .curriculum import index_for, release, select
+from .curriculum import SPLITS, index_for, release, select
 from .isolate import offline, read_sources, runtime, write_sources
 from .programs import SUFFIX
 
@@ -228,7 +228,7 @@ def episode(task, arm, out, index, model, thinking, budget):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--split", default="dev", choices=["train", "dev", "test"])
+    parser.add_argument("--split", default="dev", choices=SPLITS)
     parser.add_argument("--language", default="lean", choices=["lean", *SUFFIX])
     parser.add_argument("--suite", help="Defaults to topology for Lean and editing for code. Required for train.")
     parser.add_argument("--level", type=int)
@@ -247,7 +247,8 @@ def main():
     budget = SHORT if args.short else LONG
     if args.split == "train" and not args.suite:
         parser.error("Choose one training suite with --suite")
-    suite = args.suite or ("topology" if args.language == "lean" else "editing")
+    lean_suite = "standalone" if args.split == "challenge" else "topology"
+    suite = args.suite or (lean_suite if args.language == "lean" else "editing")
     try:
         tasks = select(split=args.split, language=args.language, suite=suite, level=args.level)
     except ValueError as error:
@@ -268,7 +269,7 @@ def main():
     manifest = {"schedule": [(t.name, a) for t, a in schedule],
                 "seed": args.seed, "model": args.model, "budget": budget,
                 "thinking": args.thinking, "jobs": args.jobs,
-                "release": release(), "runtime": runtime(selected[0]), "suite": suite,
+                "release": release(args.split), "runtime": runtime(selected[0]), "suite": suite,
                 "index_sha256": hashlib.sha256(index.read_bytes()).hexdigest() if index else None}
     args.out.mkdir(parents=True, exist_ok=False, mode=0o700)
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))

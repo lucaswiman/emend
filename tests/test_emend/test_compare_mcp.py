@@ -40,6 +40,24 @@ def test_starter_pilot_samples_before_balancing_and_never_crosses_splits():
     assert len(counts) == 11 and set(counts.values()) == {3}
 
 
+def test_challenge_comparison_does_not_change_the_original_all_schedule():
+    from benchmarks.agent.curriculum import digest, release
+    from benchmarks.agent.run import LONG
+    from benchmarks.compare_mcp import choose, schedule
+    from benchmarks.compare_results import _inputs
+
+    splits, seed = ["challenge"], 912
+    tasks = choose(splits, seed)
+    normal = choose(["train", "dev", "test"], seed)
+    assert len(tasks) == 73 and len(normal) == 855
+    plan = schedule(tasks, seed)
+    header = dict(release=release("challenge"), splits=splits, seed=seed,
+                  schedule_hash=digest(plan), budget=LONG)
+    assert _inputs(header) == ({t.id: t for t in tasks}, plan)
+    with pytest.raises(ValueError, match="curriculum"):
+        _inputs(dict(header, release=release()))
+
+
 def test_suite_filter_pins_the_complete_stratum_before_sampling():
     from benchmarks.agent.curriculum import digest, release
     from benchmarks.agent.run import LONG
@@ -328,20 +346,26 @@ def test_lower_effort_requires_confirmation_on_each_turn_of_the_correct_arm():
 
 
 @pytest.mark.parametrize("control", ["emend", "raw"])
-def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, monkeypatch, control):
+@pytest.mark.parametrize("split", ["dev", "challenge"])
+def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, monkeypatch, control, split):
     import json
     import sys
     from benchmarks import compare_mcp
+    from benchmarks.agent.curriculum import release
 
     monkeypatch.setattr(compare_mcp, "launcher", lambda: {"pi": "a", "pi-sandbox": "b"})
-    monkeypatch.setattr(compare_mcp, "identity", lambda p: p.name)
+    def identity(path, *splits):
+        assert splits == (split,)
+        return path.name
+    monkeypatch.setattr(compare_mcp, "identity", identity)
     for side in compare_mcp.ARMS:
         target = tmp_path / side / "src/emend"
         target.mkdir(parents=True)
         (target / "pi.py").write_text("# observer")
     root = tmp_path / "study"
     args = ["compare", "--before", str(tmp_path / "before"), "--after", str(tmp_path / "after"),
-            "--out", str(root), "--limit", "1", "--after-thinking", "off", "--retries", "2"]
+            "--out", str(root), "--limit", "1", "--after-thinking", "off", "--retries", "2",
+            "--split", split]
     if control == "raw":
         args.extend(["--before-env", control])
     monkeypatch.setattr(sys, "argv", args)
@@ -364,6 +388,8 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
     assert compare_mcp.main() == 0
     header = json.loads((root / "protocol.json").read_bytes())
     assert sent == header["thinking"] == {"before": "low", "after": "off"}
+    assert header["release"] == release(split)
+    assert {p["split"] for p in header["schedule"]} == {split}
     assert header.get("environments", {}).get("before", "emend") == control
     assert header["launcher"] == compare_mcp.launcher()
     monkeypatch.setattr(sys, "argv", [*args, "--resume"])

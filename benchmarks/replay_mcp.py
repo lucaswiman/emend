@@ -139,7 +139,9 @@ def main():
         env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root), str(root / "src")]))
         return subprocess.run(cmd, cwd=root, env=env).returncode
     header, *records = map(json.loads, gzip.decompress(args.archive.read_bytes()).splitlines())
-    if header["release"] != release() or header["records_hash"] != digest(records):
+    # The original replay checkouts predate named releases.
+    splits = header["splits"] if "challenge" in header["splits"] else ()
+    if header["release"] != release(*splits) or header["records_hash"] != digest(records):
         raise ValueError("Changed curriculum or archive")
     implementation = header["implementations"][args.arm]
     label = "exact RL replays"

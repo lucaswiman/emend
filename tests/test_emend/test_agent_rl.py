@@ -203,6 +203,51 @@ def test_schedule_is_indexable_and_keeps_training_separate():
     assert select()[0].files
 
 
+def test_challenge_has_an_independent_lock_and_preserves_every_original_task():
+    from collections import Counter
+    from benchmarks.agent.curriculum import digest, index_for, manifest, release, select
+
+    base = [t for s in ("train", "dev", "test") for t in select(split=s)]
+    assert len(base) == 855
+    assert release() == release("test") == "6fc868f5d01b41a39d6109e52871c2b5309a0e8d1d116da715f0b3b3ad3ced0e"
+    challenge = select(split="challenge")
+    assert release("challenge") == digest(manifest(challenge=True)) != release()
+    assert Counter(t.language for t in challenge) == dict(lean=37, python=12, typescript=12, rust=12)
+    assert not {t.id for t in challenge}.intersection(t.id for t in base)
+    assert not {t.family for t in challenge}.intersection(t.family for t in base)
+    assert all(t.split == "challenge" for t in challenge)
+    with pytest.raises(ValueError, match="separate"):
+        release("test", "challenge")
+    for task in challenge:
+        if task.language == "lean":
+            assert task.suite == "standalone" and task.mathlib_only
+            assert index_for(task).name == "checkpoints.jsonl"
+            assert "TopologyByExample" not in task.prompt
+            assert task.name not in task.prompt and task.prompt.endswith(" by sorry\n")
+        else:
+            assert task.suite == "editing" and task.level == 5
+            observed = json.loads(task.files["public.json"])
+            hidden = json.loads(task.tests)
+            assert len(observed["cases"]) == 2 < len(hidden["cases"])
+            assert not {"solution", "old_api"}.intersection(observed)
+            assert all(k == "cases" or v == hidden[k] for k, v in observed.items())
+            assert hidden["solution"] not in task.prompt
+
+
+def test_challenge_trace_cannot_be_replayed_as_a_regular_episode(simulated):
+    from benchmarks.agent.curriculum import release
+    from benchmarks.agent.rl import EmendEnv, replay
+
+    with EmendEnv(split="challenge", language="python") as env:
+        env.reset()
+        env.step(dict(name="finish", arguments={}))
+        trace = env.trace()
+    assert trace["release"] == release("challenge")
+    assert replay(trace) == trace
+    with pytest.raises(ValueError, match="curriculum"):
+        replay(dict(trace, release=release()))
+
+
 def test_live_runner_uses_same_train_tasks_limits_and_bundled_index(tmp_path, monkeypatch):
     import sys
     from benchmarks.agent import run

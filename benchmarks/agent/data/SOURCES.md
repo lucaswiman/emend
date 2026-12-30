@@ -15,6 +15,13 @@ for grading. Public tasks can be in a model's pretraining data.
   All three use the same 18-module signature index. The last two also
   import the original exercise's Mathlib prerequisites. Their difficulty
   levels approximate proof length, before any model trials.
+  The separate [challenge](../challenge/theorems.jsonl) uses the same
+  license, attribution, pinned revision and extraction procedure as
+  `standalone.jsonl`. We reviewed 42 candidate modules with longer proofs.
+  Four did not have the required import block and one failed the proof
+  control. We retained all 37 that passed. See the
+  [line selections](../challenge/verify.py). The challenge clients are
+  original exercises with one independent numeric oracle per SDK change.
 * [Lean Workbook](https://huggingface.co/datasets/internlm/Lean-Workbook/tree/2e066e310b2c6d2c27616927ae131f82901c8f1c)
   from InternLM, Apache 2.0. We selected 120 distinct algebra statements
   from the workbook split, renamed each target, changed the import block,
