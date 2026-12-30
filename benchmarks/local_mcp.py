@@ -52,12 +52,68 @@ def _tool(spec):
     return signature, schema
 
 
+class Guide:
+    """Optional action mask computed from public tool names and responses, never grader state."""
+
+    def __init__(self, observation):
+        self.tools = {tool["name"] for tool in observation["tools"]}
+        self.repeated = "\n--- End of source ---\nRepeated calls for rewrite(" in observation["prompt"]
+        self.last = None
+        self.more = False
+        self.history = 0
+        self.failures = 0
+        self.passed = False
+
+    def choices(self):
+        if "prove" in self.tools:
+            if self.last is None:
+                return {"goals"} if "goals" in self.tools else self.tools - {"finish"}
+            if self.last in {"goals", "lookup", "signatures"}:
+                return {"prove"}
+            return self.tools
+        if self.last is None and self.repeated and "rewrite" in self.tools:
+            return {"rewrite"}
+        if self.passed:
+            return {"finish"}
+        if self.failures >= 2:
+            return {"write"}
+        allowed = set(self.tools)
+        if not self.history:
+            allowed -= {"undo", "finish", "read"}
+        if self.last in {"edit", "rewrite"} and self.failures:
+            allowed.discard(self.last)
+        if self.last == "read" and not self.more:
+            allowed.discard("read")
+        return allowed
+
+    def observe(self, action, obs):
+        self.last = action.get("name")
+        if "prove" in self.tools:
+            return
+        result = obs["result"]
+        self.more = self.last == "read" and "\n… more source, call read with offset=" in result
+        if self.last == "undo":
+            if result == "Reverted the last change.":
+                self.history = max(0, self.history - 1)
+            elif result == "No matching edit to undo.":
+                self.history = 0
+            self.failures = 0
+        elif self.last in {"edit", "rewrite", "write"}:
+            if not obs["error"] and result.startswith(("Edited ", "Rewrote ", "File updated.\n")):
+                self.history += 1
+                self.failures = 0
+                self.passed = result.endswith("\nPublic checks passed.")
+            else:
+                self.failures += 1
+
+
 class Policy:
     """Use only public observations. Never pass a task id, private test, trace or reward to the model."""
 
-    def __init__(self, observation, arm, model, seed, *, sampling="greedy"):
+    def __init__(self, observation, arm, model, seed, *, sampling="greedy", guided=False):
         self.model, self.seed = model, seed
         self.sampling = sampling
+        self.guide = Guide(observation) if guided and arm != "direct" else None
         self.remaining = LONG["max_output"]
         self.field = None
         if arm == "direct":
@@ -77,15 +133,36 @@ class Policy:
             system = (observation["system"] + "\nReturn one JSON action per turn. Use name for the tool "
                       "and arguments for an object of its named arguments. Use {} for no arguments. "
                       "A question mark marks an optional argument.\n" + "\n".join(lines))
-        self.messages = [dict(role="system", content=system), dict(role="user", content=observation["prompt"])]
+            if self.guide:
+                if "prove" in self.guide.tools:
+                    system += ("\nUse exact lemma names from the results. For a chain of class implications "
+                               "in order, use one local instance per step, e.g. "
+                               "`by\n  have : B X := A.toB\n  exact B.toC`. Replace the example names. "
+                               "Use ⟨left, right⟩ for a conjunction. Submit just the proof term.")
+                else:
+                    system += ("\nFor repeated calls use rewrite if offered. The pattern needs the old name "
+                               "and a different $VARIABLE for each argument. The replacement uses the same "
+                               "variables in the new order. For multiline literal changes use write with "
+                               "the complete file. Keep all functions.")
+        self.messages = [dict(role="system", content=system), self._observation(observation["prompt"])]
+
+    def _observation(self, text):
+        if self.guide:
+            text = "Choose one of " + ", ".join(sorted(self.guide.choices())) + " for this turn.\n" + text
+        return dict(role="user", content=text)
 
     def request(self):
         seed = self.seed
         if self.sampling != "greedy":
             seed = int(digest([seed, len(self.messages) // 2])[:8], 16) % (2**31)
-        return dict(model=self.model, messages=list(self.messages), seed=seed, **SAMPLING[self.sampling],
+        messages = list(self.messages)
+        schema = self.schema
+        if self.guide:
+            allowed = self.guide.choices()
+            schema = {"oneOf": [s for s in schema["oneOf"] if s["properties"]["name"]["const"] in allowed]}
+        return dict(model=self.model, messages=messages, seed=seed, **SAMPLING[self.sampling],
                     cache_prompt=False, max_tokens=self.remaining, stream=False,
-                    response_format={"type": "json_object", "schema": self.schema})
+                    response_format={"type": "json_object", "schema": schema})
 
     def action(self, reply):
         if self.field:
@@ -93,14 +170,15 @@ class Policy:
         return reply
 
     def advance(self, action, observation, tokens):
+        if self.guide:
+            self.guide.observe(action, observation)
         self.remaining -= tokens
         text = canonical(action)
         if self.sampling != "greedy" and isinstance(action, dict) and set(action) == {"name", "arguments"}:
             # Echo the name first, as in the response grammar, even when an
             # archived trace has alphabetically sorted object keys.
             text = '{"name":' + canonical(action["name"]) + ',"arguments":' + canonical(action["arguments"]) + '}'
-        self.messages.extend([dict(role="assistant", content=text),
-                              dict(role="user", content=canonical(observation))])
+        self.messages.extend([dict(role="assistant", content=text), self._observation(canonical(observation))])
 
 
 def api(path, route, request=None):
@@ -159,7 +237,7 @@ def _policy(header, initial, arm, name):
         # Use paired randomness. The same turn of each arm receives the
         # same opaque seed, even when the observations differ.
         seed = digest([seed, name])
-    return Policy(initial, arm, header["model"], seed, sampling=sampling)
+    return Policy(initial, arm, header["model"], seed, sampling=sampling, guided=header.get("guided", False))
 
 
 def episode(header, arm, name, path):
@@ -309,7 +387,7 @@ def run(args):
     if len(models) != 1 or server["total_slots"] != 1:
         raise ValueError("Use a single local model with --parallel 1")
     header = dict(model=models[0]["id"], template=digest(server["chat_template"]),
-                  sampling=args.sampling,
+                  sampling=args.sampling, guided=args.guided,
                   context=server["default_generation_settings"]["n_ctx"],
                   adapter=sha256(Path(__file__).read_bytes()).hexdigest(),
                   split=args.split, seed=args.seed, jobs=args.jobs, budget=LONG, release=release(args.split))
@@ -352,6 +430,7 @@ def main():
     sample.add_argument("--split", choices=SPLITS, default="dev")
     sample.add_argument("--seed", type=int, required=True)
     sample.add_argument("--sampling", choices=SAMPLING, default="greedy")
+    sample.add_argument("--guided", action="store_true", help="Narrow each turn to actions suited to the public state")
     sample.add_argument("--resume", action="store_true")
     sample.add_argument("--jobs", type=int, default=2)
     verify = commands.add_parser("check")

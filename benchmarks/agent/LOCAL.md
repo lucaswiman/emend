@@ -57,6 +57,42 @@ three** arms, breaking ties by fewer incomplete responses and then lower
 total usage. The pilot results can guide a further prompt experiment.
 Use fresh output paths and retain every completed comparison.
 
+### Guided actions
+
+In the greedy pilot, one basic Rust session repeated 36 unsuccessful
+literal edits. The assisted session tried to undo 33 times with no edit
+left. Neither that migration nor its TypeScript translation elicited a
+structural rewrite. Test one further policy with `--guided` on the 17
+development tasks. Use the selected sampler, its original seed and fresh
+sessions for all three arms.
+
+Guidance adds generic instructions about local instances and editing
+multiple sites. It restricts each JSON schema using only the public
+observation and tool history. The policy must generate each action and
+its arguments. Each costs a turn and a gym step.
+
+* When available, start a proof with `goals`. Follow each retrieval with
+  a proof proposal. The basic arm can open with lookup, signatures or a
+  proof. Both can stop after trying a proof.
+* When the initial file includes a repeated-call summary, first try
+  `rewrite`. Start other files with a change. Withhold read, undo and
+  finish until a change, and offer undo only with history. A failed
+  literal or structural edit removes that choice on the next turn.
+  After two failures to change a file, request a complete file. After a
+  successful public check, offer only finish. The independent tests
+  still determine success.
+* Direct answers are unchanged. Keep the same overall calls, submissions,
+  timeout, context and generated-token limits. No actor sees hidden tests,
+  theorem proofs or rewards during its turn.
+
+Prefer the guide for the test run if it increases **combined** verified
+count over the two interactive arms. In a tie choose the lower total
+provider-token count across these arms, retaining the unrestricted policy
+if both numbers tie. This criterion does not select for the size or sign of
+the difference between arms. Report the guide as part of the policy.
+When enabled, the interface chooses when to require a specialized tool.
+The model still has to choose a working rewrite or construct a proof.
+
 ## Inference host
 
 The test machine has an 8 GiB RTX 4060 Ti and CUDA 12.6. Everything

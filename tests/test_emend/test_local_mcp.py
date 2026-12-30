@@ -219,3 +219,92 @@ def test_model_cannot_submit_a_malformed_unicode_response():
     data["usage"]["prompt_tokens_details"] = {"cached_tokens": 1}
     with pytest.raises(ValueError):
         decode(data, "tiny")
+
+
+def _choices(policy):
+    request = policy.request()
+    names = {s["properties"]["name"]["const"] for s in request["response_format"]["schema"]["oneOf"]}
+    assert names and all(name in request["messages"][-1]["content"] for name in names)
+    return names
+
+
+def _move(policy, name, text, **args):
+    policy.advance(dict(name=name, arguments=args), dict(name=name, result=text, error=False), 17)
+
+
+def test_guidance_tracks_actual_undo_depth_and_suppresses_failed_literal_loops():
+    from benchmarks.local_mcp import Policy
+
+    policy = Policy(example("python")["initial"], "emend", "tiny", 12, guided=True)
+    assert _choices(policy) == {"rewrite"}
+    _move(policy, "rewrite", "No matches found.", pattern="f($A)", replacement="g($A)")
+    assert _choices(policy) == {"edit", "write"}
+    _move(policy, "edit", "No change. Text not found.", old="a", new="b")
+    assert _choices(policy) == {"write"}
+    _move(policy, "write", "File updated.\nWrong output.", source="bad")
+    assert {"undo", "read", "write"} <= _choices(policy)
+    _move(policy, "edit", "Edited 1 site.\nWrong output again.")
+    _move(policy, "undo", "Reverted the last change.")
+    assert "undo" in _choices(policy)
+    _move(policy, "undo", "Reverted the last change.")
+    assert "undo" not in _choices(policy)
+    _move(policy, "write", "File updated.\nPublic checks passed.")
+    assert _choices(policy) == {"finish"}
+
+
+def test_guidance_never_invents_a_tool_or_treats_source_as_checker_feedback():
+    from benchmarks.local_mcp import Policy
+
+    obs = example("python", "raw")["initial"]
+    raw = Policy(obs, "raw", "tiny", 12, guided=True)
+    assert _choices(raw) == {"write", "edit"}
+    _move(raw, "edit", "Edited 1 site.\nWrong output")
+    _move(raw, "read", "partial source\n… more source, call read with offset=3600 …")
+    assert "read" in _choices(raw)
+    _move(raw, "read", "File updated.\nPublic checks passed.")
+    assert "edit" in _choices(raw)
+    assert "rewrite" not in _choices(raw)
+    assert "read" not in _choices(raw)
+    first = Policy(obs, "direct", "tiny", 12)
+    second = Policy(obs, "direct", "tiny", 12, guided=True)
+    assert first.request() == second.request()
+
+
+def test_guided_proofs_alternate_retrieval_and_real_proposal():
+    from benchmarks.local_mcp import Policy
+
+    lean = Policy(example("lean")["initial"], "emend", "tiny", 12, guided=True)
+    assert _choices(lean) == {"goals"}
+    _move(lean, "goals", "⊢ x = y")
+    assert _choices(lean) == {"prove"}
+    _move(lean, "prove", "Rejected. 15 attempts left.", proof="by rfl")
+    assert {"prove", "lookup", "finish"} <= _choices(lean)
+    _move(lean, "lookup", "no results")
+    assert _choices(lean) == {"prove"}
+    raw = Policy(example("lean", "raw")["initial"], "raw", "tiny", 12, guided=True)
+    assert "goals" not in _choices(raw) and "prove" in _choices(raw)
+    assert "finish" not in _choices(raw)
+
+
+def test_guidance_uses_actual_edit_results_and_removes_undo_when_empty():
+    from benchmarks.local_mcp import Policy
+
+    policy = Policy(example("python")["initial"], "emend", "tiny", 12, guided=True)
+    _move(policy, "rewrite", "Rewrote 7 sites.\nExpected 8, found 7.")
+    assert "undo" in _choices(policy)
+    _move(policy, "undo", "No matching edit to undo.")
+    assert "undo" not in _choices(policy)
+    _move(policy, "write", "No change.")
+    assert "undo" not in _choices(policy)
+
+
+def test_guided_policy_does_not_change_a_prior_request_after_more_steps():
+    from benchmarks.local_mcp import Policy
+
+    policy = Policy(example("lean")["initial"], "emend", "tiny", 17, guided=True)
+    first = policy.request()
+    previous = deepcopy(first)
+    _move(policy, "goals", "⊢ True")
+    assert policy.request() != previous
+    assert first == previous
+    assert first["messages"] == policy.request()["messages"][:2]
