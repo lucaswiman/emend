@@ -20,24 +20,30 @@ from emend.transform import initial_proof_state, verify_component_edit
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 MAX_NAMES = 8
+MAX_RESULTS = 6
 
 
 def opening_state(selector):
-    """For conjunctions, preview constructor's subgoals using Lean itself."""
+    """Use the outer conjuncts printed by Lean, preserving the common context."""
     state = initial_proof_state(selector)
-    if len(state["goals"]) == 1 and "∧" in state["goals"][0]["goal"]:
-        report = verify_component_edit(selector, "by constructor")
-        preview = report.details.get("proof_state")
-        if preview and len(preview["goals"]) == 2:
-            return preview
+    if len(state["goals"]) == 1 and "conjuncts" in state["goals"][0]:
+        goal = state["goals"][0].copy()
+        parts = goal.pop("conjuncts")
+        return dict(state, preview="constructor", goals=[
+            dict(goal, case=case, goal=part) for case, part in zip(("left", "right"), parts)
+        ])
     return state
 
 
 def recommendations(state, catalog):
     goals = state["goals"]
     context = format_proof_state(state, compact=True)
+    if preview := state.get("preview"):
+        context = f"Preview after {preview}. Submit the whole proof.\n" + context
     path = joint_plan(catalog, goals[:2])
-    scope = "both goals" if path and len(goals) == 2 else "the first goal"
+    scope = "the first goal"
+    if path and len(goals) >= 2:
+        scope = "both goals" if len(goals) == 2 else "the first two goals"
     if not path and len(goals) > 1:
         path = plan(catalog, goals[0])
     if path:
@@ -51,7 +57,7 @@ def recommendations(state, catalog):
             suggestions = format_signatures(path)
         return (context + f"\nCandidate chain for {scope} in premise order. "
                 "Check all arguments with Lean.\n" + suggestions)
-    alternatives = relevant(catalog, goals, limit=5)
+    alternatives = relevant(catalog, goals, limit=3)
     if not alternatives:
         return context
     return context + "\nPossible premises:\n" + format_signatures(alternatives)
@@ -82,6 +88,26 @@ def check_names(path: Path, names: list[str]) -> str:
     return "\n".join(answers)
 
 
+def _diagnostics(report, proof):
+    """Use coordinates in the submitted text. Lean's columns are zero based."""
+    start = report.details.get("proof_start")
+    lines = proof.replace("\r\n", "\n").split("\n")
+
+    def location(d):
+        line, column = d["line"], d["column"]
+        if not start:
+            return f"{line}:{column}"
+        offset = line - start["line"]
+        pos = column - start["column"] if offset == 0 else column
+        if 0 <= offset < len(lines) and 0 <= pos <= len(lines[offset]):
+            return f"proof {offset + 1}:{pos}"
+        return f"file {line}:{column}"
+
+    errors = (f'{location(d)} {d["message"]}' for d in report.diagnostics if d["severity"] == "error")
+    message = "\n".join(dict.fromkeys(errors))
+    return message if len(message) <= 1200 else message[:1199] + "…"
+
+
 def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False):
     """All proposals are in-memory. The controller decides what to publish."""
     selector = parse_extended_selector(target)
@@ -103,18 +129,27 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                 return format_signatures([item])
         matches = [d for d in catalog if all(w in (d["name"] + " " + d["type"]).casefold() for w in words)]
         matches.sort(key=lambda i: (query.casefold() not in i["name"].casefold(), len(i["type"])))
-        hits = matches[:6]
-        result = format_signatures(hits)
-        if len(hits) < len(matches):
-            result += f"\nShowing {len(hits)} of {len(matches)} local matches. Narrow the query for more."
+        extra = ""
+        take = MAX_RESULTS
         if inspect and assist and len(words) <= 6 and len(query) <= 200:
             path = Path(selector.file_path)
-            if imported is None:
-                imported = library_index(path)
-            seen = {d["name"] for d in hits}
-            names = [s for s in search_library(imported, query) if s not in seen]
-            if names:
-                return "\n".join(filter(None, [result, check_names(path, names)]))
+            try:
+                if imported is None:
+                    imported = library_index(path)
+                seen = {d["name"] for d in matches}
+                capacity = MAX_RESULTS - min(len(matches), MAX_RESULTS // 2)
+                names = [s for s in search_library(imported, query) if s not in seen][:capacity]
+                if names:
+                    extra = check_names(path, names)
+                    take -= len(names)
+            except subprocess.TimeoutExpired:
+                extra = "Imported lookup timed out. Try signatures with a specific name."
+            except ValueError as error:
+                extra = f"Imported lookup unavailable. {error}"
+        result = format_signatures(matches[:take])
+        if take < len(matches):
+            result += f"\nShowing {take} of {len(matches)} local matches. Narrow the query for more."
+        result = "\n".join(filter(None, [result, extra]))
         return result or "No matching signature. Try a shorter name fragment."
 
     if inspect:
@@ -123,6 +158,8 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
             """Run Lean #check on 1–8 exact names, including Mathlib lemmas outside lookup."""
             try:
                 return check_names(Path(selector.file_path), names)
+            except subprocess.TimeoutExpired:
+                return "Lean timed out checking these names. Try a shorter list."
             except ValueError as error:
                 return str(error)
 
@@ -159,15 +196,11 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                 return "VERIFIED"
             return f"{rejected} Disallowed dependencies: {sorted(extra)}"
         state = report.details.get("proof_state")
-        diagnostics = [f'{d["line"]}:{d["column"]} {d["message"]}' for d in report.diagnostics
-                       if d["severity"] == "error"]
-        feedback = "\n".join(dict.fromkeys(diagnostics))
-        if len(feedback) > 1200:
-            feedback = feedback[:1199] + "…"
+        feedback = _diagnostics(report, proof)
         if assist and state:
             goal = "⊢ " + state["goals"][0]["goal"]
             if goal not in feedback:
-                feedback += "\n" + goal
+                feedback += "\n" + (goal if len(goal) <= 400 else goal[:399] + "…")
         return f"{rejected}\n{feedback}"
 
     return app

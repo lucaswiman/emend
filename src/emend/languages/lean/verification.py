@@ -18,6 +18,7 @@ class _Goal(msgspec.Struct):
     goal: str
     locals: list[tuple[str, str, str | None]]
     case: str | None
+    conjuncts: tuple[str, str] | None = None
 
 
 class _State(msgspec.Struct):
@@ -61,6 +62,8 @@ def _proof_state(state: _State) -> dict:
         if len(hyps) != len(g.locals) or not g.goal:
             raise VerificationError("Invalid Lean goal or duplicate hypothesis")
         goal: dict = {"hypotheses": hyps, "goal": g.goal}
+        if g.conjuncts:
+            goal["conjuncts"] = list(g.conjuncts)
         if g.case:
             goal["case"] = g.case
         values = {name: val for name, _, val in g.locals if val is not None}
@@ -126,7 +129,9 @@ def _result(code: int, stdout: bytes, stderr: bytes, filename: str) -> tuple[_Re
         except msgspec.ValidationError as error:
             raise VerificationError(f"Invalid Lean verification result: {error}") from error
     if len(reports) != 1 or code != (0 if reports[0].status == "checked" else 1):
-        output = (stderr or stdout).decode(errors="replace").strip()[-1500:]
+        # Lean prints frontend errors on stdout, even when Lake or elan
+        # also wrote a warning to stderr.
+        output = b"\n".join(filter(None, [stderr, stdout])).decode(errors="replace").strip()[-1500:]
         raise VerificationError(f"Lean verifier failed (exit {code}). {output}".rstrip())
     if not reports[0].version:
         raise VerificationError("Missing Lean version in verification result")
@@ -156,7 +161,8 @@ def verify_proof(candidate: EditCandidate, timeout: float) -> VerificationResult
                     str(start), str(end), str(candidate.path.relative_to(root)), *parts])
     report, diagnostics = _result(*_run(command, root, source, timeout), selector.file_path)
 
-    details: dict = {"compiler": "lean", "version": report.version}
+    origin = {"line": prefix.count(b"\n") + 1, "column": len(prefix.rsplit(b"\n", 1)[-1].decode())}
+    details: dict = {"compiler": "lean", "version": report.version, "proof_start": origin}
     if report.proof_state is not None:
         details["proof_state"] = _proof_state(report.proof_state)
     status = report.status
@@ -183,6 +189,6 @@ def verify_proof(candidate: EditCandidate, timeout: float) -> VerificationResult
         raise VerificationError("Lean did not return a complete verification result")
     diagnostics.append({
         "severity": "error", "kind": kind, "message": message, "file": selector.file_path,
-        "line": prefix.count(b"\n") + 1, "column": len(prefix.rsplit(b"\n", 1)[-1].decode()),
+        **origin,
     })
     return VerificationResult(False, diagnostics, details)

@@ -296,6 +296,29 @@ def test_failed_tactic_reports_its_local_context_in_one_check(demo, compiler_inp
     assert goal["goal"] == "α"
 
 
+def test_verifier_failure_shows_compiler_output_despite_toolchain_warning():
+    from emend.language_plugins import VerificationError
+    from emend.languages.lean.verification import _result
+
+    with pytest.raises(VerificationError, match="compile failure"):
+        _result(1, b"compile failure", b"unrelated warning", "Task.lean")
+
+
+def test_initial_state_exposes_only_outer_conjuncts_in_the_local_context(demo, lean):
+    from emend.transform import initial_proof_state
+    selector = parse_extended_selector(f"{demo}::t[proof]")
+    prefix = "theorem t (P Q : Prop) (α : Type) : "
+    demo.write_text(prefix + "(P ∨ Q) ∧ (P → Q) := by sorry\n")
+    goal, = initial_proof_state(selector)["goals"]
+    assert goal["conjuncts"] == ["P ∨ Q", "P → Q"]
+    demo.write_text(prefix + "∃ _ : α, P ∧ Q := by sorry\n")
+    goal, = initial_proof_state(selector)["goals"]
+    assert "conjuncts" not in goal
+    result = run_set(demo, "by exact False", symbol="t[proof]")
+    row = json.loads(result.stdout)
+    assert row["details"]["proof_start"] == {"line": 1, "column": len(prefix + "∃ _ : α, P ∧ Q := ")}
+
+
 def test_unsolved_tactic_reports_multiple_remaining_goals(demo, lean):
     demo.write_text("theorem t (P Q : Prop) : P ∧ Q := by sorry\n")
     result = run_set(demo, "by constructor", symbol="t[proof]")

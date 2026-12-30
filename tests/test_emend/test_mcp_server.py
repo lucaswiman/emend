@@ -708,7 +708,6 @@ def test_edit_without_component_returns_actionable_error(tmp_path, value):
 
 
 def test_paired_goal_retrieval_uses_lean_and_shares_common_premises(monkeypatch):
-    from types import SimpleNamespace
     from emend.mcp import proof
 
     context = {"X": "Type", "Y": "Type", "p": "A Y", "f": "X → Y", "h": "Continuous f"}
@@ -716,25 +715,58 @@ def test_paired_goal_retrieval_uses_lean_and_shares_common_premises(monkeypatch)
         return dict(phase="initial", line=1, column=10,
                     goals=[dict(goal=g, hypotheses=context) for g in goals])
     original = state("B X ∧ C X")
-    split = state("B X", "C X")
+    original["goals"][0]["conjuncts"] = ["B X", "C X"]
     monkeypatch.setattr(proof, "initial_proof_state", lambda sel: original)
-    def verify(sel, script):
-        assert script == "by constructor"
-        return SimpleNamespace(details={"proof_state": split})
-    monkeypatch.setattr(proof, "verify_component_edit", verify)
-    assert proof.opening_state(None) == split
+    monkeypatch.setattr(proof, "verify_component_edit", lambda *a: pytest.fail("extra compiler call"))
+    split = proof.opening_state(None)
+    assert [g["case"] for g in split["goals"]] == ["left", "right"]
     catalog = [dict(name="Lib.trans", head="B", needs=["A", "Continuous"], type="demo",
                     transfer={"needs": [[1], [2]], "target": 0}),
                dict(name="Lib.finish", head="C", needs=["B"], type="demo", unary=True)]
     text = proof.recommendations(split, catalog)
+    assert "after constructor" in text
     assert text.count("p : A Y") == 1
     assert "⊢ B X" in text and "⊢ C X" in text
     split["goals"][1]["values"] = {"p": "different"}
     assert proof.recommendations(split, catalog).count("p : A Y") == 2
     assert text.count("Lib.trans") == 1 and "Lib.finish" in text
     assert "B X using f" in text and "C X via" in text
-    monkeypatch.setattr(proof, "verify_component_edit", lambda *args: SimpleNamespace(details={}))
+    original = state("∃ _ : Unit, B X ∧ C X")
     assert proof.opening_state(None) == original
+
+
+def test_proof_errors_use_the_submitted_proof_coordinates(monkeypatch):
+    from types import SimpleNamespace
+    from emend.mcp import proof
+
+    details = dict(proof_start={"line": 71, "column": 12})
+    report = SimpleNamespace(verified=False, details=details, diagnostics=[
+        dict(severity="error", line=71, column=15, message="first"),
+        dict(severity="error", line=72, column=3, message="second"),
+        dict(severity="error", line=69, column=2, message="unrelated")])
+    monkeypatch.setattr(proof, "verify_component_edit", lambda *a, **kw: report)
+    result = proof.proof_server("Task.lean::t[proof]", [])._tool_manager.get_tool("prove").fn(
+        "by skip\n   done")
+    assert "proof 1:3 first" in result and "proof 2:3 second" in result
+    assert "file 69:2 unrelated" in result
+
+
+def test_lookup_caps_combined_results_and_keeps_local_hits_on_timeout(monkeypatch):
+    from emend.mcp import proof
+
+    local = [dict(name=f"Local.match{i}", type="True") for i in range(9)]
+    library = {f"Imported.match{i}": f"imported.match{i}" for i in range(12)}
+    monkeypatch.setattr(proof, "library_index", lambda p: library)
+    monkeypatch.setattr(proof, "check_names", lambda p, names: "\n".join(s + " : False" for s in names))
+    app = proof.proof_server("Task.lean::t[proof]", local, inspect=True)
+    lookup = app._tool_manager.get_tool("lookup").fn
+    result = lookup("match")
+    assert result.count(" : ") == 6 and "Imported." in result and "Local." in result
+    monkeypatch.setattr(proof, "check_names", Mock(side_effect=subprocess.TimeoutExpired("lean", 45)))
+    result = lookup("match")
+    assert "Local." in result and "timed out" in result
+    assert "timed out" in app._tool_manager.get_tool("signatures").fn(["List.map"])
+    assert "timed out" in lookup("Imported.match")
 
 
 def test_rejected_proof_keeps_full_context_on_demand(tmp_path, monkeypatch):

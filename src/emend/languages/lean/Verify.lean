@@ -16,8 +16,18 @@ private def goalJson (id : MVarId) : MetaM Json := do
   let locals := g.hyps.toList.flatMap fun h =>
     h.names.toList.map fun name =>
       Json.arr #[toJson name, toJson h.type.stripTags, toJson (h.val?.map (·.stripTags))]
-  return Json.mkObj [("goal", toJson g.type.stripTags), ("locals", toJson locals),
+  let mut fields := [("goal", toJson g.type.stripTags), ("locals", toJson locals),
                      ("case", toJson g.userName?)]
+  -- Preview only a top-level And. Let Lean print each side with the same
+  -- sanitized binders as the original goal, without recompiling the file.
+  let type := (← instantiateMVars (← id.getType)).consumeMData
+  if type.isAppOfArity ``And 2 then
+    let parts ← id.withContext do
+      type.getAppArgs.mapM fun arg => do
+        let sub ← Meta.mkFreshExprMVar (some arg)
+        return (← Widget.goalToInteractive sub.mvarId!).type.stripTags
+    fields := ("conjuncts", toJson parts) :: fields
+  return Json.mkObj fields
 
 private def stateJson (phase : String) (pos : Position) (goals : List Json) : Json :=
   Json.mkObj [("phase", toJson phase), ("line", toJson pos.line),
