@@ -2983,13 +2983,21 @@ fn match_sequence(
     let ellipsis = patterns.iter().enumerate().find_map(|(i, pattern)| {
         // A nullary declaration omits the entire binder group. Its sole
         // ellipsis then matches zero nodes in the enclosing sequence.
-        let candidate = match pattern {
+        let mut candidate = match pattern {
             PatternNode::Syntax { kind, children, .. }
                 if patterns.len() == nodes.len() + 1 && children.len() == 1
                     && config.symbols.namespaces.as_ref().is_some_and(|ns| &ns.binders == kind)
                     && nodes.get(i).is_none_or(|n| n.kind() != kind) => &children[0],
             _ => pattern,
         };
+        if config.pattern_matching.concrete_syntax {
+            // Variable and expression wrappers can nest around a lone
+            // placeholder. Stop at any punctuation or other sibling.
+            while let PatternNode::Syntax { children, .. } = candidate {
+                let [child] = &children[..] else { break };
+                candidate = child;
+            }
+        }
         matches!(candidate, PatternNode::Ellipsis | PatternNode::EllipsisMetavar(_))
             .then_some((i, candidate))
     });
@@ -3027,13 +3035,17 @@ fn match_sequence(
     // Capture the ellipsis (everything between prefix and suffix)
     if let PatternNode::EllipsisMetavar(name) = ellipsis {
         let middle_nodes = &nodes[prefix.len()..suffix_start];
-        let text = if !config.pattern_matching.expression_prefix.is_empty() && !middle_nodes.is_empty() {
-            // Binder and tactic sequences use spaces or layout, not commas.
+        let pm = &config.pattern_matching;
+        let text = if (pm.concrete_syntax || !pm.expression_prefix.is_empty()) && !middle_nodes.is_empty() {
+            // Concrete sequences already contain punctuation and whitespace.
             let span = middle_nodes[0].start_byte()..middle_nodes.last().unwrap().end_byte();
             String::from_utf8_lossy(&source[span]).into_owned()
         } else {
             middle_nodes.iter().map(|n| node_text(*n, source)).collect::<Vec<_>>().join(", ")
         };
+        if temp_captures.get(name).is_some_and(|existing| existing != &text) {
+            return false;
+        }
         temp_captures.insert(name.clone(), text, middle_nodes);
     }
 

@@ -78,6 +78,12 @@ def test_concrete_language_pattern_matches_python_cli(tmp_path, file, source, pa
      "SELECT $X FROM members;", "SELECT name FROM members;\nSELECT age FROM members ;\n"),
     ("a.sql", "SELECT age FROM users;\n", "SELECT $X FROM users",
      "SELECT $X FROM members", "SELECT age FROM members;\n"),
+    ("page.html", "<div>Hello <em>world</em></div>", "<div>$...X</div>",
+     "<section>$...X</section>", "<section>Hello <em>world</em></section>"),
+    ("page.j2", "{{ user.name }}", "{{ $...X }}", "{{ $...X | upper }}", "{{ user.name | upper }}"),
+    ("users.sql", "SELECT name,  age FROM users;\n", "SELECT $...X FROM users;",
+     "SELECT $...X FROM members;", "SELECT name,  age FROM members;\n"),
+    ("facts.dl", "old(2,3).\n", "old($...X).", "fresh($...X).", "fresh(2,3).\n"),
 ])
 def test_concrete_language_pattern_edits(tmp_path, file, source, pattern, replacement, expected):
     args = ["edit", "replace", pattern, replacement, file, "--apply"]
