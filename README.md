@@ -174,6 +174,9 @@ Append `--schema` to inspect the tools without starting a server.
 | Edit a symbol component or rename a symbol | `set_component`, `rename` |
 
 Project edits preview by default. Repeat a request with `apply=true` to save.
+Searching for a name returns definitions first. In their absence, it finds
+code occurrences in the given scope. Use `mode="symbol"` for declarations
+only, `mode="code"` to match code, or `mode="text"` to include strings and comments.
 For example, use `search(query="old($X)", path="src")` and inspect
 `rewrite(path="src", pattern="old($X)", replacement="modern($X, 1)")`
 before applying a migration to a single-language directory.

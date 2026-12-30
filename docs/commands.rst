@@ -412,9 +412,11 @@ Work with the agent profile
 * ``read(path)`` returns source text. For a long file, continue at the
   suggested character offset. Newlines are normalized on read.
 * ``search(query, path=".")`` accepts a name, selector, file, directory
-  or pattern. A name search returns selectors suitable for subsequent actions.
-  Both ``old(2)`` and ``old($X)`` match code. Use ``mode="code"`` for a bare
-  identifier if you want occurrences instead of definitions.
+  or pattern. A bare name returns definition selectors. If none are in
+  scope, it returns structural matches as ``file:line`` locations. Use
+  ``mode="symbol"`` or ``::name`` for declarations only. Both ``old(2)``
+  and ``old($X)`` match code. Use ``mode="code"`` to search for occurrences
+  even if a definition exists or to preserve a leading ``::`` in a pattern.
   Use ``mode="text"`` for case-sensitive literal text, including comments,
   strings and mixed HTML in templates. It reports one excerpt per matching
   line. Read the file for more context and use ``edit`` for literal changes.

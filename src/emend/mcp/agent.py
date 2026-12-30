@@ -104,7 +104,7 @@ def _text_search(query: str, path: str) -> str:
 
 def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "text", "summary"] = "auto",
            path: Nonempty = ".") -> str:
-    """Find a name, file.py::name, path or pattern like old($X). Use mode=code for name uses, text for literal text."""
+    """Find a name (definitions first), file.py::name, path or pattern like old($X). Use mode=code for uses, text for literals."""
     from emend.cli_base import detect_query_shape
 
     if mode == "text":
@@ -115,6 +115,11 @@ def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "text", "sum
         _lookup_scope(query, path)
         return find(mode="summary", query=query).strip() or "No matches."
 
+    # ::name is a project selector. ::pkg::name is an absolute expression.
+    # In explicit code mode the leading operator is always part of the pattern.
+    bare_name = mode == "auto" and query.isidentifier()
+    if mode == "auto" and query.startswith("::") and "::" in query[2:]:
+        mode = "code"
     if mode != "code" and query.startswith("::"):
         query = query[2:]
         if not query:
@@ -123,7 +128,7 @@ def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "text", "sum
     if mode == "symbol" and shape.is_pattern_mode:
         raise ToolError("Use mode=code for a pattern or give one symbol name.")
     target, sep, expr = query.partition("::")
-    scoped = sep and (is_source_file(target) or Path(target).exists() or target == "**")
+    scoped = bool(target and sep) and (is_source_file(target) or Path(target).exists() or target == "**")
     if mode == "auto" and not shape.is_line_selector:
         if shape.is_pattern_mode or not (scoped or _is_symbol_query(query)):
             mode = "code"
@@ -137,7 +142,8 @@ def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "text", "sum
             return find(mode="symbol", query=query).rstrip("\n") or "No matches."
         _lookup_scope(path)
         selectors = find(mode="symbol", query=query, files=[path], output="selector")
-        return "\n".join(map(display_path, selectors.splitlines())) or "No matches."
+        if selectors or not bare_name:
+            return "\n".join(map(display_path, selectors.splitlines())) or "No matches."
 
     rows = code_matches(query, [path], strict=True)
     return "\n".join(f"{display_path(hit.file_path)}:{hit.match.line} "

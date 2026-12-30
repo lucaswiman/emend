@@ -1718,6 +1718,43 @@ def test_agent_auto_recognizes_literal_expressions(tmp_path, monkeypatch, file, 
     assert search(expression, path=file) == search(expression) == location
 
 
+def test_agent_bare_name_finds_external_uses_when_there_is_no_declaration(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    uses = {
+        "py": 'legacy("legacy") # legacy',
+        "ts": 'legacy("legacy");',
+        "rs": 'fn f() { legacy("legacy"); }',
+        "lean": 'def f := legacy "legacy"',
+        "css": '.legacy { content: "legacy"; }',
+        "j2": '{# {{ legacy }} #}<b>{{ legacy(user) }}</b>',
+        "html": '<!-- legacy --><b>legacy</b>',
+        "sql": "SELECT legacy(n), 'legacy' FROM items;",
+        "dl": 'legacy("legacy").',
+    }
+    for ext, source in uses.items():
+        (tmp_path / f"usage.{ext}").write_text(source + "\n")
+    search = _agent_tools()["search"]
+    expected = {f"usage.{ext}:1 legacy" for ext in uses}
+    assert set(search("legacy").splitlines()) == expected
+    assert search("legacy", mode="symbol") == "No matches."
+    assert search("::legacy") == "No matches."
+    assert search("legacy", path="usage.py") == "usage.py:1 legacy"
+    (tmp_path / "decl.py").write_text("def legacy(value): pass\n")
+    assert search("legacy") == "decl.py::legacy"
+    assert search("legacy", path="usage.py") == "usage.py:1 legacy"
+    assert search("absent") == "No matches."
+
+
+def test_agent_search_preserves_leading_scope_operator_in_code(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "demo.rs").write_text("fn f() { ::pkg::run(1); pkg::run(2); ::run(3); run(4); }\n")
+    search = _agent_tools()["search"]
+    for mode in ("auto", "code"):
+        assert search("::pkg::run($X)", mode=mode, path="demo.rs") == "demo.rs:1 ::pkg::run(1)"
+        assert search("pkg::run($X)", mode=mode, path="demo.rs") == "demo.rs:1 pkg::run(2)"
+    assert search("::run($X)", mode="code", path="demo.rs") == "demo.rs:1 ::run(3)"
+
+
 def test_named_literals_in_agent_search_and_rewrite(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     file = tmp_path / "a.py"
