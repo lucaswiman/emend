@@ -493,6 +493,12 @@ def test_live_capture_reexecutes_every_public_action_and_checks_matching_environ
         path.write_text(json.dumps({**result, field: change}))
         with pytest.raises(ValueError):
             capture(path)
+    for reason in ("Guardian could not review this call", "Validation failed for tool write"):
+        blocked = dict(result["calls"][0], error=True, result=reason)
+        # Reject the recording before starting the environment or replaying its prefix.
+        path.write_text(json.dumps(dict(result, calls=[*result["calls"], blocked])))
+        with pytest.raises(ValueError, match="did not dispatch call 2"):
+            capture(path)
     path.write_text(json.dumps(result))
     (tmp_path / "manifest.json").write_text(json.dumps(dict(manifest, runtime={})))
     with pytest.raises(ValueError, match="runtime"):

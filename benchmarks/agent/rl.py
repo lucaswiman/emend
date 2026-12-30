@@ -226,6 +226,11 @@ def capture(path):
     if (row["status"] != "ok" or [row["task"], row["arm"]] not in manifest["schedule"]
             or manifest.get("release") != release() or manifest["budget"] != row["budget"]):
         raise ValueError("Expected a completed run from this curriculum with matching budgets")
+    # Pi can finish normally after rejecting a call before MCP dispatch.
+    # A strict trace must never send that action for the first time.
+    for i, call in enumerate(row["calls"], 1):
+        if call.get("error") and call.get("result", "").startswith(("Guardian ", "Validation failed for tool ")):
+            raise ValueError(f"Pi did not dispatch call {i}. Cannot capture this session.")
     budget = row["budget"]
     with EmendEnv(split=row["split"], language=row["language"], suite=manifest["suite"],
                   seed=manifest["seed"], arm=row["arm"], max_calls=budget["max_calls"],
