@@ -34,6 +34,21 @@ class Task:
     prompt: str
     tests: str = ""
     suite: str = "topology"
+    level: int = 1
+
+    @property
+    def id(self):
+        return "/".join((self.language, self.suite, self.name))
+
+
+def public_lean(row, suite):
+    from .public_data import LEAN_HEADER
+
+    source = row.get("header", LEAN_HEADER) + row["statement"] + " by sorry\n"
+    family = row.get("family", "algebra")
+    return Task(row["id"], family, "test" if suite == "checkpoints" else "train",
+                "lean", {"Task.lean": source}, "Prove this theorem in Lean.\n\n" + source,
+                suite=suite, level=row.get("level", 5))
 
 
 def topology(name, statement, argument, *, split="test", family=None, suite="topology"):

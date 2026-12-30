@@ -8,6 +8,54 @@ from pathlib import Path
 import random
 
 
+MATCH = ("model", "thinking", "family", "start", "budget", "split", "task_hash",
+         "language", "system")
+
+
+def load_block(directories, control="raw", treatment="emend"):
+    """Validate the schedule and allow only whole, failed-infrastructure pairs to be superseded."""
+    pairs = {}
+    sessions = set()
+    excluded = []
+    protocol = None
+    for number, directory in enumerate(directories):
+        manifest = json.loads((directory / "manifest.json").read_text())
+        settings = {k: manifest.get(k) for k in ("model", "thinking", "budget", "code", "index_sha256")}
+        if protocol is not None and protocol != settings:
+            raise ValueError("Replacement changed the evaluation protocol")
+        protocol = settings
+        records = [json.loads(p.read_text()) for p in sorted(directory.glob("*/result.json"))]
+        if (not records or Counter((r["task"], r["arm"]) for r in records)
+                != Counter(map(tuple, manifest["schedule"]))):
+            raise ValueError(f"Results do not match the schedule in {directory}")
+        incoming = defaultdict(dict)
+        for row in records:
+            task, arm = row["task"], row["arm"]
+            session = row.get("session")
+            if (session and session in sessions) or arm in incoming[task]:
+                raise ValueError("Repeated session or task")
+            if session:
+                sessions.add(session)
+            incoming[task][arm] = row
+        for name, pair in incoming.items():
+            if set(pair) != {control, treatment}:
+                raise ValueError(f"Incomplete pair for {name}")
+            if number:
+                old = pairs.get(name, {})
+                if not any(r["status"] == "error" for r in old.values()):
+                    raise ValueError(f"No infrastructure failure for {name}")
+                if any(row.get(k) != old[arm].get(k)
+                       for arm, row in pair.items() for k in MATCH if k != "model"):
+                    raise ValueError(f"Replacement changed the task for {name}")
+                excluded.extend(old.values())
+            pairs[name] = pair
+    data = [r for pair in pairs.values() for r in pair.values()]
+    if any(r["status"] == "error" for r in data):
+        raise ValueError("Unresolved infrastructure failure. Replace the full pair.")
+    paired(data, control, treatment)
+    return data, excluded
+
+
 def paired(rows, control="raw", treatment="emend"):
     sessions = set()
     pairs = defaultdict(dict)
@@ -28,7 +76,7 @@ def paired(rows, control="raw", treatment="emend"):
         if set(pair) != {control, treatment}:
             raise ValueError(f"Missing counterpart for {key}")
         a, b = pair[control], pair[treatment]
-        if any(a.get(k) != b.get(k) for k in ("model", "thinking", "family", "start", "budget", "split", "task_hash")):
+        if any(a.get(k) != b.get(k) for k in MATCH):
             raise ValueError(f"Unmatched pair for {key}")
         x, y = a["verified"], b["verified"]
         wins += y and not x
@@ -61,10 +109,12 @@ def paired(rows, control="raw", treatment="emend"):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path)
+    parser.add_argument("directories", nargs="+", type=Path, help="Main block followed by replacement pairs")
     parser.add_argument("--control", default="raw")
     parser.add_argument("--treatment", default="emend")
     args = parser.parse_args()
-    data = [json.loads(p.read_text()) for p in sorted(args.directory.glob("*/result.json"))]
+    data, excluded = load_block(args.directories, args.control, args.treatment)
+    if excluded:
+        print("Replaced infrastructure pairs", sorted({r["task"] for r in excluded}))
     for lang in sorted({r["language"] for r in data}):
         print(lang, paired([r for r in data if r["language"] == lang], args.control, args.treatment))

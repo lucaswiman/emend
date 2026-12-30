@@ -1,0 +1,30 @@
+# Source data and adaptations
+
+This directory contains **controller-side** data. Do not mount it into an
+agent workspace. References are for positive controls. Hidden examples are
+for grading. Public tasks can be in a model's pretraining data.
+
+* [Topology by Example](https://github.com/DRMacIver/topology-by-example/tree/de360b1492ced1ef4763ee28d87023365a06d488/lean/TopologyByExample/Theorems)
+  by David R. MacIver, copyright 2026, Apache 2.0. `tbe.jsonl` contains
+  12 modified excerpts. The family is the module name, start is the
+  upstream line and id is the original theorem. We combined imports,
+  retained local variables, renamed the target and separated its proof.
+* [Lean Workbook](https://huggingface.co/datasets/internlm/Lean-Workbook/tree/2e066e310b2c6d2c27616927ae131f82901c8f1c)
+  from InternLM, Apache 2.0. We selected 120 distinct algebra statements
+  from the workbook split, renamed each target, changed the import block,
+  separated its proof and checked compatibility with our Lean toolchain.
+  The original theorem names are retained as ids. Levels use reference
+  proof lengths as a rough proxy for difficulty.
+* [OpenEuroLLM Code RLVR](https://huggingface.co/datasets/openeurollm/oellm-code-rlvr/tree/ef3c674ce28617d14e8b265e6106d1c36d2c8c3c)
+  by Birger Moell, copyright 2026, Apache 2.0. See OpenEuroLLM-NOTICE.txt.
+  We sampled the training shard only, kept two semantic groups per family
+  and difficulty, separated public and withheld I/O cases and preserved
+  original ids and Python references. The I/O contract permits independent
+  Rust and TypeScript solutions. These are our ports of the exercises.
+* [Exercism problem specifications](https://github.com/exercism/problem-specifications/tree/b16732a05e6796c6873c302e6df2a56d5fab140c/exercises)
+  carry the MIT license in Exercism-LICENSE.txt. The canonical tests are
+  public exercise data. We adapt them to a common function interface.
+
+The Apache 2.0 license is included in Apache-2.0.txt. The source URLs and
+licenses apply to their respective upstream data. The environment and
+the choice of subsets are local to this experiment.

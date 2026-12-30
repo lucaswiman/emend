@@ -32,15 +32,21 @@ def check_proof(proof):
 
 
 if __name__ == "__main__":
-    mode, language, arm, attempts = sys.argv[1:]
+    mode, language, arm, attempts, *extra = sys.argv[1:]
     if language == "lean":
         target = "Task.lean::trial[proof]"
         if mode == "serve":
-            serve(target, "/signatures", arm == "emend", int(attempts))
+            serve(target, "/signatures", arm == "emend", int(attempts), inspect="inspect" in extra)
         elif mode == "state":
             from emend.component_selector import parse_extended_selector
             from emend.transform import initial_proof_state
             print(json.dumps(initial_proof_state(parse_extended_selector(target))))
+        elif mode == "control":
+            from emend.component_selector import parse_extended_selector
+            from emend.transform import verify_component_edit
+            proof = sys.stdin.read()
+            report = verify_component_edit(parse_extended_selector(target), proof)
+            print(json.dumps(check_proof(proof) if report.verified else {"verified": False}))
         elif mode == "grade":
             print(json.dumps(check_proof(sys.stdin.read())))
     else:

@@ -90,6 +90,45 @@ def test_score_pairs_tasks_not_retries():
         paired([dict(rows[0], status="error")] + rows[1:])
     with pytest.raises(ValueError):
         paired([dict(rows[0], session=rows[1]["session"])] + rows[1:])
+    with pytest.raises(ValueError):
+        paired([dict(rows[0], system="different prompt")] + rows[1:])
+
+
+def test_infrastructure_replacements_are_whole_pairs(tmp_path):
+    import json
+    from benchmarks.agent.score import load_block
+
+    def write(directory, run, *, failure=False, start="same", code="1", arms=("raw", "emend")):
+        path = tmp_path / directory
+        path.mkdir()
+        pairs = [["example", arm] for arm in arms]
+        manifest = dict(schedule=pairs, code=code, model="model")
+        (path / "manifest.json").write_text(json.dumps(manifest))
+        for arm in arms:
+            row = dict(task="example", arm=arm, session=f"{run}-{arm}", start=start,
+                       model="model", status="error" if failure and arm == "raw" else "ok",
+                       split="test", family="example", language="lean", verified=arm == "emend")
+            (path / arm).mkdir()
+            (path / arm / "result.json").write_text(json.dumps(row))
+        return path
+
+    trial = write("one", 1, failure=True)
+    fix = write("two", 2)
+    with pytest.raises(ValueError):
+        load_block([trial])
+    clean, excluded = load_block([trial, fix])
+    assert {r["session"] for r in clean} == {"2-raw", "2-emend"}
+    assert {r["session"] for r in excluded} == {"1-raw", "1-emend"}
+    with pytest.raises(ValueError):
+        load_block([fix, write("best", 3)])
+    with pytest.raises(ValueError):
+        load_block([trial, write("partial", 4, arms=["raw"])])
+    with pytest.raises(ValueError):
+        load_block([trial, write("bad", 5, start="different")])
+    with pytest.raises(ValueError):
+        load_block([trial, write("leak", 1)])
+    with pytest.raises(ValueError):
+        load_block([trial, write("changed", 6, code="2")])
 
 
 def test_workbook_only_exposes_masked_statement():

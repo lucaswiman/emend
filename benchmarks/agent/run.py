@@ -14,7 +14,8 @@ from emend.pi import agent_args, run_agent
 from emend.pi_sandbox import connection, python_command
 from .isolate import offline, read_sources, write_sources
 from .programs import programs, SUFFIX
-from .tasks import TASKS, workbook
+from .public_data import read_rows
+from .tasks import TASKS, public_lean, workbook
 
 
 DIR = Path(__file__).resolve().parent
@@ -41,6 +42,13 @@ Example: pattern="old($A, $B)", replacement="new(($A) + 1, $B)". Nested argument
 Otherwise edit literal text or write the full file. Parenthesize compound expressions.
 Edits run two public checks automatically.
 Check that your solution also covers edge cases. Keep all function signatures unchanged."""
+PROOF = """Replace just the Lean proof. Up to {attempts} submissions.
+Use goals if available. Use lookup for fragments of names or types. It covers a subset of Mathlib.
+Use signatures for exact names outside that index. Translate the goal into smaller claims.
+For a witness construct it with refine and solve each obligation. Use the compiler's local
+context and errors to repair your proof. When stuck try a genuinely different strategy.
+No sorry, admit, native_decide, commands, declarations, IO or extra axioms.
+Use prove with your entire proof beginning with by. Stop on VERIFIED."""
 
 
 def sha(data):
@@ -48,12 +56,16 @@ def sha(data):
 
 
 def worker(folder, task, arm, mode, index, budget):
-    cmd = offline(folder, task.language, writable=mode == "serve" and task.language != "lean")
+    mathlib_only = task.suite in ("checkpoints", "workbook")
+    cmd = offline(folder, task.language, writable=mode == "serve" and task.language != "lean",
+                  mathlib_only=mathlib_only)
     script = "worker.py" if task.language == "lean" else "program_worker.py"
     cmd.extend(["--ro-bind", str(DIR / script), "/worker.py"])
     if task.language == "lean":
         cmd.extend(["--ro-bind", str(index), "/signatures"])
     extra = [str(budget["attempts"])] if task.language == "lean" else []
+    if mathlib_only:
+        extra.append("inspect")
     return [*cmd, "--", "prlimit", "--cpu=125", "--fsize=67108864", "--", *python_command(),
             "/worker.py", mode, task.language, arm, *extra]
 
@@ -86,6 +98,8 @@ def system(task, budget):
     language = LEAN if task.language == "lean" else CODE
     if task.suite == "routes":
         language += ROUTES
+    if task.suite in ("checkpoints", "workbook"):
+        language = PROOF
     return (BASE + "\n" + language).format(**budget)
 
 
@@ -139,7 +153,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--split", default="dev", choices=["dev", "test"])
     parser.add_argument("--language", default="lean", choices=["lean", *SUFFIX])
-    parser.add_argument("--suite", choices=["topology", "routes"], default="topology")
+    parser.add_argument("--suite", choices=["topology", "routes", "checkpoints"], default="topology")
     parser.add_argument("--long", action="store_true", help="40 calls, 16 proofs, 12k tokens, 15 min")
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--index", type=Path)
@@ -150,7 +164,9 @@ def main():
     parser.add_argument("--arms", nargs="+", default=["raw", "emend"], choices=["raw", "emend"])
     args = parser.parse_args()
     budget = LONG if args.long else SHORT
-    if args.language == "lean":
+    if args.suite == "checkpoints":
+        tasks = [public_lean(row, "checkpoints") for row in read_rows("tbe")]
+    elif args.language == "lean":
         tasks = TASKS if args.suite == "topology" else workbook("Routes")
     else:
         tasks = programs(args.language)

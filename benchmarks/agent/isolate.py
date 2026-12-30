@@ -26,7 +26,7 @@ def read_sources(directory, names):
     return result
 
 
-def offline(directory, language, *, writable=False):
+def offline(directory, language, *, writable=False, mathlib_only=False):
     mounts = []
     bins = []
     lean = None
@@ -34,7 +34,10 @@ def offline(directory, language, *, writable=False):
         binary = shutil.which("lean")
         if not binary or Path(binary).resolve().name != "lean" or not os.getenv("LEAN_PATH"):
             raise ValueError("Use the pinned lake env to resolve lean and LEAN_PATH first")
-        lean = Path(binary).resolve(), os.environ["LEAN_PATH"].split(os.pathsep)
+        libs = os.environ["LEAN_PATH"].split(os.pathsep)
+        if mathlib_only:
+            libs = [part for part in libs if not (Path(part) / "TopologyByExample").exists()]
+        lean = Path(binary).resolve(), libs
     elif language == "rust":
         if Path("/usr/libexec/gcc").is_dir():
             mounts.append(("/usr/libexec/gcc", None))
