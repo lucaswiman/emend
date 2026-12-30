@@ -116,26 +116,34 @@ def _snapshot_all_tools() -> None:
     _AGENT_TOOLS.clear()
     _AGENT_TOOLS.update({t.name: t for t in project_tools()})
     PROFILES["agent"] = set(_AGENT_TOOLS)
+    PROFILES["full"] = set(_ALL_TOOLS)
 
 
 def _restore_all_tools() -> None:
     configure_profile("full")
 
 
-def _resolve_profile_tools(
-    profile: str | None = None,
-    tools: list[str] | None = None,
-) -> dict[str, Any]:
+def select_profile(profile: str | None, tools: list[str] | None, *, default: str = "core") -> str:
+    """Infer a vocabulary for a tool subset. Shared names follow the launcher's default."""
+    requested = set(tools or ())
+    if tools is not None and (not requested or "" in requested):
+        raise ValueError("Empty MCP tool name. Give a comma-separated list of tool names.")
     if profile is None:
-        profile = "core"
-    if profile != "full" and profile not in PROFILES:
-        valid = ", ".join(sorted(PROFILES.keys()) + ["full"])
-        raise ValueError(f"Unknown profile {profile!r}. Available: {valid}")
+        for candidate in (default, *PROFILES):
+            if requested <= PROFILES[candidate]:
+                return candidate
+        raise ValueError(f"No MCP profile contains all requested tools: {', '.join(sorted(requested))}")
+    if profile not in PROFILES:
+        raise ValueError(f"Unknown profile {profile!r}. Available: {', '.join(PROFILES)}")
+    if invalid := requested - PROFILES[profile]:
+        raise ValueError(f"Unknown tools for profile {profile!r}: {', '.join(sorted(invalid))}")
+    return profile
+
+
+def _resolve_profile_tools(profile: str | None, tools: list[str] | None) -> dict[str, Any]:
+    profile = select_profile(profile, tools)
     registry = _AGENT_TOOLS if profile == "agent" else _ALL_TOOLS
-    keep = set(tools) if tools is not None else PROFILES.get(profile, set(registry))
-    if not keep or not keep <= registry.keys():
-        invalid = ", ".join(sorted(keep - registry.keys())) or "(empty)"
-        raise ValueError(f"Unknown MCP tool selection {invalid}. Available: {', '.join(registry)}")
+    keep = set(tools) if tools is not None else PROFILES[profile]
     return {name: tool for name, tool in registry.items() if name in keep}
 
 

@@ -277,7 +277,7 @@ def main():
     args = parser.parse_args()
     if importlib.util.find_spec("mcp") is None:
         parser.error("Install emend[mcp] or run make test-mcp and use .venv-mcp/bin/emend-pi")
-    from emend.mcp.dispatch import PROFILES, _resolve_profile_tools
+    from emend.mcp.dispatch import select_profile
     tools = [name.strip() for name in args.tools.split(",")] if args.tools is not None else None
     if min(args.timeout, args.max_calls, args.max_output, args.attempts) <= 0:
         parser.error("Session limits must be positive")
@@ -292,12 +292,7 @@ def main():
         elif args.file:
             result = edit_file(args, task, prompt)
         else:
-            # A legacy selection such as search,transform still uses standard
-            # schemas. Resolve shared names against the compact profile first.
-            profile = args.profile
-            if profile is None:
-                profile = "agent" if tools is None or set(tools) <= PROFILES["agent"] else "core"
-            _resolve_profile_tools(profile, tools)
+            profile = select_profile(args.profile, tools, default="agent")
             default = DEFAULT_PROMPT if profile == "agent" and tools is None else CUSTOM_TOOLS_PROMPT
             system = (prompt or default) + (
                 "\nSave each requested change with apply=true. A preview never changes the file." if args.apply else

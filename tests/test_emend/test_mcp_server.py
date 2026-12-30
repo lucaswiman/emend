@@ -98,6 +98,19 @@ def test_profile_selection_is_independent_of_current_registry_and_atomic():
             dump_schema(**params)
 
 
+def test_tool_subset_can_identify_a_profile_but_cannot_widen_one():
+    def schema(tools, profile=None):
+        return {t["name"]: t["inputSchema"] for t in json.loads(dump_schema(profile, tools))["tools"]}
+
+    assert schema(["read", "search"]) == schema(["read", "search"], "agent")
+    assert schema(["search"]) == schema(["search"], "core")
+    assert schema(["mappings", "search"]) == schema(["mappings", "search"], "expert")
+    with pytest.raises(ValueError, match="mappings"):
+        schema(["mappings"], "core")
+    with pytest.raises(ValueError, match="profile"):
+        schema(["read", "transform"])
+
+
 def test_compact_project_tools_are_typed_and_preserve_general_tools():
     standard = json.loads(dump_schema())
     configure_profile("agent")
@@ -1783,6 +1796,7 @@ def test_focused_editor_pages_large_unicode_sources_like_project_read(tmp_path, 
     (["--tools", "search"], ["--profile", "agent", "--tools", "search"]),
     (["--profile", "core", "--tools", "search"], ["--profile", "core", "--tools", "search"]),
     (["--tools", "search,transform"], ["--profile", "core", "--tools", "search,transform"]),
+    (["--tools", "mappings"], ["--profile", "expert", "--tools", "mappings"]),
     (["--profile", "expert"], ["--profile", "expert"]),
 ])
 def test_pi_wrapper_uses_one_project_profile(tmp_path, monkeypatch, options, expected):
@@ -1802,6 +1816,7 @@ def test_pi_wrapper_uses_one_project_profile(tmp_path, monkeypatch, options, exp
 @pytest.mark.parametrize("options", [
     ["--profile", "agent", "--tools", "transform"],
     ["--profile", "core", "--tools", "rewrite"],
+    ["--profile", "core", "--tools", "mappings"],
     ["--tools", "read,transform"],
     ["--tools", "unknown"],
     ["--proof", ""],

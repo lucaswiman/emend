@@ -290,7 +290,7 @@ def mcp_cmd(
     ] = None,
     tools: Annotated[
         Optional[str],
-        typer.Option("--tools", help="Comma-separated list of tool names to expose")
+        typer.Option("--tools", help="Comma-separated subset of a single profile, e.g. read,edit")
     ] = None,
 ):
     """Start an MCP (Model Context Protocol) server.
@@ -311,6 +311,7 @@ def mcp_cmd(
         emend mcp --transport sse --port 8080
         emend mcp --schema
         emend mcp --profile agent
+        emend mcp --tools read,edit
         emend mcp --tools search,transform
     """
     tools_list = [t.strip() for t in tools.split(",")] if tools is not None else None

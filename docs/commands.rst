@@ -393,7 +393,11 @@ The default ``core`` and its alias ``refactor`` offer ``search``,
 and ``grammar_and_cookbook``. Both ``expert`` and ``full`` add ``mappings``.
 Use ``--tools`` to request specific tool names. The ``agent`` profile uses
 a separate set of smaller actions, with different arguments even for shared
-names. Inspect ``--schema`` for the selected profile.
+names. Both commands infer a compatible profile for ``--tools``. For example,
+``--tools read,edit`` selects agent and ``--tools search,transform`` selects
+core. If every name is shared, ``emend tool mcp`` defaults to core and
+``emend-pi`` defaults to agent. An explicit ``--profile`` limits which tools
+can be selected. Inspect ``--schema`` for the selected profile.
 
 All profiles reject unrecognized arguments. Use JSON booleans for write
 flags. In the standard profile, ``transform`` also rejects filters for a
