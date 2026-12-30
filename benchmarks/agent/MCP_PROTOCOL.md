@@ -34,6 +34,7 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `rewrite-pilot` | `f410a29` | `4b32b26` | low → low | 916773 | 5 | All editing and migration |
 | `proof-pilot` | `f410a29` | `8a76464` | low → low | 916981 | 5 | 24 each from practice and workbook |
 | `feedback-train` | `f410a29` | `f5b81a4` | low → low | 922021 | 5 | All practice and workbook |
+| `predicate-train` | `f410a29` | `751ce73` | low → low | 923137 | 5 | All Lean training |
 
 The first comparison holds the prompts fixed while pruning the file tools and changing proof feedback. The two direct comparisons include the revised MCP, prompts, starter presentation, and automatic checks. Each control comparison keeps the revision and system prompt fixed. `--before-env raw` removes goal-directed retrieval, expanded imported search, structural rewriting and repeated-call hints. The raw policy retains literal edits, checks and compiler feedback. Input/output tasks present the same `write` action to both sides and serve as a negative control.
 
@@ -121,6 +122,9 @@ python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/8a76464
 python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/f5b81a4" \
   --split train --suites practice workbook --thinking low --seed 922021 \
   --jobs 5 --retries 2 --out "$base/feedback-train"
+python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/751ce73" \
+  --split train --languages lean --thinking low --seed 923137 \
+  --jobs 5 --retries 2 --out "$base/predicate-train"
 ```
 
 ### Building the challenge control
@@ -563,6 +567,18 @@ Run the selective checks on `0905cb3` and on the build with feedback at both set
 ### Release checks
 
 After selecting `0905cb3`, run the basic suite at low and off on that exact build to fill in its coverage. Keep all outcomes. Neither these checks nor discovery will be used to tune the prompts or select another build.
+
+### File and project checks after the completion pilot
+
+The new file prompt affects the standalone `--file` wrapper as well. Run the
+selective extension cases on `ba4e39d`, then both basic and selective on
+`2a48e82` with additional hints about identifiers. Keep these development
+checks separate from the 855-task comparisons. The project wrapper has
+its own prompt and still returns the source verbatim on a short read.
+After inspecting these runs, clarify the scope of broad literal replacements
+and preservation of final newlines. Repeat both suites at low and off on
+the updated editing interface. Retain all outcomes without retries. These
+checks do not select the proof policy or change any grading rules.
 
 ### Project discovery
 

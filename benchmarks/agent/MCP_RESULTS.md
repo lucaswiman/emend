@@ -33,6 +33,19 @@ tokens. The saving on the 120 common successes was 13.83%. The pass-rate change
 was +3.97 percentage points (0.00 to 10.10). There were no retries. Independent
 grading and exact replay agreed on all 252 sessions.
 
+The [first Lean pilot](results/mcp/proof-pilot.jsonl.gz) missed its selection
+criterion. On 24 practice proofs Luna fell from 20 to 17 solves. On the 24
+workbook proofs it went from 22 to 23. Two wins and four losses gave 42 → 40,
+a change of −4.17 points (95% family interval −18.18 to 3.92). Calls fell
+from 316 to 271 and tokens from 920,112 to 806,850, saving 12.31%
+(−11.73% to 46.79%). The 38 common successes saved 18.09%. Only five
+families contributed, so the intervals are particularly uncertain.
+
+Two infrastructure interruptions on one task superseded two whole pairs
+with 216,521 recorded tokens. Counting only first attempts gives 41 → 39.
+Independent grading checked all 96 retained outcomes and 332 rejected proofs.
+All 92 direct replays and four sessions with Pi argument checks matched.
+
 ## Eight complete comparisons
 
 Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The last five use the earlier assisted harness at low as the baseline.
@@ -370,6 +383,8 @@ The `selective` cases add nested expressions, comments, strings and similar name
 | `0905cb3` | Off | 38/38 | 74 | 92,740 | 31/38 | 84 | 104,449 |
 | `a14cad2` | Low | 38/38 | 73 | 90,925 | 34/38 | 75 | 93,263 |
 | `a14cad2` | Off | 37/38 | 79 | 98,680 | 35/38 | 84 | 104,884 |
+| `ba4e39d` | Low | — | — | — | 36/38 | 88 | 110,471 |
+| `2a48e82` | Low | 37/38 | 82 | 100,371 | 34/38 | 72 | 94,881 |
 
 At `3b1552f` all five missed edits involved a Jinja comment or a SQL string. A single structural rewrite can solve each selective task. We verified the [example patterns](../../docs/commands.rst#work-with-the-agent-profile) on the selected wheel through `agent` and `core` over stdio. For each extension we checked search, lint, preview, the exact edit, the other files and the final search and lint results. We tried shared instructions on bare names, captures and exact text. They worked in all 76 project sessions. We rejected this version because of the focused editor. Ten of its thirteen missed edits were whole-file writes that dropped the final newline. The other three changed the wrong occurrences.
 
@@ -380,6 +395,15 @@ At `b07c351` we called out declaration matches explicitly. Luna completed 150 of
 We kept **`0905cb3`**, the original instructions with the search corrections. Its selective checks are fresh runs. Luna made all 76 basic edits correctly after selection, with no calls marked as errors. On the selective checks it got 18/19 project and 18/19 focused edits right at low, and 17/19 and 14/19 at off. The variation across these runs is a reason to require tests or review before publishing an edit.
 
 At `a14cad2` a broad literal edit reported whether matches lay inside comments, literals or other text. Across all four checks the notice appeared six times, all in focused selective sessions. None used `undo` and all six ended with incorrect edits. The off run improved on selective edits, but the low run missed its minimum of 37. A basic Datalog edit at off also changed a declaration. The four checks used 387,752 tokens, 3.31% more than `3b1552f`. We removed the diagnostic. These observations do not show that the notice caused those mistakes. It appeared only after a risky edit had already been attempted.
+
+On the [later file prompt](results/mcp/selective-low-ba4e39d.jsonl) both
+misses were focused Jinja edits that changed a comment. At `2a48e82` we
+added a hint in the focused source view when structural and literal counts
+differed. All six focused Jinja sessions across both suites passed.
+Two HTML writes dropped a final newline, one in each suite. In the
+selective project check, three broad edits also changed a Jinja comment,
+a SQL string or unrelated CSS text. The CSS session reported an error.
+Keep these small, repeated checks separate from the gym estimates.
 
 ### Finding the file
 
