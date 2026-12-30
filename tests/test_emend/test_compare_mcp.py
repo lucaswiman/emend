@@ -211,3 +211,64 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
     monkeypatch.setattr(compare_mcp, "launcher", lambda: {"pi": "different"})
     with pytest.raises(SystemExit):
         compare_mcp.main()
+
+
+def test_pi_preflight_requires_the_exact_client_error_and_matching_schema():
+    from benchmarks.agent.curriculum import digest
+    from benchmarks.replay_mcp import pi_field_error
+
+    schema = {"type": "object", "properties": {"source": {"type": "string"}},
+              "required": ["source"], "additionalProperties": False}
+    text = ('Validation failed for tool "mcp__emend__write":\n'
+            '  - source: missing\n  - old: unknown field\n\nReceived arguments:\n{\n  "old": "hello"\n}')
+    event = dict(name="write", arguments={"old": "hello"}, error=True, feedback=digest(text))
+    assert pi_field_error(event, schema)
+    assert not pi_field_error(dict(event, error=False), schema)
+    assert not pi_field_error(dict(event, feedback=digest(text + "more")), schema)
+    assert not pi_field_error(event, dict(schema, additionalProperties=True))
+    assert not pi_field_error(dict(event, arguments={"source": "hello"}), schema)
+
+
+def test_client_preflight_never_skips_later_feedback_or_grading(monkeypatch):
+    from types import SimpleNamespace
+    from benchmarks.agent.curriculum import digest
+    from benchmarks import replay_mcp
+
+    recorded = dict(name="write", arguments={}, error=True, feedback=digest(
+        'Validation failed for tool "mcp__emend__write":\n  - source: missing\n\nReceived arguments:\n{}'))
+    later = dict(name="write", arguments={"source": "x"}, error=False, feedback=digest("OK"))
+    row = dict(actions=[recorded, later], verified=True, submission="x")
+    task = SimpleNamespace(language="python", id="i", suite="s", split="test", files={}, tests='{"file": "a.py"}')
+    budget = {"max_calls": 40, "attempts": 16}
+
+    class Env:
+        def __init__(self, **kwargs):
+            self._record = {"runtime": {}}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def reset(self, **kw):
+            return {"tools": [dict(name="write", inputSchema={"required": ["source"]})]}, {}
+
+        def step(self, action):
+            if action["name"] == "finish":
+                return {}, 1, True, False, {}
+            valid = bool(action["arguments"])
+            return {"error": not valid, "result": "OK" if valid else "Bad arguments."}, 0, False, False, {}
+
+        def trace(self):
+            return {"submission": digest([{"a.py": "x"}, None])}
+
+    monkeypatch.setattr(replay_mcp, "EmendEnv", Env)
+    with pytest.raises(ValueError, match="call 1"):
+        replay_mcp.play(task, row, 1, budget, {})
+    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == 1
+    with pytest.raises(ValueError, match="submission"):
+        replay_mcp.play(task, dict(row, submission="y"), 1, budget, {}, pi_client=True)
+    later["feedback"] = digest("Different")
+    with pytest.raises(ValueError, match="call 2"):
+        replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
