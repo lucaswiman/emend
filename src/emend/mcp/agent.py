@@ -67,9 +67,19 @@ def _lookup_scope(target, path="."):
         source_files([target])
 
 
+def _is_symbol_query(query):
+    # A bare name must obey the same grammar as the part after a file selector.
+    # This also distinguishes Rust paths like crate::run from file.rs::run.
+    try:
+        parse_extended_selector("**::" + query)
+    except ValueError:
+        return False
+    return True
+
+
 def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] = "auto",
            path: Nonempty = ".") -> str:
-    """Find a name, inspect file.py::name, outline a path or match old($X). Use mode=code for literal code."""
+    """Find a name, inspect file.py::name, outline a path or match code like old($X). Use mode=code for uses of a bare name."""
     from emend.cli_base import detect_query_shape
 
     if mode == "auto" and (Path(query).exists() or is_source_file(query) and "::" not in query):
@@ -85,9 +95,13 @@ def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] =
     shape = detect_query_shape(query, path if is_source_file(path) else None)
     if mode == "symbol" and shape.is_pattern_mode:
         raise ToolError("Use mode=code for a pattern or give one symbol name.")
-    if mode == "code" or (mode == "auto" and shape.is_pattern_mode):
-        target, sep, expr = query.partition("::")
-        if sep and (is_source_file(target) or Path(target).is_file()):
+    target, sep, expr = query.partition("::")
+    scoped = sep and (is_source_file(target) or Path(target).exists() or target == "**")
+    if mode == "auto" and not shape.is_line_selector:
+        if shape.is_pattern_mode or not (scoped or _is_symbol_query(query)):
+            mode = "code"
+    if mode == "code":
+        if scoped:
             _check_scope(target, path)
             path, query = target, expr
     else:

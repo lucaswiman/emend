@@ -28,8 +28,9 @@ class EmendServer(MCPServer):
     def action(self, *, read_only: bool = False):
         """Register a text-only action with a closed argument schema."""
         def register(fn):
-            self.add_tool(fn, structured_output=False, annotations=ToolAnnotations(readOnlyHint=read_only))
-            tool = self._tool_manager.get_tool(fn.__name__)
+            tool = self._tool_manager.add_tool(
+                fn, structured_output=False, annotations=ToolAnnotations(read_only_hint=read_only)
+            )
             tool.parameters["additionalProperties"] = False
             return fn
         return register

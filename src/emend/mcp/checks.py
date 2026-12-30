@@ -25,7 +25,7 @@ def collect_checks(paths, *, config=None, rule=None, kind=None, mode=None, fix=F
     base = os.path.commonpath([f.resolve().parent for f in resolved]) if resolved else Path.cwd()
     project = find_project_root(base, markers=(str(DEFAULT_RULES_PATH),))
     if config is None:
-        config = project / DEFAULT_RULES_PATH
+        config = str(project / DEFAULT_RULES_PATH)
     return run_checks(
         [str(f) for f in resolved], config=config, rule_name=rule, kind=kind, mode=mode, fix=fix,
         language=language, project_path=str(project), strict=strict,

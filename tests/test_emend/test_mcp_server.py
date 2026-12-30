@@ -103,7 +103,9 @@ def test_compact_project_tools_are_typed_and_preserve_general_tools():
     configure_profile("agent")
     schema = {t["name"]: t["inputSchema"] for t in json.loads(dump_schema("agent"))["tools"]}
     assert set(schema) == {"search", "read", "references", "rewrite", "edit", "set_component", "rename", "check"}
-    assert schema == {t.name: t.input_schema for t in asyncio.run(mcp_app.list_tools())}
+    published = asyncio.run(mcp_app.list_tools())
+    assert schema == {t.name: t.input_schema for t in published}
+    assert {t.name for t in published if t.annotations.read_only_hint} == {"read", "search", "references", "check"}
     assert sum(len(s["properties"]) for s in schema.values()) <= 24
     assert all(s["additionalProperties"] is False for s in schema.values())
     assert set(schema["rewrite"]["required"]) == {"path", "pattern", "replacement"}
@@ -1443,6 +1445,37 @@ def test_agent_search_returns_usable_relative_paths_and_infers_structural_patter
                         ("lib/a.py::old($X)", "auto")]:
         with pytest.raises(ToolError, match="path"):
             search(query, mode=mode, path="b.py")
+
+
+@pytest.mark.parametrize("file, source, expression", [
+    ("a.py", "greet(2)", "greet(2)"),
+    ("a.tsx", "let x = greet(2);", "greet(2)"),
+    ("a.rs", "fn f() { crate::greet(2); }", "crate::greet"),
+    ("a.lean", "def y := greet 2", "greet 2"),
+    ("a.html", "<main><b>Hello</b></main>", "<b>Hello</b>"),
+    ("a.jinja", "Hello {{ user }}", "{{ user }}"),
+    ("a.css", "main { color: red; }", "color: red;"),
+    ("a.sql", "SELECT name FROM users;", "SELECT name FROM users;"),
+    ("a.dl", "old(1).", "old(1)."),
+])
+def test_agent_auto_recognizes_literal_expressions(tmp_path, monkeypatch, file, source, expression):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / file).write_text(source + "\n")
+    search = _agent_tools()["search"]
+    location = search(expression, mode="code", path=file)
+    assert location.startswith(file + ":1 ")
+    assert search(expression, path=file) == search(expression) == location
+
+
+def test_named_literals_in_agent_search_and_rewrite(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    file = tmp_path / "a.py"
+    file.write_text('emit("hello", 42, x)\nemit("hello", 0x2a, y)\nemit("other", 42, z)\n')
+    tools = _agent_tools()
+    pattern = 'emit("hello", 42, $X)'
+    assert tools["search"](pattern).count("emit(") == 2
+    assert "2 replacement" in tools["rewrite"](".", pattern, "record($X)", apply=True)
+    assert file.read_text() == 'record(x)\nrecord(y)\nemit("other", 42, z)\n'
 
 
 def test_agent_uses_paths_only_for_locations_and_keeps_code_verbatim(tmp_path, monkeypatch):

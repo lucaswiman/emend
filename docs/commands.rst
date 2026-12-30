@@ -402,7 +402,8 @@ Work with the agent profile
   suggested character offset. Newlines are normalized on read.
 * ``search(query, path=".")`` accepts a name, selector, file, directory
   or pattern. A name search returns selectors suitable for subsequent actions.
-  Use ``mode="code"`` to match literal code that looks like a name.
+  Both ``old(2)`` and ``old($X)`` match code. Use ``mode="code"`` for a bare
+  identifier if you want occurrences instead of definitions.
 * ``references(selector)`` lists resolved uses of one symbol. Dynamic calls
   can be missed. Lean references need current compiler indexes.
 * ``check(path=".", rule="")`` reports violations of project rules.
