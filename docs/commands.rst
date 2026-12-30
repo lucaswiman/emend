@@ -443,6 +443,40 @@ Use a single parsed expression for a Jinja rewrite. A pattern combining
 literal HTML with an embedded expression is rejected if the grammar would
 discard the markup.
 
+To narrow a change, try the pattern with ``search(mode="code", ...)``
+first. For example, matching a Datalog fact including the final dot
+leaves declarations and calls inside rules alone. Use the same path and
+pattern for the ``rewrite`` preview.
+
+.. list-table:: Examples for the agent's ``rewrite`` action
+   :header-rows: 1
+   :widths: 36 30 34
+
+   * - Target
+     - Pattern
+     - Replacement
+   * - Python, TypeScript, JavaScript or Rust calls
+     - ``old($X)``
+     - ``modern($X, 1)``
+   * - Lean applications
+     - ``inc $X``
+     - ``step $X``
+   * - SQL calls
+     - ``lower($X)``
+     - ``upper($X)``
+   * - HTML paragraphs without attributes, including nested markup
+     - ``<p>$...X</p>``
+     - ``<strong>$...X</strong>``
+   * - CSS class selectors
+     - ``.old``
+     - ``.fresh``
+   * - Jinja identifiers outside comments
+     - ``old``
+     - ``modern``
+   * - Datalog facts
+     - ``old($X).``
+     - ``current($X).``
+
 All four editing actions return a preview by default. Repeat with
 ``apply=true`` to save. Previews of large changes can be truncated.
 Narrow the path to inspect the full diff before saving. A multi-file
