@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field, StrictInt
+
+PageOffset = Annotated[StrictInt, Field(ge=0)]
 
 
 def source_files(paths, *, language=None, strict=True):

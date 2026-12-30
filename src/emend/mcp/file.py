@@ -7,8 +7,8 @@ from typing import Callable
 from pydantic import StrictBool
 
 from emend.edit_session import EditSession, encode_like, literal_edit, publish_verified_source
-from emend.file_context import file_view
-from emend.mcp.dispatch import EmendServer
+from emend.file_context import read_page
+from emend.mcp.dispatch import EmendServer, PageOffset
 from emend.transform import replace_pattern
 
 
@@ -38,9 +38,9 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True,
         return app
 
     @app.action(read_only=True)
-    def read() -> str:
-        """Fetch missing source or refresh after editing."""
-        return file_view(path, path.read_text(), assist=assist)
+    def read(offset: PageOffset = 0) -> str:
+        """Fetch missing source. Continue at the offset shown on long files."""
+        return read_page(path, offset, assist=assist)
 
     @app.action()
     def edit(old: str, new: str, all_matches: StrictBool = False) -> str:

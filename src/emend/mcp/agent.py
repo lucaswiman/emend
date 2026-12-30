@@ -5,21 +5,21 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import Field, StrictBool, StrictInt
+from pydantic import Field, StrictBool
 
 from emend import emend_core
 from emend.component_selector import parse_extended_selector
 from emend.edit_session import _generate_diff, encode_like, literal_edit, publish_verified_source
+from emend.file_context import read_page
 from emend.language_registry import is_source_file
 from emend.mcp.analyze import reference_rows
 from emend.mcp.checks import collect_checks
-from emend.mcp.dispatch import EmendServer, source_files
+from emend.mcp.dispatch import EmendServer, PageOffset, source_files
 from emend.mcp.edit import modify, preview, replace
 from emend.mcp.find import code_matches, display_path, search as find
 from emend.transform import get_symbol_source, rename_symbol
 
 Nonempty = Annotated[str, Field(min_length=1)]
-PAGE_SIZE = 3600
 
 
 def _bounded(fn):
@@ -43,17 +43,9 @@ def _source(path: str) -> Path:
     return file
 
 
-def read(path: Nonempty, offset: Annotated[StrictInt, Field(ge=0)] = 0) -> str:
+def read(path: Nonempty, offset: PageOffset = 0) -> str:
     """Read source verbatim. Use the character offset shown to fetch the next page."""
-    file = _source(path)
-    with file.open(encoding="utf-8") as stream:
-        if offset:
-            if offset > file.stat().st_size or len(stream.read(offset)) < offset:
-                raise ToolError("Offset past end of file.")
-        page = stream.read(PAGE_SIZE + 1)
-    if len(page) <= PAGE_SIZE:
-        return page
-    return page[:PAGE_SIZE] + f"\n… more source, call read with offset={offset + PAGE_SIZE} …"
+    return read_page(_source(path), offset)
 
 
 def _check_scope(target, path):

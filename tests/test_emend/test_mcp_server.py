@@ -1649,3 +1649,31 @@ def test_mcp_graph_scopes_transitive_edges_to_the_selected_language(tmp_path, mo
     assert edges("callees", 2) == expected[:2]
     assert edges("callers", 2) == expected[::-1][:2]
     assert edges("both") == expected[::-1]
+
+
+def test_focused_editor_pages_large_unicode_sources_like_project_read(tmp_path, monkeypatch):
+    from emend.mcp.file import file_server
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "source.py"
+    source = 'print("🌼")\n' * 820
+    path.write_bytes(source.replace("\n", "\r\n").encode())
+    app = file_server(path, lambda: "ok")
+    read = app._tool_manager.get_tool("read").fn
+    project = _agent_tools()["read"]
+    chunk = ""
+    while len(chunk) < len(source):
+        page = read(offset=len(chunk))
+        assert page == project(path.name, offset=len(chunk))
+        assert 0 < len(page) <= 4096
+        if len(chunk) + len(page) < len(source) or "\n… more source" in page:
+            page, marker = page.rsplit("\n", 1)
+            assert f"offset={len(chunk) + len(page)}" in marker
+        chunk += page
+    assert chunk == source
+    for offset in (len(source) + 1, 10**20):
+        with pytest.raises(ValueError, match="Offset"):
+            read(offset=offset)
+    for offset in (-1, False):
+        with pytest.raises(ToolError):
+            asyncio.run(app.call_tool("read", {"offset": offset}))
