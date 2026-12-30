@@ -2,6 +2,30 @@
 
 See the [comparison protocol](MCP_PROTOCOL.md) for the frozen revisions, reasoning levels, sampling, budgets, checks and commands. The [original gym study](RESULTS.md) covers the individual topology curricula and deterministic controls.
 
+## Replication with the proof stop hook
+
+These comparisons use a fresh baseline on `3211595` and the revised harness on `3b1552f`. The latter stops Pi when the verifier accepts the proof or rejects the last proposal. File tasks still allow further edits. Only project search changed between these gym runs and the selected `0905cb3` runtime. The two replication runs reuse the curriculum, with independent sessions for each arm of each run.
+
+### Original low versus revised off
+
+In [`final-off`](results/mcp/final-off.jsonl.gz), **Luna lost 14 solves**. It gained 11 and lost 25, for a change of −1.64 percentage points (95% family interval −3.73 to −0.21). The overall saving of 10.50% has an interval of −8.87% to 25.17%. Restricting attention to the 797 common successes would make the saving look much larger at 36.12% (28.15% to 42.75%). The provider reported `none` for all 3,065 revised turns, with zero reasoning tokens.
+
+| Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
+|---|---:|---:|---:|---:|---:|
+| All | 855 | 822 → 808 | 8,013,405 → 7,172,294 | 10.50% | 36.12% |
+| Lean | 321 | 291 → 287 | 6,500,983 → 5,690,551 | 12.47% | 34.53% |
+| Python | 174 | 173 → 169 | 462,670 → 404,123 | 12.65% | 40.95% |
+| Rust | 180 | 179 → 175 | 525,669 → 729,346 | −38.75% | 39.03% |
+| TypeScript | 180 | 179 → 177 | 524,083 → 348,274 | 33.55% | 35.68% |
+| Test split | 194 | 170 → 158 | 4,579,492 → 4,744,428 | −3.60% | 28.54% |
+| Programming | 534 | 531 → 521 | 1,512,422 → 1,481,743 | 2.03% | 38.46% |
+| File edits | 174 | 171 → 161 | 539,377 → 935,106 | −73.37% | 26.33% |
+| Complete programs | 360 | 360 → 360 | 973,045 → 546,637 | 43.82% | 43.82% |
+
+The 111 SDK migrations account for all 13 revised programming misses. They went from 109 to 98 verified. The other 63 file edits went from 62 to 63. Both sides solved all 360 complete programs. Across the 32 original test theorems each side solved 12, including zero and two hard project checkpoints respectively.
+
+Two Rust tasks reached the 40-call cap. On `descending` Luna swapped the size and index, then kept wrapping earlier edits in new arithmetic. On `retries` it missed the initial attempt and cycled through several versions. The two runs used 403,080 tokens in total. The Pi protocol already counted these as failures. We also ran both final submissions through the grader separately. Both compiled and failed the first public case. The [migration control](#a-deterministic-check-of-the-migration-failures) succeeded on both.
+
 ## First complete comparison
 
 With prompts and low reasoning held fixed, changing the tools and proof feedback alone saved **12.27%** of provider tokens across 855 tasks. Luna solved nine tasks it previously missed and missed twelve it previously solved. The 95% family bootstrap interval for savings was −3.78% to 26.19%. The pass-rate difference was −0.35 percentage points with an interval of −1.38 to +0.62 points. Both intervals include zero.
@@ -95,7 +119,7 @@ On the 32 original test theorems from Topology by Example, solves rose from nine
 
 The starting states were identical on all 855 tasks between `3b1552f` and `0905cb3`. The [reset check](MCP_PROTOCOL.md#isolate-the-reasoning-setting) produced the same `initial.jsonl` SHA-256 on each build, `c97284810068652cdf6832f97b11f49980645a9e75b3ec6dda70b4fed04a71f5`.
 
-Within `0905cb3` the [active control check](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning) found identical observations on all 360 complete programs. The assisted policy gained `goals` on the 321 Lean tasks and `rewrite` on the 174 file edits. It also saw repeated-call hints on 112 files, including all 111 SDK migrations. The digest of `observations.jsonl` was `c782eb151d5a6ee446f3cac5b8c69a66c128daf23e12d03e7fca8c1d7c001858`.
+Within `0905cb3` the [active control check](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning) found identical observations on all 360 complete programs. The assisted policy gained `goals` on the 321 Lean tasks and `rewrite` on the 174 file edits. It also saw repeated-call hints on 112 files, including all 111 SDK migrations. These counts also held on `06766bf`. All 855 Pi system prompts agreed between these two builds. The standalone gym instructions changed to explain `finish`. The `observations.jsonl` hashes were `c782eb151d5a6ee446f3cac5b8c69a66c128daf23e12d03e7fca8c1d7c001858` on `0905cb3` and `4d4217a47de956f84051bd392f5858d21b967112c369ab584ac4ef0f0a542476` on `06766bf`.
 
 On `0905cb3` the [fixture checks](REPRODUCE.md) covered all 855 tasks. They establish that each task has at least one accepted submission.
 
