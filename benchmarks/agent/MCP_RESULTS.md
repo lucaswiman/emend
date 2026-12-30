@@ -154,6 +154,10 @@ The termination pilot used a separate sample of 12 training tasks at reasoning o
 
 ## File and project editing
 
+The offline [migration test](../../tests/test_emend/test_mcp_migrations.py) uses the same selective examples as the agent probes below. Run `make test-mcp` to repeat it without a provider. Each extension appears five times in a multilingual project, with LF, CRLF, CR, mixed endings and no final newline. The tests run real stdio clients for the `agent` and `core` profiles.
+
+On `0905cb3` the checker and directory search missed both Rust calls following a comment in the CR-only file. On `05c94c1` both profiles found all 190 intended matches across 95 files, using directory and glob scopes. Previews preserved the originals. Applying each rewrite produced the exact expected bytes, including the original line endings. A second application changed nothing. The unified `core` migration also produced those files in one pass. These are deterministic checks of the tools.
+
 For each bundled extension we asked Luna to make a small two-site edit in a new project, once through the default project tools and once through `--file`. The independent check requires a successful run, the exact expected file contents, no other files and a successful Tree-sitter parse. All 19 extensions have tests for structural search, rewrite, literal edits, undo and lint checks. These probes cover editing behavior. They do not measure semantic correctness in every dialect.
 
 | Revision | Thinking | Project | File | Combined tokens |
@@ -226,5 +230,7 @@ The six program fixtures matched the expected bytes and ran successfully, includ
 We [repeated all seven checks on the frozen runtime](results/mcp/projects-3b1552f.jsonl) at reasoning off. The six programs again matched exactly and ran successfully. The Lean session made four metered requests and ended on the accepted proof. The separate compiler confirmed the same three standard axioms. Combined usage was 39,257 tokens across 31 calls, with zero calls marked as errors. The proof illustrates the ability to stop as soon as the verifier succeeds. It had the full budget of 40 calls and 16 proof attempts.
 
 On [the selected build](results/mcp/projects-0905cb3.jsonl) the same seven tasks passed with reasoning off. Luna made 32 calls, none marked as errors, and used 39,675 tokens. Offline replay reproduced all three sets of project checks, including exact file contents, program execution and independent proof verification. The SHA-256 of the selected archive is `5775dfea62e5612c5b5ec399956e31b75df64cafb3eaf9ca5fa998792842f9ca`.
+
+We also [ran those 32 actions against the reviewed runtime](MCP_PROTOCOL.md#compare-the-project-fixes-with-the-sampled-version) at `05c94c1`. All seven checks passed with the same resulting files, error flags and proof. This uses recorded actions and adds no model samples.
 
 For the [Pi quickstart](README.md#one-agent-with-pi), we also ran the proof wrapper directly on `TopologyByExample.MapFibres.finite_of_injective` with the existing proof masked at `0905cb3`. With reasoning off Luna submitted seven proposals in 11 calls and used 14,277 tokens. Independent compilation of the full module with the accepted answer gave only the three standard axioms. The original source digest stayed unchanged. This is a separate demonstration on a practice theorem, excluded from all study scores.
