@@ -68,7 +68,7 @@ class EmendEnv:
         self._next = 0
         self._epoch = None
         self._stack = None
-        self._record = {}
+        self._record: dict = {}
         self._arm = arm
         self._budget = dict(max_calls=max_calls, attempts=attempts)
         self._release = release()
@@ -129,7 +129,7 @@ class EmendEnv:
             self._server = self._process.enter_context(
                 session(self._path, task, self._arm, self._index, self._budget))
             self._names = {spec["name"] for spec in self._server.tools}
-            prompt = system(task, self._budget) + "\nCall finish when done. A verified proof ends the episode."
+            prompt = system(task, self._budget, gym=True)
             obs = {"system": prompt, "prompt": task_prompt(task, self._arm), "tools": [*self._server.tools, FINISH],
                    "remaining": self._remaining()}
             self._record = {"format": FORMAT, "release": self._release, "runtime": runtime(task),

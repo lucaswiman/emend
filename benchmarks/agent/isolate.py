@@ -117,8 +117,11 @@ def offline(directory, language, *, writable=False, mathlib_only=False):
         mounts.append((root, None))
         bins.append(str(Path(root) / "bin"))
     elif language == "typescript":
+        compiler = shutil.which("tsc")
+        if not compiler or not shutil.which("node"):
+            raise ValueError("TypeScript tasks require node and tsc on PATH")
         node = Path(subprocess.check_output(["node", "-p", "process.execPath"], text=True).strip())
-        tsc = Path(shutil.which("tsc")).resolve()
+        tsc = Path(compiler).resolve()
         mounts.extend([(node, "/js/node"), (tsc.parents[1], "/typescript")])
         bins.extend(["/js", "/typescript/bin"])
     return compiler_box(directory, writable=writable, lean=lean, mounts=mounts, bins=bins)

@@ -21,6 +21,14 @@ def test_lake_targets_are_the_union_of_workbook_imports():
                             for line in header(book).splitlines() if line.startswith("import ")}
 
 
+def test_missing_typescript_compiler_names_the_required_command(tmp_path, monkeypatch):
+    from benchmarks.agent.isolate import offline
+
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(ValueError, match="tsc"):
+        offline(tmp_path, "typescript")
+
+
 def test_lean_paths_hide_project_and_reject_checkout_mounts(tmp_path, monkeypatch):
     import os
     from benchmarks.agent.isolate import _lean_paths
@@ -309,6 +317,8 @@ def test_env_rollouts_are_reproducible_and_do_not_carry_edits(simulated):
         obs, info = env.reset()
         assert "answer" not in str(obs) and "solution" not in obs and "public.json" not in str(obs)
         assert {tool["name"] for tool in obs["tools"]} == {"read", "write", "finish"}
+        assert "Call finish" in obs["system"] and "one sentence" not in obs["system"]
+        assert "proof" not in obs["system"]
         action = {"name": "mcp__emend__write", "arguments": {"source": "answer"}}
         new, r, done, cut, _ = env.step(action)
         assert (r, done, cut) == (0, False, False) and new["result"] == "answer"
@@ -337,7 +347,9 @@ def test_malformed_action_costs_a_call_and_lean_stops_on_limits(simulated):
     from benchmarks.agent.rl import EmendEnv, replay
     proof = {"name": "prove", "arguments": {"proof": "by rfl"}}
     with EmendEnv(language="lean", suite="workbook", attempts=1, max_calls=2) as env:
-        env.reset()
+        start, _ = env.reset()
+        assert "verified proof ends" in start["system"] and "one sentence" not in start["system"]
+        assert "2 tool calls" in start["system"]
         obs, reward, terminated, truncated, _ = env.step({"name": "run_shell"})
         assert obs["error"] and not reward and not terminated and not truncated
         assert env.step(proof)[1:4] == (1.0, True, False)
@@ -502,7 +514,7 @@ def test_direct_submission_prompt_matches_the_public_checker():
     assert "The starter is below" in system(program, LONG, presentation="inline")
 
 
-def test_brief_proof_prompt_shares_limits_with_pi_and_preserves_the_historical_study():
+def test_default_proof_prompt_keeps_the_guidance_and_replays_the_brief_pilot():
     from benchmarks.agent.curriculum import select
     from benchmarks.agent.run import LONG, system
     from emend.pi_lean import proof_instructions
@@ -511,13 +523,14 @@ def test_brief_proof_prompt_shares_limits_with_pi_and_preserves_the_historical_s
     original = system(example, LONG, presentation="direct")
     prompt = system(example, LONG, presentation="brief")
     assert "If a direct proof is apparent" in original
-    assert prompt == proof_instructions(LONG["max_calls"], LONG["attempts"])
+    assert system(example, LONG) == original
+    assert "Inspect goals first" in proof_instructions(40, 16)
     assert len(prompt) < len(original)
     for phrase in ("40 tool calls", "16 proof submissions", "prove", "VERIFIED", "sorry", "native_decide"):
         assert phrase in prompt
     custom = proof_instructions(11, 3, "Use only exact.")
     assert custom.startswith("Use only exact.")
-    assert "11 tool calls" in custom and "3 proof submissions" in custom and "lookup" not in custom
+    assert "11 calls" in custom and "3 submissions" in custom and "lookup" not in custom
     for suite, split in [("rlvr", "train"), ("routes", "test")]:
         task = select(suite=suite, split=split)[0]
         assert system(task, LONG, presentation="brief") == system(task, LONG, presentation="direct")

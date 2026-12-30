@@ -122,7 +122,7 @@ def blocks(directory=RESULTS):
 
 def summary(rows):
     lean = rows[0]["language"] == "lean"
-    result = {"completion": paired(rows)}
+    result: dict = {"completion": paired(rows)}
     tokens = {arm: {r["task"]: r["output"] for r in rows if r["verified"] and r["arm"] == arm}
               for arm in ("raw", "emend")}
     both = tokens["raw"].keys() & tokens["emend"].keys()

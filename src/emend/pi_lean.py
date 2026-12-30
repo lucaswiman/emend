@@ -16,16 +16,18 @@ from emend.pi_sandbox import compiler_box, connection, python_command
 from emend.project_config import LAKEFILES
 
 
-PROOF_PROMPT = """Try a short direct proof first if clear. For missing context use goals if available.
-Use lookup for 1–3 name fragments and signatures for exact names.
-Repair the first error. If stuck, switch tactics or prove a smaller fact.
-Use ordinary Lean. No sorry, admit, native_decide, commands, IO or new axioms."""
+PROOF_PROMPT = """Fill the selected proof using the available Lean tools.
+Inspect goals first. Prefer imported results to re-proving them. Use lookup to
+search imports by fragments of theorem names and constants in their types.
+Use have to establish intermediate typeclass instances.
+Check implicit arguments. Correct errors using the compiler feedback.
+Use ordinary proof terms only. No sorry, admit, native_decide, commands, IO or new axioms."""
 
 
 def proof_instructions(max_calls: int, attempts: int, prompt: str | None = None) -> str:
     return (prompt or PROOF_PROMPT) + (
-        "\nUse prove with the entire proof starting with by. Stop on VERIFIED."
-        f"\nYou have {max_calls} tool calls including up to {attempts} proof submissions.")
+        "\nUse prove with the entire proof beginning with by. Stop on VERIFIED. "
+        f"Budget is {max_calls} calls including up to {attempts} submissions.")
 
 
 @dataclass(frozen=True)

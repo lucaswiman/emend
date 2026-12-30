@@ -72,7 +72,14 @@ Keep signatures unchanged. Edits run two public tests. Consider edge cases."""
 STDIO = """Submit the entire program with write. Follow the I/O format exactly.
 Use only the standard library. Check edge cases. If either public test fails, send
 the full corrected program with write."""
-PRESENTATION = "brief"
+# Retained to verify the two training archives that used the short prompt.
+BRIEF = """Try a short direct proof first if clear. For missing context use goals if available.
+Use lookup for 1–3 name fragments and signatures for exact names.
+Repair the first error. If stuck, switch tactics or prove a smaller fact.
+Use ordinary Lean. No sorry, admit, native_decide, commands, IO or new axioms.
+Use prove with the entire proof starting with by. Stop on VERIFIED.
+You have {max_calls} tool calls including up to {attempts} proof submissions."""
+PRESENTATION = "direct"
 
 
 def sha(data):
@@ -125,19 +132,22 @@ def task_prompt(task, arm):
     return with_source(task.prompt, Path(target), task.files[target], assist=arm == "emend")
 
 
-def system(task, budget, *, presentation=PRESENTATION):
+def system(task, budget, *, presentation=PRESENTATION, gym=False):
+    ending = ("A verified proof ends the episode. Calling finish early scores zero."
+              if task.language == "lean" else "Call finish when ready to grade your file.")
     if presentation == "brief":
         if task.mathlib_only:
-            from emend.pi_lean import proof_instructions
-
-            return proof_instructions(budget["max_calls"], budget["attempts"])
+            return BRIEF.format(**budget) + ("\n" + ending if gym else "")
         presentation = "direct"
+    base = BASE
+    if gym:
+        base = "You have {max_calls} tool calls. Read feedback and correct failed submissions. " + ending
     if task.language != "lean":
         code, stdio = {"read": (READ_FIRST, READ_STDIO),
                        "inline": (INLINE_CODE, INLINE_STDIO),
                        "direct": (CODE, STDIO)}[presentation]
         language = stdio if json.loads(task.files["public.json"]).get("kind") == "stdio" else code
-        return (BASE + "\n" + language).format(**budget)
+        return (base + "\n" + language).format(**budget)
     language = LEAN
     if task.suite in ("routes", "transfers"):
         language += ROUTES
@@ -151,7 +161,7 @@ If a direct proof is apparent, try it now. Otherwise inspect goals if available.
 Use lookup for two short fragments together, e.g. "IsCompact image".
 Search by names of mathematical concepts. If a name is unknown, look it up
 before guessing a new spelling. When stuck prove a smaller intermediate fact."""
-    return (BASE + "\n" + language).format(**budget)
+    return (base + "\n" + language).format(**budget)
 
 
 def episode(task, arm, out, index, model, thinking, budget):
@@ -161,12 +171,14 @@ def episode(task, arm, out, index, model, thinking, budget):
     trial.mkdir(mode=0o700)
     prompt = system(task, budget)
     request = task_prompt(task, arm)
-    result = {"task": task.name, "arm": arm, "family": task.family, "split": task.split,
-              "language": task.language, "budget": budget, "model": model, "thinking": thinking,
-              "started": datetime.now(timezone.utc).isoformat(), "start": sha(task.files),
-              "system": prompt, "presentation": PRESENTATION,
-              "task_hash": sha([task.prompt, task.tests]), "prompt_hash": sha(request),
-              "status": "error", "verified": False}
+    result: dict = {
+        "task": task.name, "arm": arm, "family": task.family, "split": task.split,
+        "language": task.language, "budget": budget, "model": model, "thinking": thinking,
+        "started": datetime.now(timezone.utc).isoformat(), "start": sha(task.files),
+        "system": prompt, "presentation": PRESENTATION,
+        "task_hash": sha([task.prompt, task.tests]), "prompt_hash": sha(request),
+        "status": "error", "verified": False,
+    }
     try:
         with tempfile.TemporaryDirectory(prefix="emend-trial-") as tmp:
             workspace = Path(tmp) / "trial"

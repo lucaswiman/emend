@@ -206,11 +206,11 @@ def checkpoints(tbe):
             statement = "\n".join(lines[start:middle + 1]).removesuffix(" by")
             statement = statement.replace("theorem " + name, "theorem trial", 1)
             proof = "by\n" + "\n".join(lines[middle + 1:end + 1]).rstrip()
-            rows.append(dict(id=name, family=module, start=start, statement=statement, proof=proof,
-                             context="\n".join(lines[i] for i in context)))
-    for row in rows:
-        context = row.pop("context")
-        yield dict(row, header="\n".join(sorted(imports)) + "\n\n" + context + "\n\n")
+            row = dict(id=name, family=module, start=start, statement=statement, proof=proof)
+            rows.append((row, "\n".join(lines[i] for i in context)))
+    header = "\n".join(sorted(imports)) + "\n\n"
+    for row, preamble in rows:
+        yield dict(row, header=header + preamble + "\n\n")
 
 
 # For independent practice use map fibres and embedding lemmas. Reserve the
