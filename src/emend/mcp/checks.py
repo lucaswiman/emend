@@ -4,42 +4,41 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from typing import Annotated
 
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from emend.mcp.dispatch import mcp_app, source_files
 
 
 def collect_checks(paths, *, config=None, rule=None, kind=None, mode=None, fix=False,
-                   language=None, strict=False):
+                   language=None):
     """Resolve the source scope once and return typed violations to both frontends."""
     from emend.checks import run_checks
     from emend.checks.rules_config import DEFAULT_RULES_PATH
     from emend.project_config import find_project_root
 
-    resolved = source_files(paths, language=language, strict=strict)
+    resolved = source_files(paths, language=language)
     # Rule globs are relative to the checkout, independent of how narrowly
     # this invocation selects files within it.
-    base = os.path.commonpath([f.resolve().parent for f in resolved]) if resolved else Path.cwd()
+    base = os.path.commonpath([f.resolve().parent for f in resolved])
     project = find_project_root(base, markers=(str(DEFAULT_RULES_PATH),))
     if config is None:
         config = str(project / DEFAULT_RULES_PATH)
     return run_checks(
         [str(f) for f in resolved], config=config, rule_name=rule, kind=kind, mode=mode, fix=fix,
-        language=language, project_path=str(project), strict=strict,
+        language=language, project_path=str(project), strict=True,
     )
 
 
-@mcp_app.tool()
+@mcp_app.action(structured_output=True)
 def check(
     paths: Annotated[list[str] | None, Field(description="File or directory scope(s) to check.")] = None,
     config: Annotated[str | None, Field(description="Rules config path. Defaults to .emend/rules.yaml.")] = None,
     rule: Annotated[str | None, Field(description="Run only one named rule.")] = None,
     kind: Annotated[str | None, Field(description="Restrict to one rule kind: match, flow, deadcode, type.")] = None,
     mode: Annotated[str | None, Field(description="Engine mode: 'lint' (pattern/flow/deadcode), 'policy' (structural/type/datalog/custom/sequence), or None for all.")] = None,
-    fix: Annotated[bool, Field(description="Apply auto-fixes for match rules when available.")] = False,
+    fix: Annotated[StrictBool, Field(description="Apply auto-fixes for match rules when available.")] = False,
     language: Annotated[str | None, Field(description="Restrict source language; omitted searches all supported languages.")] = None,
 ) -> str:
     """Run unified project rules from ``rules.yaml``.

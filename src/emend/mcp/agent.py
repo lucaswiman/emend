@@ -143,7 +143,7 @@ def references(selector: Nonempty, kind: Literal["all", "reads", "writes", "call
 
 def check(path: Nonempty = ".", rule: str = "") -> str:
     """Check project rules without fixing. Optionally select one rule."""
-    rows = collect_checks([path], rule=rule or None, strict=True)
+    rows = collect_checks([path], rule=rule or None)
     counts = Counter(
         f"{display_path(r.file_path)}:{r.line}:{r.col} {r.severity} {r.rule_name} {r.message}"
         for r in rows

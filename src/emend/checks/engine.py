@@ -178,6 +178,11 @@ def run_checks(
             f"Unknown mode {mode!r}; expected one of None, 'lint', 'policy', 'all'"
         )
 
+    if strict and kind is not None:
+        allowed = {"lint": LINT_KINDS, "policy": POLICY_KINDS}.get(mode, LINT_KINDS | POLICY_KINDS)
+        if kind not in allowed:
+            raise ValueError(f"Unknown check kind {kind!r}. Available kinds: {', '.join(sorted(allowed))}")
+
     normalized: list[CheckViolation] = []
     lint_checks: list[CheckViolation] = []
     compiled = load_compiled_rules(config)
@@ -195,36 +200,25 @@ def run_checks(
     if run_lint_engine and (kind is None or kind in LINT_KINDS):
         lint_rules, _macros, deadcode_config = load_rules(compiled=compiled)
         duplicate_code_config = load_duplicate_code_config(compiled=compiled)
-        selected_lint_rules = lint_rules
-        if rule_name is not None:
-            selected_lint_rules = [rule for rule in lint_rules if rule.name == rule_name]
-        if kind is not None and kind not in ("deadcode", "duplicate-code"):
-            selected_lint_rules = [rule for rule in selected_lint_rules if _lint_kind(rule) == kind]
-
-        run_duplicates = (
-            duplicate_code_config is not None
-            and (kind is None or kind == "duplicate-code")
-            and (rule_name is None or rule_name == duplicate_code_config.rule_name)
-        )
-        if not run_duplicates:
+        # Project checks have no pattern rule. In particular an absent
+        # duplicate-code section must not enable unrelated pattern fixes.
+        selected_lint_rules = [
+            rule for rule in lint_rules
+            if (rule_name is None or rule.name == rule_name)
+            and (kind is None or _lint_kind(rule) == kind)
+        ]
+        if kind not in (None, "deadcode"):
+            deadcode_config = None
+        if kind not in (None, "duplicate-code") or (
+            duplicate_code_config is not None and rule_name not in (None, duplicate_code_config.rule_name)
+        ):
             duplicate_code_config = None
-
-        lint_rule_filter = None
-        if rule_name is not None:
-            # Always pass an explicit filter, including for an unknown name.
-            # Otherwise run_lint sees ``None`` and may execute configured
-            # project-wide checks such as deadcode as a side effect.
-            lint_rule_filter = rule_name
-        elif kind == "deadcode":
-            lint_rule_filter = "deadcode"
-        elif kind == "duplicate-code" and duplicate_code_config is not None:
-            lint_rule_filter = duplicate_code_config.rule_name
         lint_violations = run_lint(
             selected_lint_rules,
             paths,
             fix=fix,
-            rule_filter=lint_rule_filter,
-            deadcode_config=deadcode_config if kind in (None, "deadcode") else None,
+            rule_filter=rule_name,
+            deadcode_config=deadcode_config,
             duplicate_code_config=duplicate_code_config,
             project_path=project_path,
             language=language,

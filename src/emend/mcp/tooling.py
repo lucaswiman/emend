@@ -10,7 +10,7 @@ from pydantic import Field
 from emend.mcp.dispatch import mcp_app
 
 
-@mcp_app.tool()
+@mcp_app.action(read_only=True, structured_output=True)
 def facts_query(
     project: Annotated[str, Field(description="Project root directory.")] = ".",
     limit: Annotated[int, Field(description="Maximum number of result rows to return.")] = 200,
@@ -213,7 +213,7 @@ def map_write(
     return json.dumps({"error": f"Unknown op '{op}'. Use: add, delete."})
 
 
-@mcp_app.tool()
+@mcp_app.action(structured_output=True)
 def mappings(
     operation: Annotated[str, Field(description="Mappings operation: read or write.")],
     kind: Annotated[str, Field(description="Mapping kind: mapping or module.")] = "mapping",
@@ -279,7 +279,7 @@ _SECTION_SUMMARIES: dict[str, str] = {
 }
 
 
-@mcp_app.tool()
+@mcp_app.action(read_only=True, structured_output=True)
 def grammar_and_cookbook(
     section: Annotated[
         str | None,

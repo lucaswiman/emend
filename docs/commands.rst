@@ -395,6 +395,13 @@ Use ``--tools`` to request specific tool names. The ``agent`` profile uses
 a separate set of smaller actions, with different arguments even for shared
 names. Inspect ``--schema`` for the selected profile.
 
+All profiles reject unrecognized arguments. Use JSON booleans for write
+flags. In the standard profile, ``transform`` also rejects filters for a
+different operation. To narrow a ``replace``, use ``where``.
+Omit ``check.paths`` for the whole project. If you
+specify scopes, each must select supported files. Check the resulting
+diff after ``fix=true``.
+
 Work with the agent profile
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -27,7 +27,7 @@ def code_matches(query, paths, *, strict=False, **filters):
     return find_pattern_in_project(query, [str(f) for f in files], language=None, strict_files=strict, **filters)
 
 
-@mcp_app.tool()
+@mcp_app.action(read_only=True, structured_output=True)
 def search(
     mode: Annotated[str, Field(description="Search mode: code, symbol, summary, or auto (legacy inference).")] = "code",
     query: Annotated[str, Field(description=(

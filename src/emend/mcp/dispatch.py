@@ -15,22 +15,37 @@ PageOffset = Annotated[StrictInt, Field(ge=0)]
 
 def source_files(paths, *, language=None, strict=True):
     """Resolve supported paths consistently across project actions."""
-    from emend.cli_base import resolve_file_scopes
-    from emend.language_registry import is_source_file
+    from emend.cli_base import resolve_files, resolve_file_scopes
+    from emend.language_registry import is_source_file, matches_language
 
-    files, _ = resolve_file_scopes(paths or ["."], language=language)
-    if strict and (not files or any(not f.is_file() or not is_source_file(f) for f in files)):
-        raise ToolError("Choose an existing source file or a scope containing supported source files.")
-    return files
+    if not strict:
+        return resolve_file_scopes(paths or ["."], language=language)[0]
+    if paths is None:
+        paths = ["."]
+    if not paths or any(not str(path).strip() for path in paths):
+        raise ToolError("Empty scope. Give a source path or use '.' for the whole project.")
+
+    # An unmatched glob must not disappear into a nonempty union of scopes.
+    selected = {}
+    for path in paths:
+        files, _ = resolve_files(str(path), language=language)
+        if not files or any(not f.is_file() or not is_source_file(f) for f in files):
+            raise ToolError(f"Expected an existing source file or scope containing source files: {path!r}.")
+        for file in files:
+            if language is not None and not matches_language(file, language):
+                raise ToolError(f"{file} does not match language {language!r}.")
+            selected.setdefault(file.resolve(), file)
+    return list(selected.values())
 
 
 class EmendServer(MCPServer):
-    def action(self, *, read_only: bool = False):
-        """Register a text-only action with a closed argument schema."""
+    def action(self, *, read_only: bool = False, structured_output: bool = False):
+        """Register an action with a closed argument schema."""
         def register(fn):
             tool = self._tool_manager.add_tool(
-                fn, structured_output=False, annotations=ToolAnnotations(read_only_hint=read_only)
+                fn, structured_output=structured_output, annotations=ToolAnnotations(read_only_hint=read_only)
             )
+            tool.parameters = _compress_schema(tool.parameters)
             tool.parameters["additionalProperties"] = False
             return fn
         return register
@@ -61,21 +76,14 @@ def _compress_schema(obj: object) -> Any:
 
     compressed: dict = {k: _compress_schema(v) for k, v in obj.items() if k != "title"}
 
-    if "anyOf" in compressed:
-        entries = compressed["anyOf"]
-        if isinstance(entries, list) and len(entries) == 2:
-            null_entries = [e for e in entries if isinstance(e, dict) and e.get("type") == "null"]
-            real_entries = [e for e in entries if isinstance(e, dict) and e.get("type") != "null"]
-            if len(null_entries) == 1 and len(real_entries) == 1:
-                real = real_entries[0]
-                real_type = real.get("type")
-                if real_type in ("string", "integer", "boolean", "number", "array"):
-                    del compressed["anyOf"]
-                    compressed["type"] = real_type
-                    if real_type == "array" and "items" in real:
-                        compressed["items"] = real["items"]
-                    compressed.setdefault("default", None)
-
+    # One schema for live tools and --schema. Keep null legal wherever it
+    # is the default, including for optional arrays and mapping objects.
+    choices = compressed.get("anyOf")
+    if isinstance(choices, list) and len(choices) == 2 and {"type": "null"} in choices:
+        real = choices[1 - choices.index({"type": "null"})]
+        if isinstance(real, dict) and isinstance(real.get("type"), str) and "enum" not in real:
+            del compressed["anyOf"]
+            compressed.update(real, type=[real["type"], "null"])
     return compressed
 
 
@@ -141,7 +149,7 @@ def dump_schema(
         {
             "name": t.name,
             "description": t.description or "",
-            "inputSchema": _compress_schema(t.parameters),
+            "inputSchema": t.parameters,
         }
         for t in selected.values()
     ]

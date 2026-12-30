@@ -464,6 +464,19 @@ def test_dump_schema():
         assert tool["inputSchema"]["type"] == "object"
 
 
+def test_standard_live_schemas_agree_with_dump_and_allow_their_defaults():
+    configure_profile("full")
+    live = {t.name: t for t in asyncio.run(mcp_app.list_tools())}
+    for tool in json.loads(dump_schema("full"))["tools"]:
+        registered = live[tool["name"]]
+        assert tool["inputSchema"] == registered.input_schema
+        assert registered.input_schema["additionalProperties"] is False
+        assert registered.output_schema  # Preserve structured results for existing clients.
+        for field in registered.input_schema["properties"].values():
+            if "default" in field and field["default"] is None:
+                assert "null" in field["type"]
+
+
 def test_dump_schema_no_anyof_null():
     """Schema compression should collapse anyOf-with-null into plain type."""
     result = dump_schema()
@@ -607,6 +620,55 @@ def test_search_summary_empty_glob_returns_empty(tmp_path):
     assert search(
         mode="summary", files=[str(tmp_path / "*.py")], output="summary",
     ) == ""
+
+
+@pytest.mark.parametrize("tool,options", [
+    ("transform", {"within": "f"}),
+    ("transform", {"selector": "sample.py::f"}),
+    ("transform", {"apply": "yes"}),
+    ("check", {"path": "other.py"}),
+    ("check", {"paths": []}),
+    ("check", {"paths": [""]}),
+    ("check", {"paths": ["sample.py", "missing/*.py"]}),
+    ("check", {"paths": ["sample.py"], "language": "rust"}),
+    ("check", {"fix": "yes"}),
+    ("check", {"kind": "matc"}),
+])
+def test_standard_tools_reject_ignored_scopes_before_writing(tmp_path, monkeypatch, tool, options):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / ".emend/rules.yaml").write_text(
+        "rules:\n  migrate:\n    match: old($X)\n    replace: new($X)\n    message: Update\n"
+    )
+    source = "def f(): old(1)\ndef g(): old(2)\n"
+    path = tmp_path / "sample.py"
+    path.write_text(source)
+    args = (dict(operation="replace", path=path.name, pattern="old($X)", replacement="new($X)", apply=True)
+            if tool == "transform" else dict(fix=True))
+    with pytest.raises(ToolError):
+        asyncio.run(mcp_app.call_tool(tool, args | options))
+    assert path.read_text() == source
+
+
+@pytest.mark.parametrize("kind", ["deadcode", "duplicate-code"])
+def test_check_fix_does_not_run_pattern_rules_for_project_kinds(tmp_path, kind):
+    config = tmp_path / "rules.yaml"
+    config.write_text("rules:\n  migrate:\n    match: old($X)\n    replace: new($X)\n    message: Update\n")
+    source = "old(1)\n"
+    path = tmp_path / "sample.py"
+    path.write_text(source)
+    check(paths=[str(path)], config=str(config), kind=kind, fix=True)
+    assert path.read_text() == source
+    check(paths=[str(path)], config=str(config), kind="match", fix=True)
+    assert path.read_text() == "new(1)\n"
+
+
+def test_agent_preview_delimits_both_sides_without_trailing_newlines(tmp_path):
+    path = tmp_path / "sample.py"
+    path.write_text("old(1)")
+    preview = _agent_tools()["edit"](str(path), "old", "new")
+    assert "-old(1)\n\\ No newline at end of file\n+new(1)\n\\ No newline at end of file\n" in preview
+    assert path.read_text() == "old(1)"
 
 
 def test_transform_replace_dry_run(tmp_path):

@@ -8,10 +8,13 @@ _active: ContextVar["EditSession | None"] = ContextVar("edit_session", default=N
 
 
 def _generate_diff(file_path: str, old_code: str, new_code: str) -> str:
-    return "".join(difflib.unified_diff(
+    lines = difflib.unified_diff(
         old_code.splitlines(keepends=True), new_code.splitlines(keepends=True),
         fromfile=file_path, tofile=file_path,
-    ))
+    )
+    # difflib leaves unterminated lines adjacent to the next diff record.
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                   for line in lines)
 
 
 def current_edit_session():

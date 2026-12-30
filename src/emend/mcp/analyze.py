@@ -403,7 +403,7 @@ def check_duplicates(
     )
 
 
-@mcp_app.tool()
+@mcp_app.action(read_only=True, structured_output=True)
 def references(
     selector: Annotated[str, Field(description="Symbol selector to inspect.")],
     kind: Annotated[str, Field(description="Reference kind: all, reads, writes, or calls.")] = "all",
@@ -426,7 +426,7 @@ def references(
     )
 
 
-@mcp_app.tool()
+@mcp_app.action(read_only=True, structured_output=True)
 def analyze(
     mode: Annotated[str, Field(description="Analysis mode: graph, deadcode, impact, semantic_context, flow, trace, or duplicates.")] = "graph",
     path: Annotated[str | None, Field(description="Path scope for deadcode/trace/check-style modes.")] = None,
