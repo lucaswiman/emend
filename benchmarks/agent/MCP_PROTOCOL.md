@@ -203,7 +203,7 @@ def group(task):
         return "SDK migration"
     return "remainder"
 
-for study in ("control-off", "release-control"):
+for study in ("control-off", "release-control", "final-low"):
     path = Path("benchmarks/agent/results/mcp") / (study + ".jsonl.gz")
     header, tasks, rows, excluded = load(path)
     families = {t.id: (t.suite, t.family) for t in tasks.values()}

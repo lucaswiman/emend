@@ -6,6 +6,28 @@ See the [comparison protocol](MCP_PROTOCOL.md) for the frozen revisions, reasoni
 
 These comparisons use a fresh baseline on `3211595` and the revised harness on `3b1552f`. The latter stops Pi when the verifier accepts the proof or rejects the last proposal. File tasks still allow further edits. Only project search changed between these gym runs and the selected `0905cb3` runtime. The two replication runs reuse the curriculum, with independent sessions for each arm of each run.
 
+### Both policies at low
+
+In [`final-low`](results/mcp/final-low.jsonl.gz) the revised harness saved **33.49% of total tokens** (95% family interval 24.62% to 41.23%). It verified **eight fewer tasks**. Eight pairs went in its favor and 16 against, a change of −0.94 percentage points (−1.85 to 0.00). We did not establish equal accuracy. Among the 807 common successes the saving was 42.26% (31.22% to 50.91%).
+
+| Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
+|---|---:|---:|---:|---:|---:|
+| All | 855 | 823 → 815 | 7,451,689 → 4,955,821 | 33.49% | 42.26% |
+| Lean | 321 | 292 → 288 | 5,918,200 → 3,952,761 | 33.21% | 45.75% |
+| Python | 174 | 174 → 172 | 467,518 → 306,427 | 34.46% | 38.01% |
+| Rust | 180 | 178 → 177 | 529,544 → 353,398 | 33.26% | 37.89% |
+| TypeScript | 180 | 179 → 178 | 536,427 → 343,235 | 36.01% | 35.04% |
+| Test split | 194 | 170 → 167 | 4,304,714 → 2,980,530 | 30.76% | 38.23% |
+| Programming | 534 | 531 → 527 | 1,533,489 → 1,003,060 | 34.59% | 36.93% |
+| File edits | 174 | 171 → 169 | 555,969 → 458,756 | 17.49% | 22.34% |
+| Complete programs | 360 | 360 → 358 | 977,520 → 544,304 | 44.32% | 44.47% |
+
+Savings were spread across the gym. The new agent used fewer tokens on 795 pairs, with a median saving of 1,165 tokens. It made 2,143 calls versus 2,576. Cache reads fell by 1,634,380 tokens, other input by 846,805 and output by 14,683. The [652 tasks outside the constructed routes, transfers and SDK migrations](MCP_PROTOCOL.md#where-the-savings-come-from) went from 623 to 617 verified with 33.00% savings (22.29% to 41.77%).
+
+On the 32 original Topology by Example test theorems, verification went from 12 to 11 with 29.46% savings (9.96% to 44.05%). The 12 hardest checkpoints went from one to two verified. The Pi review service interrupted the seventh call of the revised session on `lean/standalone/open_multiplicity`. Both sides failed that task. Keeping it in the primary table and then omitting the whole pair as a sensitivity check gives the same solve counts and 32.13% savings on the other 854 tasks (23.33% to 39.68%).
+
+The 111 SDK migrations went from 108 to 106 verified. All 63 other file edits passed on both sides. The revised agent also missed two complete programs. It resubmitted identical TypeScript after a public example failed. A Rust program passed the examples and failed a separate grading case. Neither session hit a limit.
+
 ### Original low versus revised off
 
 In [`final-off`](results/mcp/final-off.jsonl.gz), **Luna lost 14 solves**. It gained 11 and lost 25, for a change of −1.64 percentage points (95% family interval −3.73 to −0.21). The overall saving of 10.50% has an interval of −8.87% to 25.17%. Restricting attention to the 797 common successes would make the saving look much larger at 36.12% (28.15% to 42.75%). The provider reported `none` for all 3,065 revised turns, with zero reasoning tokens.
