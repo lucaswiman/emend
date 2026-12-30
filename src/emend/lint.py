@@ -34,9 +34,7 @@ from emend.checks.pattern_rules import (  # noqa: F401
     build_statement_line_map as _build_statement_line_map,
     build_noqa_ranges,
     is_noqa_suppressed,
-    rule_matches_language as _rule_matches_language,
     detect_file_language as _detect_file_language,
-    path_matches_rule_globs as _path_matches_rule_globs,
 )
 from emend.checks.duplicates import (  # noqa: F401
     DuplicateCodeConfig,
@@ -153,9 +151,7 @@ def run_lint(
         selected = []
         candidates: set[str] = set()
         for rule in find_only_rules:
-            if not _rule_matches_language(rule, lang):
-                continue
-            scope = {p for p in files if _path_matches_rule_globs(p, rule.files, project_root=project_path)}
+            scope = {p for p in files if rule.applies_to(p, lang, project_path)}
             if not scope:
                 continue
             try:
@@ -291,7 +287,7 @@ def run_lint(
                 continue
 
             for rule in dsl_rules:
-                if not _path_matches_rule_globs(file_path, rule.files, project_root=project_path):
+                if not rule.applies_to(file_path, file_lang, project_path):
                     continue
                 rule_dsl = rule.dsl.lower() if rule.dsl else ""
                 find_re = _compile_dsl_find_pattern(rule.find)
@@ -380,9 +376,7 @@ def run_lint(
                 source = all_file_contents[file_path]
                 noqa_ranges = noqa_ranges_cache.get(file_path)
                 for rule, replacement in fix_rules:
-                    if not _path_matches_rule_globs(file_path, rule.files, project_root=project_path):
-                        continue
-                    if not _rule_matches_language(rule, file_lang):
+                    if not rule.applies_to(file_path, file_lang, project_path):
                         continue
                     matches = find_pattern(
                         rule.find, file_path, inside=rule.inside, not_inside=rule.not_inside,

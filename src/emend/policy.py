@@ -97,7 +97,7 @@ def _adapt_compiled_check(check: CompiledPolicyCheck) -> PolicyCheck:
     if isinstance(payload, CompiledStructuralCheck):
         return StructuralCheck(
             payload.pattern, payload.inside, payload.not_inside, payload.where,
-            languages=payload.languages, files=payload.files,
+            languages=payload.languages, files=payload.files, exclude_paths=payload.exclude_paths,
         )
     if isinstance(payload, CompiledTypeCheck):
         return TypeCheck(payload.symbol_pattern, payload.expected_type, payload.kind)

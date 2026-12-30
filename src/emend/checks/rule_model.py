@@ -85,6 +85,7 @@ class CompiledPatternRule:
     enabled: bool = True
     options: FrozenOptions = field(default_factory=FrozenOptions)
     inside: str | None = None
+    exclude_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ class CompiledStructuralCheck:
     where: str | None = None
     languages: tuple[str, ...] = ()
     files: tuple[str, ...] = ()
+    exclude_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

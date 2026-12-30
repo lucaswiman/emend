@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -856,6 +857,12 @@ def test_checks_skip_disabled_rules_and_policies_even_when_fixing(tmp_path, monk
     {"rules": {"broken": {"datalog": "?[x] := *missing_relation[x]"}}},
     {"rules": {"broken": {"datalog": {}}}},
     {"rules": {"broken": {"type-check": {"expected": "bool"}}}},
+    {"rules": {"broken": {"find": "old($X)", "enabled": "false"}}},
+    {"rules": {"broken": {"find": "old($X)", "files": []}}},
+    {"rules": {"broken": {"find": "old($X)", "files": ["*.py", None]}}},
+    {"rules": {"broken": {"find": "old($X)", "language": None}}},
+    {"rules": {"broken": {"find": "old($X)", "replace": False}}},
+    {"rules": {"broken": {"find": "old($X)", "replace": "", "not-where": "def"}}},
     {"policies": [{"name": "broken", "checks": [{"type": "structural", "pattern": "old($X"}]}]},
 ])
 def test_unusable_rule_fails_both_profiles_before_migration(tmp_path, monkeypatch, invalid):
@@ -871,6 +878,28 @@ def test_unusable_rule_fails_both_profiles_before_migration(tmp_path, monkeypatc
     assert path.read_text() == "old(1)\n"
     with pytest.raises(ToolError, match="broken"):
         _agent_tools()["check"]()
+
+
+@pytest.mark.parametrize("key", ["file", "files"])
+def test_constrain_migrations_to_included_files_minus_exclusions(tmp_path, monkeypatch, key):
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / ".emend/rules.yaml"
+    config.parent.mkdir()
+    sources = ["src/app.py", "src/generated.py", "src/skip.py", "other.py"]
+    for name in sources:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("old(1)\n")
+    config.write_text(json.dumps({
+        "exclude-paths": ["src/generated.py"],
+        "rules": {"upgrade": {"find": "old($X)", "replace": "fresh($X)",
+                              key: "src/**", "exclude-paths": ["src/skip.py"]}},
+    }))
+    for mode in ("all", "lint", "policy"):
+        hit, = json.loads(check(mode=mode))
+        assert Path(hit["file"]).resolve() == tmp_path / "src/app.py"
+    check(fix=True)
+    assert [(tmp_path / file).read_text() for file in sources] == ["fresh(1)\n"] + ["old(1)\n"] * 3
 
 
 def test_check_routes_each_rule_to_one_engine(tmp_path, monkeypatch):

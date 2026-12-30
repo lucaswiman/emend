@@ -16,7 +16,7 @@ use crate::fact_db::NativeFactDb;
 use crate::refactor::{
     find_pattern_matches, rename_symbol_in_project_rs, replace_matches, MatchOutput,
 };
-use crate::rules_config::{load_rules_doc_rs, path_matches_glob_rs, MappingsFileRs};
+use crate::rules_config::{load_rules_doc_rs, rule_files, MappingsFileRs};
 use crate::store::{collect_pattern_files, collect_source_files_rs, find_project_root_rs, source_language};
 
 /// Return the MCP `tools/list` schema array for emend's native tools.
@@ -516,21 +516,9 @@ fn dispatch_tool_call(
                 if filter_rule.is_some_and(|want| rule.name != want) {
                     continue;
                 }
-                let matching_files: Vec<String> = files
-                    .iter()
-                    .filter(|f| {
-                        (rule.languages.is_empty()
-                            || source_language(Path::new(f)).is_some_and(|lang| {
-                                rule.languages.iter().any(|l| l == lang)
-                            }))
-                            && (rule.files.is_empty()
-                                || rule
-                                    .files
-                                    .iter()
-                                    .any(|g| path_matches_glob_rs(f, g, Some(&root_str))))
-                    })
-                    .cloned()
-                    .collect();
+                let matching_files = rule_files(
+                    &files, &rule.languages, &rule.files, &rule.exclude_paths, &root_str,
+                );
                 let hits = find_pattern_matches(
                     &rule.find,
                     &matching_files,

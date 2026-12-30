@@ -21,6 +21,7 @@ class StructuralCheck:
     where: str | None = None
     languages: tuple[str, ...] = ()
     files: tuple[str, ...] = ()
+    exclude_paths: tuple[str, ...] = ()
 
 
 def run_structural_check(
@@ -37,7 +38,7 @@ def run_structural_check(
 
     if check.languages and language not in check.languages:
         return []
-    if not path_matches_rule_globs(file_path, check.files, project_root=project_root):
+    if not path_matches_rule_globs(file_path, check.files, exclude=check.exclude_paths, project_root=project_root):
         return []
 
     matches = find_pattern(

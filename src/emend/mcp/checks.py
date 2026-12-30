@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from typing import Annotated
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -16,14 +15,11 @@ class CheckScope:
     """Resolve input files and the project once, including for a syntax-only check."""
 
     def __init__(self, paths, language=None):
-        from emend.checks.rules_config import DEFAULT_RULES_PATH
-        from emend.project_config import find_project_root
+        from emend.checks.rules_config import DEFAULT_RULES_PATH, rules_project_root
 
         self.language = language
         self.files = source_files(paths, language=language)
-        # Rule globs are relative to the checkout even for one explicit file.
-        base = os.path.commonpath([f.resolve().parent for f in self.files])
-        self.project = find_project_root(base, markers=(str(DEFAULT_RULES_PATH),))
+        self.project = rules_project_root(self.files)
         self.rules = self.project / DEFAULT_RULES_PATH
 
     def run(self, *, config=None, rule=None, kind=None, mode=None, fix=False):

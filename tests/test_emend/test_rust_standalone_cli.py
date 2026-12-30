@@ -1352,7 +1352,30 @@ def test_lint_positive_scope_matches_python_before_and_after_fix(tmp_path: Path)
         assert run(["check", ".", "--json"], root).returncode == 0
 
 
-@pytest.mark.parametrize("scope", ["within: null", "inside: def\n    not-within: class", "not_inside: []"])
+def test_lint_file_alias_and_exclusions_match_python(tmp_path: Path) -> None:
+    sources = ["src/app.py", "src/generated.py", "src/skip.py", "other.py"]
+    files = {file: "old(1)\n" for file in sources}
+    files[".emend/rules.yaml"] = (
+        "exclude-paths: [src/generated.py]\nrules:\n  upgrade:\n    find: old($X)\n"
+        "    file: src/**\n    exclude-paths: [src/skip.py]\n    replace: fresh($X)\n"
+    )
+    for run, directory in ((_py, "py"), (_run, "rust")):
+        root = _project(tmp_path / directory, files)
+        for scope in (".", "src", str(root / "src"), "src/app.py"):
+            report = run(["check", scope, "--json"], root)
+            assert report.returncode == 1, report.stderr
+            assert [Path(r["file"]).name for r in json.loads(report.stdout)] == ["app.py"]
+        (error, message), = _mcp_calls(root, [("check", {})])
+        assert not error, message
+        assert [Path(r["file"]).name for r in json.loads(message)["violations"]] == ["app.py"]
+        run(["lint", ".", "--fix"], root)
+        assert [(root / file).read_text() for file in sources] == ["fresh(1)\n"] + ["old(1)\n"] * 3
+
+
+@pytest.mark.parametrize("scope", [
+    "within: null", "inside: def\n    not-within: class", "not_inside: []", "files: []",
+    "language: null", "file: src/**\n    files: lib/**", "not-where: def",
+])
 def test_lint_refuses_ambiguous_fixes(tmp_path: Path, scope: str) -> None:
     files = {
         "app.py": "old(1)\n",

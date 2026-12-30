@@ -36,6 +36,12 @@ class LintRule:
     language: str | list[str] | None = None
     severity: str = "warning"
     inside: str | None = None
+    exclude_paths: tuple[str, ...] = ()
+
+    def applies_to(self, path: str, language: str, project_root: str | None) -> bool:
+        return rule_matches_language(self, language) and path_matches_rule_globs(
+            path, self.files, exclude=self.exclude_paths, project_root=project_root,
+        )
 
 
 @dataclass
@@ -113,14 +119,13 @@ def path_matches_rule_globs(
     file_path: str,
     globs: list[str] | tuple[str, ...] | None,
     *,
+    exclude: tuple[str, ...] = (),
     project_root: str | Path | None = None,
 ) -> bool:
-    if not globs:
-        return True
-    for pattern in globs:
-        if path_matches_glob(file_path, pattern, project_root=project_root):
-            return True
-    return False
+    def matches(pattern):
+        return path_matches_glob(file_path, pattern, project_root=project_root)
+
+    return (not globs or any(map(matches, globs))) and not any(map(matches, exclude))
 
 
 def load_rules(
@@ -149,7 +154,7 @@ def load_rules(
             flows_to=flow.sinks[0].pattern if flow else None,
             not_through=(sanitizers[0] if len(sanitizers) == 1 else sanitizers or None),
             dsl=rule.dsl, files=list(rule.files) or None, language=language,
-            severity=rule.severity,
+            severity=rule.severity, exclude_paths=rule.exclude_paths,
         ))
     macros = {name: str(value) for name, value in document.macros.items()}
     deadcode = compiled_deadcode_to_config(document.deadcode) if document.deadcode else None
