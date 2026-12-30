@@ -40,6 +40,25 @@ def test_starter_pilot_samples_before_balancing_and_never_crosses_splits():
     assert len(counts) == 11 and set(counts.values()) == {3}
 
 
+def test_suite_filter_pins_the_complete_stratum_before_sampling():
+    from benchmarks.agent.curriculum import digest, release
+    from benchmarks.agent.run import LONG
+    from benchmarks.compare_mcp import choose, schedule
+    from benchmarks.compare_results import _inputs
+
+    selection = dict(suites=["practice", "migration"])
+    tasks = choose(["train"], 813, **selection)
+    assert Counter(t.suite for t in tasks) == {"practice": 24, "migration": 72}
+    assert len(choose(["train"], 813, languages=["lean"], suites=["practice"], per_suite=7)) == 7
+    protocol = dict(splits=["train"], seed=813, release=release(), budget=LONG,
+                    schedule_hash=digest(schedule(tasks, 813)), selection=selection)
+    assert set(_inputs(protocol)[0]) == {t.id for t in tasks}
+    with pytest.raises(ValueError, match="assignment"):
+        _inputs(dict(protocol, selection=dict(suites=["practice"])))
+    with pytest.raises(ValueError, match="missing"):
+        choose(["train"], 813, suites=["practice", "missing"])
+
+
 def test_retry_only_whole_infrastructure_pairs(tmp_path):
     from benchmarks.compare_mcp import run_pair
     order = ["after", "before"]
@@ -544,7 +563,8 @@ def test_example_audit_rejects_duplicate_or_incomplete_sessions():
         audit([dict(rows[0], calls=[["read", False]], mixed_edits=1), *rows[1:]])
 
 
-def test_control_export_checks_the_unassisted_prompt(tmp_path):
+@pytest.mark.parametrize("presentation", ["direct", "repair"])
+def test_control_export_checks_the_unassisted_prompt(tmp_path, presentation):
     import json
     from benchmarks.agent.curriculum import select, release
     from benchmarks.agent.run import sha, system, task_prompt, LONG
@@ -558,9 +578,10 @@ def test_control_export_checks_the_unassisted_prompt(tmp_path):
                   environments={"before": "raw", "after": "emend"})
     row = dict(_observed("control", 30, False), model="m", thinking="low", arm="raw",
                split=task.split, language=task.language, task=task.name, budget=LONG, family=task.family,
-               seconds=1.4, start=sha(task.files), end=sha(task.files), system=system(task, LONG),
+               seconds=1.4, start=sha(task.files), end=sha(task.files),
+               system=system(task, LONG, presentation=presentation),
                task_hash=sha([task.prompt, task.tests]), files=task.files, calls=[],
-               prompt_hash=sha(task_prompt(task, "raw")), presentation="direct")
+               prompt_hash=sha(task_prompt(task, "raw")), presentation=presentation)
     trial = tmp_path / (task.name + "-raw")
     trial.mkdir()
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))

@@ -68,13 +68,19 @@ def validate_meter(row, thinking):
         raise ValueError(f"Unconfirmed token count or provider level for {row['session']}")
 
 
-def choose(splits, seed, languages=None, per_suite=None):
+def choose(splits, seed, languages=None, per_suite=None, suites=None):
     """Optionally sample a fixed number per split, language and suite before pairing."""
     groups = defaultdict(list)
     for split in splits:
         for task in select(split=split):
-            if not languages or task.language in languages:
-                groups[split, task.language, task.suite].append(task)
+            if languages and task.language not in languages:
+                continue
+            if suites and task.suite not in suites:
+                continue
+            groups[split, task.language, task.suite].append(task)
+    missing = set(suites or ()) - {suite for _, _, suite in groups}
+    if missing:
+        raise ValueError("No tasks for selected suites: " + ", ".join(sorted(missing)))
     return [t for values in groups.values()
             for t in sorted(values, key=lambda t: digest([seed, "sample", t.id]))[:per_suite]]
 
@@ -145,6 +151,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--split", choices=["train", "dev", "test", "all"], default="dev")
     parser.add_argument("--languages", nargs="+", choices=["lean", "python", "rust", "typescript"])
+    parser.add_argument("--suites", nargs="+", help="Include only these suites in the selected splits")
     parser.add_argument("--per-suite", type=int, help="Sample this many tasks per split, language and suite")
     parser.add_argument("--thinking", default="low", choices=THINKING)
     parser.add_argument("--after-thinking", choices=THINKING, help="Override reasoning for the after arm only")
@@ -162,7 +169,15 @@ def main():
     versions = {a: getattr(args, a).resolve(strict=True) for a in ARMS}
     observer = versions["after"] / "src/emend/pi.py"
     splits = ("train", "dev", "test") if args.split == "all" else (args.split,)
-    plan = schedule(choose(splits, args.seed, args.languages, args.per_suite), args.seed)
+    selection = {}
+    if args.languages or args.per_suite:
+        selection.update(languages=args.languages, per_suite=args.per_suite)
+    if args.suites:
+        selection["suites"] = args.suites
+    try:
+        plan = schedule(choose(splits, args.seed, **selection), args.seed)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not plan:
         parser.error("No tasks match this selection")
     thinking = args.thinking if args.after_thinking is None else dict(before=args.thinking, after=args.after_thinking)
@@ -171,8 +186,8 @@ def main():
                     launcher=launcher(), retries=args.retries,
                     observer=sha256(observer.read_bytes()).hexdigest(),
                     implementations={a: identity(p) for a, p in versions.items()})
-    if args.languages or args.per_suite:
-        protocol["selection"] = dict(languages=args.languages, per_suite=args.per_suite)
+    if selection:
+        protocol["selection"] = selection
     environments = dict(before=args.before_env, after="emend")
     if args.before_env != "emend":
         protocol["environments"] = environments

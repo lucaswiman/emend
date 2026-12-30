@@ -518,6 +518,23 @@ def test_direct_submission_prompt_matches_the_public_checker():
     assert "The starter is below" in system(program, LONG, presentation="inline")
 
 
+def test_rewrite_prompt_preserves_previous_studies_and_whole_program_guidance():
+    from benchmarks.agent.curriculum import select
+    from benchmarks.agent.run import LONG, system
+    from emend.pi import FILE_PROMPT
+
+    for language in ("python", "rust", "typescript"):
+        task = select(language=language, suite="migration")[0]
+        old = system(task, LONG, presentation="direct")
+        assert "Start with an edit." in old
+        for prompt in (system(task, LONG), system(task, LONG, gym=True), FILE_PROMPT):
+            assert "one rewrite" in prompt
+            assert "undo" in prompt
+            assert "Start with an edit." not in prompt
+        program = select(language=language, suite="rlvr")[0]
+        assert system(program, LONG) == system(program, LONG, presentation="direct")
+
+
 def test_default_proof_prompt_keeps_the_guidance_and_replays_the_brief_pilot():
     from benchmarks.agent.curriculum import select
     from benchmarks.agent.run import LONG, system

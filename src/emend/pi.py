@@ -22,10 +22,14 @@ then the returned file.py::name for references or rename. Preview multi-file cha
 Stay in scope and report what you verified."""
 CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
-FILE_PROMPT = """If given the complete source, start with an edit. Use read only after a change
-or if the source is missing. For repeated calls try rewrite.
-Preserve arguments verbatim. Add parentheses only when applying a new operator to a capture.
-For local edits replace unique text. Check feedback and correct errors. Report what changed."""
+REWRITE_GUIDE = """For repeated calls, use one rewrite first if available. Match all sites together.
+Name captures by role, e.g. cost($PRICE, $QUANTITY). Derive each new argument
+from the old roles in order. Check units and a boundary example. Preserve arguments
+verbatim and parenthesize captures under new operators. If a rewrite fails a check,
+undo it before retrying with a corrected rule on the original calls."""
+FILE_PROMPT = REWRITE_GUIDE + """
+Use read if the source is missing or has changed. For local edits replace unique text.
+Check feedback and correct errors. Report what changed."""
 
 
 def agent_args(model: str, thinking: str, system: str, task: str) -> list[str]:

@@ -10,7 +10,7 @@ import tempfile
 from datetime import datetime, timezone
 
 from emend.file_context import with_source
-from emend.pi import agent_args, run_agent
+from emend.pi import REWRITE_GUIDE, agent_args, run_agent
 from emend.pi_sandbox import connection, python_command
 from .curriculum import index_for, release, select
 from .isolate import offline, read_sources, runtime, write_sources
@@ -79,7 +79,10 @@ Repair the first error. If stuck, switch tactics or prove a smaller fact.
 Use ordinary Lean. No sorry, admit, native_decide, commands, IO or new axioms.
 Use prove with the entire proof starting with by. Stop on VERIFIED.
 You have {max_calls} tool calls including up to {attempts} proof submissions."""
-PRESENTATION = "direct"
+REPAIR = REWRITE_GUIDE + """
+The full source is below. Use read only after a change. For local changes edit
+unique text or write the file. Keep signatures. Fix failing public tests before stopping."""
+PRESENTATION = "repair"
 
 
 def sha(data):
@@ -145,7 +148,8 @@ def system(task, budget, *, presentation=PRESENTATION, gym=False):
     if task.language != "lean":
         code, stdio = {"read": (READ_FIRST, READ_STDIO),
                        "inline": (INLINE_CODE, INLINE_STDIO),
-                       "direct": (CODE, STDIO)}[presentation]
+                       "direct": (CODE, STDIO),
+                       "repair": (REPAIR, STDIO)}[presentation]
         language = stdio if json.loads(task.files["public.json"]).get("kind") == "stdio" else code
         return (base + "\n" + language).format(**budget)
     language = LEAN
