@@ -28,6 +28,7 @@ use crate::symbols::collect_symbols_from_source;
 pub struct NativeEditorEngine {
     pub project_root: PathBuf,
     parse_db_path: PathBuf,
+    symbols_dirty: bool,
     facts_db: Option<NativeFactDb>,
     cached_files: Vec<String>,
 }
@@ -41,14 +42,20 @@ impl NativeEditorEngine {
         Self {
             project_root: root,
             parse_db_path,
+            symbols_dirty: false,
             facts_db: None,
             cached_files,
         }
     }
 
-    fn ensure_parse_db(&self) -> Result<(), String> {
-        if !self.parse_db_path.exists() {
+    pub(crate) fn invalidate_symbols(&mut self) {
+        self.symbols_dirty = true;
+    }
+
+    fn ensure_parse_db(&mut self) -> Result<(), String> {
+        if self.symbols_dirty || !self.parse_db_path.exists() {
             index_symbols_to_parse_db(&self.project_root, &[])?;
+            self.symbols_dirty = false;
         }
         Ok(())
     }
@@ -64,6 +71,7 @@ impl NativeEditorEngine {
     pub fn reindex(&mut self) -> Result<Value, String> {
         self.cached_files = collect_source_files_rs(&self.project_root);
         let stats = index_symbols_to_parse_db(&self.project_root, &[])?;
+        self.symbols_dirty = false;
         let facts_path = cache_dir_for(&self.project_root).join("facts.db");
         let (db, fact_files) = NativeFactDb::build_from_project(
             facts_path.to_str(),
@@ -453,6 +461,9 @@ impl NativeEditorEngine {
                     not_within,
                     apply,
                 )?;
+                if apply && !diffs.is_empty() {
+                    self.invalidate_symbols();
+                }
                 Ok(json!({ "applied": apply, "files": diffs }))
             }
             "rename_preview" | "rename_apply" => {
@@ -490,6 +501,9 @@ impl NativeEditorEngine {
                     new_name,
                     apply,
                 )?;
+                if apply && !diffs.is_empty() {
+                    self.invalidate_symbols();
+                }
                 Ok(json!({ "applied": apply, "files": diffs }))
             }
             "mapping_lookup" => {

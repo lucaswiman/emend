@@ -1178,7 +1178,7 @@ pub(crate) fn replace_matches(
     file_keys.sort();
 
     // Phase 1: plan.
-    let mut planned: Vec<(String, String, String, usize)> = Vec::new();
+    let mut planned = Vec::new();
     for file in file_keys {
         let mut hits = by_file.remove(&file).unwrap_or_default();
         hits.sort_by_key(|h| (h.start_byte, std::cmp::Reverse(h.end_byte)));
@@ -1214,21 +1214,49 @@ pub(crate) fn replace_matches(
                 "The replacement would leave {file} unparseable; nothing written"
             ));
         }
-        planned.push((file, old_text, new_text, count));
+        planned.push(PlannedEdit { file, original: old_text, updated: new_text, replacements: count });
     }
+    finish_edits(planned, apply)
+}
 
-    // Phase 2: report, and write only when asked to.
+struct PlannedEdit {
+    file: String,
+    original: String,
+    updated: String,
+    replacements: usize,
+}
+
+/// Fail rather than breaking a symlink or overwriting a changed source.
+pub(crate) fn save_edit(path: &Path, original: &str, updated: &str) -> Result<(), String> {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        || !std::fs::read(path).is_ok_and(|bytes| bytes == original.as_bytes())
+    {
+        return Err(format!("{}: source changed or not a regular file", path.display()));
+    }
+    write_file_atomic_rs(path, updated)
+}
+
+/// Rename and replace share the same publication and rollback behavior.
+fn finish_edits(mut planned: Vec<PlannedEdit>, apply: bool) -> Result<Vec<FileDiffRs>, String> {
+    planned.sort_by(|a, b| a.file.cmp(&b.file));
     if apply {
-        for (file, _, new_text, _) in &planned {
-            write_file_atomic_rs(Path::new(file), new_text)?;
+        for (i, edit) in planned.iter().enumerate() {
+            if let Err(mut error) = save_edit(Path::new(&edit.file), &edit.original, &edit.updated) {
+                for prev in planned[..i].iter().rev() {
+                    if let Err(e) = save_edit(Path::new(&prev.file), &prev.updated, &prev.original) {
+                        error.push_str(&format!("\nRollback failed: {e}"));
+                    }
+                }
+                return Err(error);
+            }
         }
     }
     Ok(planned
         .into_iter()
-        .map(|(file, old_text, new_text, replacements)| FileDiffRs {
-            diff: unified_diff_rs(&file, &old_text, &new_text),
-            file,
-            replacements,
+        .map(|edit| FileDiffRs {
+            diff: unified_diff_rs(&edit.file, &edit.original, &edit.updated),
+            file: edit.file,
+            replacements: edit.replacements,
         })
         .collect())
 }
@@ -1245,23 +1273,18 @@ pub fn edit_breaks_syntax_rs(before: &str, after: &str, ext: &str) -> bool {
 /// reader never observes a truncated file and a failed write leaves the
 /// original in place.
 pub fn write_file_atomic_rs(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("{}: not a file path", path.display()))?
-        .to_string_lossy();
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_name = format!(".{name}.emend-tmp-{}-{seq}", std::process::id());
-    let tmp = match dir {
-        Some(d) => d.join(&tmp_name),
-        None => std::path::PathBuf::from(&tmp_name),
-    };
+    let tmp = path.with_file_name(format!(".emend-tmp-{}-{seq}", std::process::id()));
+    let mut output = std::fs::File::create_new(&tmp)
+        .map_err(|e| format!("failed to create temporary file for {}: {e}", path.display()))?;
     let write = || -> std::io::Result<()> {
-        std::fs::write(&tmp, contents)?;
         if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
+            output.set_permissions(meta.permissions())?;
         }
+        output.write_all(contents.as_bytes())?;
+        drop(output);
         std::fs::rename(&tmp, path)
     };
     write().map_err(|e| {
@@ -1370,7 +1393,7 @@ pub fn rename_symbol_in_project_rs(
     let old_leaf = symbol_path.last().map(String::as_str).unwrap_or("");
 
     // Phase 1: plan every file. Nothing is written until all of them succeed.
-    let mut planned: Vec<(std::path::PathBuf, String, String)> = Vec::new();
+    let mut planned = Vec::new();
     for f in all_files {
         let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
         if memchr::memmem::find(&bytes, old_leaf.as_bytes()).is_none() {
@@ -1400,25 +1423,14 @@ pub fn rename_symbol_in_project_rs(
                 f.display()
             ));
         }
-        planned.push((f, content, updated));
-    }
-
-    // Phase 2: report, and write only when asked to.
-    let mut diffs = Vec::with_capacity(planned.len());
-    for (f, content, updated) in &planned {
-        let f_str = f.to_string_lossy().into_owned();
-        diffs.push(FileDiffRs {
-            diff: unified_diff_rs(&f_str, content, updated),
-            file: f_str,
+        planned.push(PlannedEdit {
+            file: f.to_string_lossy().into_owned(),
+            original: content,
+            updated,
             replacements: 1,
         });
     }
-    if apply {
-        for (f, _, updated) in &planned {
-            write_file_atomic_rs(f, updated)?;
-        }
-    }
-    Ok(diffs)
+    finish_edits(planned, apply)
 }
 
 // ---------------------------------------------------------------------------

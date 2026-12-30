@@ -223,6 +223,23 @@ fn project_path(root: &Path, path: &str) -> std::path::PathBuf {
     }
 }
 
+fn source_path(root: &Path, path: &str) -> Result<std::path::PathBuf, String> {
+    let file = project_path(root, path);
+    if !file.is_file() || source_language(&file).is_none() {
+        return Err(format!("expected a supported source file: {}", file.display()));
+    }
+    Ok(file)
+}
+
+fn check_options(args: &Value, operation: &str, fields: &[&str]) -> Result<(), String> {
+    for (key, value) in args.as_object().into_iter().flatten() {
+        if !fields.contains(&key.as_str()) && value.as_bool() != Some(false) {
+            return Err(format!("native {operation} does not implement '{key}'"));
+        }
+    }
+    Ok(())
+}
+
 /// `transform`, with the Python server's argument names.
 fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
     let text = |key: &str| args.get(key).and_then(|v| v.as_str());
@@ -233,40 +250,21 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
     // Arguments each operation implements here. Anything else that is set
     // would change the Python server's result, so it is refused, not dropped.
     let implemented: &[&str] = match op {
-        "replace" => &["pattern", "replacement", "path"],
-        "edit" | "add" => &["selector", "value"],
-        "remove" => &["selector"],
-        "rename" => &["selector", "to", "project"],
+        "replace" => &["operation", "apply", "pattern", "replacement", "path"],
+        "edit" | "add" => &["operation", "apply", "selector", "value"],
+        "remove" => &["operation", "apply", "selector"],
+        "rename" => &["operation", "apply", "selector", "to", "project"],
         "move" => {
             return Err("transform operation 'move' is not implemented by the native binary".to_string())
         }
         other => return Err(format!("unknown transform operation: {other}")),
     };
-    let set_but_unused: Vec<&str> = args
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(key, value)| {
-            !matches!(key.as_str(), "operation" | "apply")
-                && !implemented.contains(&key.as_str())
-                && value.as_bool() != Some(false)
-        })
-        .map(|(key, _)| key.as_str())
-        .collect();
-    if !set_but_unused.is_empty() {
-        return Err(format!(
-            "transform '{op}' in the native binary does not implement: {}",
-            set_but_unused.join(", ")
-        ));
-    }
+    check_options(args, op, implemented)?;
 
     let selector_edit = |edit: crate::refactor::SelectorEdit<'_>| -> Result<Value, String> {
         let selector = text("selector").ok_or("missing 'selector'")?;
         let mut sel = crate::syntax::parse_extended_selector_rs(selector)?;
-        let file = project_path(root, &sel.file_path);
-        if source_language(&file).is_none() {
-            return Err(format!("unsupported source extension: {}", file.display()));
-        }
+        let file = source_path(root, &sel.file_path)?;
         sel.file_path = file.to_string_lossy().into_owned();
         let content = std::fs::read_to_string(&file)
             .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
@@ -274,7 +272,7 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
         let updated = crate::refactor::edit_selector_rs(&content, &sel, ext, edit)?;
         let diff = crate::refactor::unified_diff_rs(&sel.file_path, &content, &updated);
         if apply && updated != content {
-            crate::refactor::write_file_atomic_rs(&file, &updated)?;
+            crate::refactor::save_edit(&file, &content, &updated)?;
         }
         Ok(json!({ "applied": apply, "files": [{ "file": sel.file_path, "diff": diff }] }))
     };
@@ -324,7 +322,7 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
             };
             let diffs = rename_symbol_in_project_rs(
                 &rename_root,
-                &project_path(&rename_root, &sel.file_path),
+                &source_path(&rename_root, &sel.file_path)?,
                 &sel.symbol_path,
                 new_name,
                 apply,
@@ -342,10 +340,27 @@ fn dispatch_tool_call(
     validate_tool_args(name, args)?;
     let root = engine.project_root.clone();
     match name {
-        "search" => engine.dispatch("search", args),
-        "transform" => transform_tool(&root, args),
+        "search" => {
+            let mut search = args.clone();
+            if let Some(path) = args["file"].as_str() {
+                search["file"] = json!(source_path(&root, path)?);
+            }
+            engine.dispatch("search", &search)
+        }
+        "transform" => {
+            let result = transform_tool(&root, args)?;
+            if result["applied"] == true {
+                engine.invalidate_symbols();
+            }
+            Ok(result)
+        }
         "references" => {
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("refs");
+            check_options(args, mode, match mode {
+                "callers" => &["mode", "symbol", "max_depth"],
+                "callees" => &["mode", "symbol"],
+                _ => &["mode", "symbol", "writes_only", "reads_only", "calls_only"],
+            })?;
             match mode {
                 "callers" => engine.dispatch("callers", args),
                 "callees" => engine.dispatch("callees", args),
@@ -383,6 +398,12 @@ fn dispatch_tool_call(
                 .get("mode")
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'mode'")?;
+            check_options(args, mode, match mode {
+                "dupes" => &["mode", "path", "min_lines", "limit"],
+                "graph" | "cfg" => &["mode", "path"],
+                "impact" => &["mode", "symbols"],
+                _ => &["mode"],
+            })?;
             match mode {
                 "deadcode" => {
                     let mut db = NativeFactDb::open_or_build(&root)?;
@@ -418,8 +439,14 @@ fn dispatch_tool_call(
                 }
                 "graph" => {
                     let mut db = NativeFactDb::open_or_build(&root)?;
-                    let fp = args.get("path").and_then(|v| v.as_str());
-                    let edges = db.graph_edges(fp)?;
+                    // File ids in the fact database are relative to the project.
+                    let file = args["path"].as_str().map(|path| {
+                        let file = source_path(&root, path)?;
+                        file.strip_prefix(&root)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .map_err(|_| format!("path outside project: {path}"))
+                    }).transpose()?;
+                    let edges = db.graph_edges(file.as_deref())?;
                     Ok(json!({ "edge_count": edges.len(), "edges": edges }))
                 }
                 "impact" => engine.dispatch("impact", args),
@@ -428,7 +455,7 @@ fn dispatch_tool_call(
                         .get("path")
                         .and_then(|v| v.as_str())
                         .ok_or("missing 'path' for cfg")?;
-                    let full_path = project_path(&root, path);
+                    let full_path = source_path(&root, path)?;
                     let content = std::fs::read_to_string(&full_path).map_err(|e| e.to_string())?;
                     let ext = full_path
                         .extension()
@@ -564,7 +591,10 @@ fn dispatch_tool_call(
             let store = MappingsFileRs::load(&root)?;
             match action {
                 "lookup" => Ok(json!({ "items": store.lookup(query) })),
-                "list_modules" => Ok(json!({ "modules": store.module_mappings() })),
+                "list_modules" => {
+                    check_options(args, action, &["action"])?;
+                    Ok(json!({ "modules": store.module_mappings() }))
+                }
                 "search" => Ok(json!({ "items": store.search(query) })),
                 other => Err(format!("unknown mappings action: {other}")),
             }
@@ -577,6 +607,7 @@ fn dispatch_tool_call(
 pub fn run_mcp_server_rs(project_root: &Path) -> Result<(), String> {
     let root = find_project_root_rs(project_root);
     let mut engine = NativeEditorEngine::new(root);
+    engine.invalidate_symbols();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());

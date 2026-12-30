@@ -1633,6 +1633,50 @@ def test_mcp_scopes_search_check_and_replace_to_configured_grammars(tmp_path: Pa
     assert not recheck[0] and json.loads(recheck[1])["count"] == 0
 
 
+def test_mcp_search_and_graph_honor_file_and_see_renames(tmp_path: Path) -> None:
+    root = _project(tmp_path, {**MCP_FILES, "other/pkg/core.py": "def compute(): pass\n",
+                               "pkg/core.pyi": "def compute(a): ...\n"})
+    scope = {"file": "pkg/core.py", "mode": "symbol"}
+    before, graph, edit, after = _mcp_calls(root, [
+        ("search", {**scope, "query": "compute"}),
+        ("analyze", {"mode": "graph", "path": str(root / "pkg/api.py")}),
+        ("transform", {"operation": "rename", "selector": "pkg/core.py::compute", "to": "calc",
+                       "apply": True}),
+        ("search", {**scope, "query": "calc"}),
+    ])
+    assert not any(error for error, _ in (before, graph, edit, after))
+    for (_, result), name in [(before, "compute"), (after, "calc")]:
+        hits = json.loads(result)["items"]
+        assert [(r["name"], Path(r["file_path"])) for r in hits] == [(name, root / "pkg/core.py")]
+    assert ["pkg.api.endpoint", "pkg.core.compute"] in json.loads(graph[1])["edges"]
+    assert all(edge[0] == "pkg.api.endpoint" for edge in json.loads(graph[1])["edges"])
+
+
+def test_mcp_refuses_irrelevant_filters(tmp_path: Path) -> None:
+    root = _project(tmp_path, MCP_FILES)
+    results = _mcp_calls(root, [
+        ("analyze", {"mode": "deadcode", "path": "pkg/api.py"}),
+        ("analyze", {"mode": "cfg", "path": "pkg/core.py", "limit": 1}),
+        ("references", {"mode": "callers", "symbol": "pkg/core.py::compute", "reads_only": True}),
+        ("references", {"mode": "callees", "symbol": "pkg/api.py::endpoint", "max_depth": 2}),
+        ("mappings", {"action": "list_modules", "query": "foo"}),
+    ])
+    assert all(error for error, _ in results)
+
+
+def test_mcp_does_not_overwrite_links_or_partially_save_a_batch(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"pkg/a.py": "print(1)\n", "b.py": "print(2)\n"})
+    link = root / "pkg/b.py"
+    link.symlink_to(root / "b.py")
+    (error, message), = _mcp_calls(root, [
+        ("transform", {"operation": "replace", "pattern": "print($X)", "replacement": "log($X)",
+                       "path": "pkg", "apply": True}),
+    ])
+    assert error and "b.py" in message
+    assert (root / "pkg/a.py").read_text() == "print(1)\n"
+    assert link.is_symlink() and link.read_text() == "print(2)\n"
+
+
 def test_mcp_transform_operations(tmp_path: Path) -> None:
     root = _project(tmp_path, MCP_FILES)
     results = _mcp_calls(root, [
