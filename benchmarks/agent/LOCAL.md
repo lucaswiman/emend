@@ -34,6 +34,20 @@ positions within each language and suite. Never redraw a model loss.
 Resume only between complete triples. The controller refuses a partially
 completed task.
 
+Check the deadline before requesting an answer and again before submitting
+it. An in-flight request can finish later for token accounting. Charge its
+tokens and grade the state as it was before that answer. Invalid JSON and
+responses outside the offered schema also consume tokens and end the
+episode. A transport failure with no usage interrupts the study. Inspect
+the partial directory before any further runs.
+
+When resuming with `--resume`, keep all other flags, the model, server
+settings and the gym build unchanged. All existing task directories must
+pass validation before the next generation. A published archive is never
+overwritten. The offline check reconstructs the exact request and the
+allowed actions on each turn. Add `--replay` to verify the observations,
+submissions and rewards against the pinned toolchain.
+
 The initial development run uses all 17 dev tasks, greedy decoding and
 seed 412721. This small set is for interface tuning. Keep it separate
 from final scores. Use all 194 original test tasks for the primary

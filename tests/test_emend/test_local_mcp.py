@@ -95,10 +95,13 @@ def test_local_reply_requires_unshared_context_and_consistent_usage():
     assert decode(length, "tiny") == (None, 14, 8)
 
 
-def test_no_tools_uses_a_single_answer_even_on_rejection(monkeypatch):
+@pytest.mark.parametrize("outcome", ["reject", "late", "invalid", "budget"])
+def test_no_tools_uses_a_single_answer_even_on_rejection(monkeypatch, outcome):
     from benchmarks import local_mcp as local
 
     seen = []
+    elapsed = 0
+    monkeypatch.setattr(local, "time", type("Clock", (), {"monotonic": lambda: elapsed}))
     original = example("lean", "raw")
     original["steps"] = []
     original["config"]["seed"] = 23
@@ -114,6 +117,9 @@ def test_no_tools_uses_a_single_answer_even_on_rejection(monkeypatch):
             pass
 
         def reset(self, **kw):
+            nonlocal elapsed
+            if outcome == "budget":
+                elapsed = local.LONG["timeout"]
             return original["initial"], {}
 
         def step(self, action):
@@ -127,16 +133,27 @@ def test_no_tools_uses_a_single_answer_even_on_rejection(monkeypatch):
             return original
 
     def fake_call(path, route, request):
+        nonlocal elapsed
         seen.append(request)
+        if outcome == "late":
+            elapsed = local.LONG["timeout"] + 1
+        content = '{"proof":42}' if outcome == "invalid" else '{"proof":"by rfl"}'
         return dict(model="tiny", timings={"cache_n": 0},
-                    choices=[dict(finish_reason="stop", message={"content": '{"proof":"by rfl"}'})],
+                    choices=[dict(finish_reason="stop", message={"content": content})],
                     usage=dict(prompt_tokens=14, completion_tokens=8, total_tokens=22))
 
     monkeypatch.setattr(local, "EmendEnv", Rejected)
     monkeypatch.setattr(local, "api", fake_call)
-    header = dict(seed=23, model="tiny", split="train")
+    header = dict(seed=23, model="tiny", split="train", release=original["release"])
     name = original["info"]["id"]
     trial = local.episode(header, "direct", name, "private.sock")
+    if outcome != "reject":
+        assert trial["status"] == ("incomplete" if outcome == "invalid" else outcome)
+        assert len(seen) == (outcome != "budget")
+        assert [s["action"]["name"] for s in trial["trace"]["steps"]] == ["finish"]
+        assert local.check(header, "direct", name, trial) == {
+            "verified": False, "total_tokens": len(seen) * 22}
+        return
     assert len(seen) == 1
     assert "Do not disclose" not in str(seen)
     assert [s["action"]["name"] for s in trial["trace"]["steps"]] == ["prove", "finish"]
@@ -185,6 +202,92 @@ def test_local_report_counts_model_failures_and_all_tokens():
     assert result["vs_direct"]["wins"] == 2 and result["vs_direct"]["losses"] == 0
     assert result["vs_raw"]["wins"] == 1 and result["vs_raw"]["losses"] == 0
     assert result["vs_raw"]["ci95"]["families"] == 2
+    # A first request may exceed the context limit, with no tokens charged.
+    for row in rows:
+        row["direct"]["total_tokens"] = 0
+    result = summary(rows, {"a": 1, "b": 2})
+    assert result["vs_direct"]["ci95"]["savings_pct"] is None
+    assert result["vs_direct"]["ci95"]["solve_delta_pp"] == [100, 100]
+
+
+def test_audit_checks_the_grammar_offered_on_that_turn_and_trace_identity():
+    from benchmarks.local_mcp import _policy, check, digest
+
+    trace = example("lean")
+    assert trace["steps"][0]["action"]["name"] == "prove" and trace["steps"][0]["reward"] == 1
+    name = trace["info"]["id"]
+    header = dict(seed=23, model="tiny", split="train", release=trace["release"])
+    turn = dict(prompt=17, generated=10)
+    trial = dict(status="ok", turns=[turn], trace=trace)
+    turn["request"] = digest(_policy(header, trace["initial"], "emend", name).request())
+    assert check(header, "emend", name, trial)["verified"]
+    with pytest.raises(ValueError, match="implementation"):
+        check(dict(header, implementation="different"), "emend", name, trial)
+    for key in ("format", "release"):
+        with pytest.raises(ValueError):
+            check(header, "emend", name, dict(trial, trace=dict(trace, **{key: "changed"})))
+    for status in ("late", "truncated", "incomplete", "budget"):
+        with pytest.raises(ValueError):
+            check(header, "emend", name, dict(trial, status=status))
+    header["guided"] = True
+    turn["request"] = digest(_policy(header, trace["initial"], "emend", name).request())
+    # A real winning proof is inadmissible when the first turn only offered goals.
+    with pytest.raises(ValueError, match="schema"):
+        check(header, "emend", name, trial)
+
+
+def test_resume_checks_the_entire_schedule_before_any_sampling(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from benchmarks import local_mcp as local
+
+    server = dict(total_slots=1, chat_template="fake", default_generation_settings={"n_ctx": 123})
+    args = SimpleNamespace(socket=None, out=tmp_path / "run", sampling="greedy", guided=False,
+                           split="dev", seed=11, jobs=1, resume=False, task=None, per_suite=None)
+    requests = []
+    monkeypatch.setattr(local, "api", lambda path, route: server if route == "/props" else {"data": [{"id": "q"}]})
+
+    def interrupt(folder, *args):
+        requests.append(folder)
+        raise InterruptedError
+
+    monkeypatch.setattr(local, "run_task", interrupt)
+    with pytest.raises(InterruptedError):
+        local.run(args)
+    assert requests == [args.out / "0"]
+    requests.clear()
+    args.resume = True
+    interrupted = args.out / "3"
+    interrupted.mkdir()
+    with pytest.raises(ValueError, match="incomplete"):
+        local.run(args)
+    (interrupted / "complete.json").write_text('{"id":"other"}')
+    with pytest.raises(ValueError, match="out-of-order"):
+        local.run(args)
+    assert requests == []
+    header = json.loads((args.out / "protocol.json").read_bytes())
+    assert header["implementation"] == local._implementation()
+    monkeypatch.setattr(local, "_implementation", lambda: "different")
+    with pytest.raises(ValueError, match="protocol"):
+        local.run(args)
+
+
+def test_local_archive_is_published_only_when_complete_and_never_replaced(tmp_path, monkeypatch):
+    from benchmarks.local_mcp import publish
+
+    archive = tmp_path / "rollouts.gz"
+    with monkeypatch.context() as m:
+        def fail(*args, **kwargs):
+            raise OSError("interrupted")
+
+        m.setattr("os.link", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            publish(archive, b"first")
+    assert not archive.exists()
+    publish(archive, b"first")
+    with pytest.raises(FileExistsError):
+        publish(archive, b"second")
+    assert archive.read_bytes() == b"first"
+    assert list(tmp_path.iterdir()) == [archive]
 
 
 def test_seeded_qwen_policy_is_paired_varies_by_turn_and_preserves_the_action_format():
@@ -268,6 +371,20 @@ def test_guidance_never_invents_a_tool_or_treats_source_as_checker_feedback():
     first = Policy(obs, "direct", "tiny", 12)
     second = Policy(obs, "direct", "tiny", 12, guided=True)
     assert first.request() == second.request()
+
+
+def test_guidance_for_whole_programs_does_not_advertise_missing_file_tools():
+    from benchmarks.local_mcp import Policy
+
+    obs = example("python", "raw")["initial"]
+    obs["tools"] = [s for s in obs["tools"] if s["name"] in ("write", "finish")]
+    obs["system"] = "Solve a whole program."
+    a, b = [Policy(obs, arm, "tiny", 12, guided=True) for arm in ("raw", "emend")]
+    assert a.request() == b.request()
+    assert _choices(a) == {"write"}
+    assert "rewrite" not in a.request()["messages"][0]["content"]
+    _move(a, "write", "File updated.\nPublic checks passed.")
+    assert _choices(a) == {"finish"}
 
 
 def test_guided_proofs_alternate_retrieval_and_real_proposal():

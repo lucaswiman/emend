@@ -133,7 +133,8 @@ def intervals(rows, families, draws=10000):
     tokens, gain, common = [], [], []
     for _ in range(draws):
         a, b, delta, n, ca, cb = map(sum, zip(*rng.choices(clusters, k=len(clusters))))
-        tokens.append(_savings(a, b))
+        if a:
+            tokens.append(_savings(a, b))
         gain.append(round(100 * delta / n, 2))
         if ca:
             common.append(_savings(ca, cb))

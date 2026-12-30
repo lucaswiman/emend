@@ -6,15 +6,18 @@ import gzip
 from hashlib import sha256
 from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 import socket
 import sys
+import tempfile
 import threading
 import time
 
 from benchmarks.agent.curriculum import SPLITS, digest, release, select
+from benchmarks.agent.isolate import _implementation
 from benchmarks.agent.public_data import canonical
-from benchmarks.agent.rl import EmendEnv, replay
+from benchmarks.agent.rl import EmendEnv, FORMAT, replay
 from benchmarks.agent.run import LONG
 from benchmarks.compare_mcp import choose
 from benchmarks.compare_results import intervals
@@ -155,7 +158,7 @@ class Policy:
                                "in order, use one local instance per step, e.g. "
                                "`by\n  have : B X := A.toB\n  exact B.toC`. Replace the example names. "
                                "Use ⟨left, right⟩ for a conjunction. Submit just the proof term.")
-                else:
+                elif "edit" in self.guide.tools:
                     system += ("\nFor repeated calls use rewrite if offered. The pattern needs the old name "
                                "and a different $VARIABLE for each argument. The replacement uses the same "
                                "variables in the new order. For multiline literal changes use write with "
@@ -256,15 +259,25 @@ def _policy(header, initial, arm, name):
     return Policy(initial, arm, header["model"], seed, sampling=sampling, guided=header.get("guided", False))
 
 
+def valid_reply(request, reply):
+    from jsonschema.validators import validator_for
+
+    schema = request["response_format"]["schema"]
+    return validator_for(schema)(schema).is_valid(reply)
+
+
 def episode(header, arm, name, path):
     """Use the same sandbox and independent grader even for the model with no tools."""
-    started = time.monotonic()
+    deadline = time.monotonic() + LONG["timeout"]
     turns = []
     status = "ok"
     with EmendEnv(**_config(header, arm, name)) as env:
         initial, _ = env.reset(options={"id": name})
         policy = _policy(header, initial, arm, name)
         while True:
+            if not policy.remaining or time.monotonic() >= deadline:
+                status = "budget"
+                break
             request = policy.request()
             data = api(path, "/v1/chat/completions", request)
             if data is None:
@@ -272,7 +285,11 @@ def episode(header, arm, name, path):
                 break
             reply, prompt, generated = decode(data, policy.model)
             turns.append(dict(request=digest(request), prompt=prompt, generated=generated))
-            if reply is None:
+            # Wait for the server's usage, but never submit a late response.
+            if time.monotonic() >= deadline:
+                status = "late"
+                break
+            if not valid_reply(request, reply):
                 status = "incomplete"
                 break
             action = policy.action(reply)
@@ -285,9 +302,6 @@ def episode(header, arm, name, path):
             if arm == "direct":
                 break
             policy.advance(action, observation, generated)
-            if not policy.remaining or time.monotonic() - started >= LONG["timeout"]:
-                status = "budget"
-                break
         env.step({"name": "finish"})
         return dict(status=status, turns=turns, trace=env.trace())
 
@@ -295,46 +309,59 @@ def episode(header, arm, name, path):
 def check(header, arm, name, trial):
     """Reconstruct every model input and account for any controller-issued finish."""
     trace, turns = trial["trace"], trial["turns"]
+    if "implementation" in header and trace["runtime"]["implementation"] != header["implementation"]:
+        raise ValueError("Unexpected gym implementation")
     steps = trace["steps"]
-    if (trace["info"]["id"] != name or trace["config"] != _config(header, arm, name)
-            or not steps or not (steps[-1]["terminated"] or steps[-1]["truncated"])
+    if (trace["format"] != FORMAT or trace["release"] != header["release"]
+            or trace["info"]["id"] != name or trace["config"] != _config(header, arm, name)
+            or not steps or len(steps) > LONG["max_calls"]
+            or any(s["terminated"] or s["truncated"] or s["reward"] for s in steps[:-1])
             or arm == "direct" and len(turns) > 1):
         raise ValueError("Unexpected task, settings or incomplete rollout")
     status = trial["status"]
-    if status not in ("ok", "budget", "context", "incomplete", "truncated"):
+    stopped = status in ("budget", "context", "incomplete", "late")
+    if not stopped and status not in ("ok", "truncated"):
         raise ValueError("Unknown rollout status")
-    submitted = len(turns) - int(status == "incomplete")
-    if not 0 <= submitted <= len(steps) or (not turns and status != "context"):
+    submitted = len(turns) - int(status in ("incomplete", "late"))
+    if submitted < 0 or not turns and status not in ("context", "budget"):
         raise ValueError("Missing model response")
-    if submitted != len(steps):
-        if (len(steps) != submitted + 1 or steps[-1]["action"] != {"name": "finish"}
-                or (status == "ok" and arm != "direct")):
-            raise ValueError("Unexpected controller action")
-    elif status not in ("ok", "truncated") or bool(steps[-1]["truncated"]) != (status == "truncated"):
+    final = steps[-1]
+    finish = stopped or (arm == "direct" and status == "ok" and len(steps) > submitted)
+    if len(steps) != submitted + int(finish) or finish and final["action"] != {"name": "finish"}:
+        raise ValueError("Unexpected controller action")
+    end = (status != "truncated", status == "truncated")
+    if (final["terminated"], final["truncated"]) != end or final["reward"] not in (0, 1):
         raise ValueError("Unexpected rollout termination")
     policy = _policy(header, trace["initial"], arm, name)
     total = 0
     for i, turn in enumerate(turns):
         prompt, generated = turn["prompt"], turn["generated"]
-        if (turn["request"] != digest(policy.request()) or type(prompt) is not int or prompt < 1
+        request = policy.request()
+        if (turn["request"] != digest(request) or type(prompt) is not int or prompt < 1
                 or type(generated) is not int or not 1 <= generated <= policy.remaining):
             raise ValueError("Changed request or invalid usage")
         total += prompt + generated
         if i < submitted:
             step = steps[i]
-            if arm == "direct" and step["action"] != policy.action(step["action"]["arguments"]):
-                raise ValueError("Tool use in a direct response")
-            policy.advance(step["action"], step["observation"], generated)
+            action = step["action"]
+            reply = action.get("arguments") if arm == "direct" else action
+            if not valid_reply(request, reply) or action != policy.action(reply):
+                raise ValueError("Action outside the offered response schema")
+            policy.advance(action, step["observation"], generated)
     return dict(verified=bool(steps[-1]["reward"]), total_tokens=total)
+
+
+def completed(folder):
+    result = folder / "complete.json"
+    if not result.is_file():
+        raise ValueError(f"Inspect incomplete local task at {folder}")
+    return json.loads(result.read_bytes())
 
 
 def run_task(folder, header, item, path, play=episode):
     """A task is resumable only between complete triples. No automatic retries."""
-    result = folder / "complete.json"
     if folder.exists():
-        if not result.is_file():
-            raise ValueError(f"Inspect incomplete local task at {folder}")
-        return json.loads(result.read_bytes())
+        return completed(folder)
     folder.mkdir(mode=0o700)
     record = dict(item)
     for arm in item["order"]:
@@ -343,7 +370,7 @@ def run_task(folder, header, item, path, play=episode):
         print(item["id"], arm, trial["status"], trial["trace"]["steps"][-1]["reward"],
               len(trial["turns"]), flush=True)
         (folder / "progress.json").write_text(canonical(record))
-    (folder / "progress.json").rename(result)
+    (folder / "progress.json").rename(folder / "complete.json")
     return record
 
 
@@ -361,6 +388,12 @@ def summary(rows, families):
     return result
 
 
+def check_record(header, item, record):
+    if record.keys() != item.keys() | set(ARMS) or any(record[k] != v for k, v in item.items()):
+        raise ValueError("Incomplete or out-of-order local comparison")
+    return {arm: check(header, arm, item["id"], record[arm]) for arm in ARMS}
+
+
 def audit(header, records, jobs=0):
     split = header["split"]
     tasks = {t.id: t for t in subset(header)}
@@ -371,13 +404,10 @@ def audit(header, records, jobs=0):
     statuses = {a: Counter() for a in ARMS}
     identities = {}
     for item, record in zip(schedule(tasks.values(), header["seed"]), records, strict=True):
-        if record.keys() != item.keys() | set(ARMS) or any(record[k] != v for k, v in item.items()):
-            raise ValueError("Incomplete or out-of-order local comparison")
         task = tasks[item["id"]]
-        row = {"id": task.id}
+        row = {"id": task.id, **check_record(header, item, record)}
         for arm in ARMS:
             trial = record[arm]
-            row[arm] = check(header, arm, task.id, trial)
             statuses[arm][trial["status"]] += 1
             runtime = trial["trace"]["runtime"]
             if runtime != identities.setdefault((task.language, task.mathlib_only), runtime):
@@ -390,6 +420,8 @@ def audit(header, records, jobs=0):
             groups["programs"].append(row)
             is_stdio = json.loads(task.files["public.json"]).get("kind") == "stdio"
             groups["stdio" if is_stdio else "file"].append(row)
+    if len({r["implementation"] for r in identities.values()}) > 1:
+        raise ValueError("Mixed gym implementations")
     if jobs:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             traces = (r[a]["trace"] for r in records for a in ARMS)
@@ -399,13 +431,21 @@ def audit(header, records, jobs=0):
     return dict(statuses=statuses, groups={k: summary(v, families) for k, v in groups.items()})
 
 
+def publish(destination, data):
+    """Expose only complete bytes, with exclusive creation even on concurrent publication."""
+    with tempfile.NamedTemporaryFile(dir=destination.parent) as stream:
+        stream.write(data)
+        stream.flush()
+        os.link(stream.name, destination)
+
+
 def run(args):
     server = api(args.socket, "/props")
     models = api(args.socket, "/v1/models")["data"]
     if len(models) != 1 or server["total_slots"] != 1:
         raise ValueError("Use a single local model with --parallel 1")
     header = dict(model=models[0]["id"], template=digest(server["chat_template"]),
-                  sampling=args.sampling, guided=args.guided,
+                  sampling=args.sampling, guided=args.guided, implementation=_implementation(),
                   context=server["default_generation_settings"]["n_ctx"],
                   adapter=sha256(Path(__file__).read_bytes()).hexdigest(),
                   split=args.split, seed=args.seed, jobs=args.jobs, budget=LONG, release=release(args.split))
@@ -413,9 +453,17 @@ def run(args):
         header.update(task=args.task, per_suite=args.per_suite)
     plan = schedule(subset(header), args.seed)
     manifest = args.out / "protocol.json"
+    archive = args.out / "episodes.jsonl.gz"
     if args.resume:
         if json.loads(manifest.read_bytes()) != header:
             raise ValueError("Cannot resume with a changed protocol")
+        if archive.exists():
+            raise FileExistsError(archive)
+        # A later incomplete task must prevent sampling even the first missing one.
+        for i, item in enumerate(plan):
+            folder = args.out / str(i)
+            if folder.exists():
+                check_record(header, item, completed(folder))
     else:
         args.out.mkdir(mode=0o700, parents=True)
         manifest.write_text(canonical(header))
@@ -436,8 +484,7 @@ def run(args):
     result = audit(header, records)
     header["records_hash"] = digest(records)
     data = "\n".join(map(canonical, [header, *records])) + "\n"
-    with (args.out / "episodes.jsonl.gz").open("xb") as stream:
-        stream.write(gzip.compress(data.encode(), mtime=0))
+    publish(archive, gzip.compress(data.encode(), mtime=0))
     return result
 
 
