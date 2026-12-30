@@ -15,13 +15,18 @@ from benchmarks.agent.rl import EmendEnv, session
 
 
 def pi_field_error(event, schema):
-    """Reconstruct Pi 1.12's missing/unknown-field rejection before MCP dispatch."""
+    """Reconstruct Pi 1.12's field validation before MCP dispatch."""
     args = event["arguments"]
     if not event["error"] or not isinstance(args, dict):
         return False
     problems = [f"  - {k}: missing" for k in schema.get("required", ()) if k not in args]
     if schema.get("additionalProperties") is False:
         problems.extend(f"  - {k}: unknown field" for k in args if k not in schema["properties"])
+    for key, field in schema.get("properties", {}).items():
+        value = args.get(key)
+        limit = field.get("maxItems")
+        if isinstance(value, list) and limit is not None and len(value) > limit:
+            problems.append(f"  - {key}: expected at most {limit} items")
     if not problems:
         return False
     text = (f'Validation failed for tool "mcp__emend__{event["name"]}":\n'

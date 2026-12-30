@@ -366,6 +366,23 @@ def test_pi_preflight_requires_the_exact_client_error_and_matching_schema():
     assert not pi_field_error(dict(event, arguments={"source": "hello"}), schema)
 
 
+def test_pi_preflight_verifies_the_array_limit_from_the_tool_schema():
+    from benchmarks.agent.curriculum import digest
+    from benchmarks.replay_mcp import check_feedback
+
+    text = ('Validation failed for tool "mcp__emend__signatures":\n'
+            '  - names: expected at most 2 items\n\nReceived arguments:\n'
+            '{\n  "names": [\n    "A",\n    "B",\n    "C"\n  ]\n}')
+    event = dict(name="signatures", arguments={"names": ["A", "B", "C"]}, error=True, feedback=digest(text))
+    schema = {"properties": {"names": {"type": "array", "maxItems": 2}}}
+    assert check_feedback(1, event, "rejected", True, {"signatures": schema}) == 1
+    with pytest.raises(ValueError, match="different feedback"):
+        check_feedback(1, event, "accepted", False, {"signatures": schema})
+    schema["properties"]["names"]["maxItems"] = 3
+    with pytest.raises(ValueError, match="different feedback"):
+        check_feedback(1, event, "rejected", True, {"signatures": schema})
+
+
 def test_client_preflight_never_skips_later_feedback_or_grading(monkeypatch):
     from types import SimpleNamespace
     from benchmarks.agent.curriculum import digest
