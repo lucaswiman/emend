@@ -22,10 +22,11 @@ python -m benchmarks.agent.rl manifest
 python -m benchmarks.agent.results
 ```
 
-The wheel and an independent editable build produced identical native extensions on the test machine. The [training examples](examples/) use the reviewed runtime. For a study, build the specific revisions in the [study protocol](MCP_PROTOCOL.md#frozen-comparisons).
+The wheel and an independent editable build produced identical native extensions on the test machine. The [training examples](examples/) use the selected completion runtime. Use the current examples from this branch with the build at `780b469` or a checkout with the same implementation digest. For a study, build the specific revisions in the [study protocol](MCP_PROTOCOL.md#frozen-comparisons).
 
 | Use | Revision | Native extension SHA-256 |
 |---|---|---|
+| Completion and local model | `780b469` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
 | Reviewed runtime | `f410a29` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
 | Selected sampling build | `0905cb3` | `cdae8823f2d005e245306385449d3ccc76681190504dcd47ae6fb44106abbfd2` |
 | Original baseline | `3211595` | `a5096011b07344d7c89bdf0016fb6407f231c453db58756fa544e9dc15480aef` |
@@ -66,7 +67,7 @@ lean --version
 python -m benchmarks.agent.public_data indices
 ```
 
-Use the actual Lean binary on `PATH` for the offline workers. An elan shim cannot fetch a toolchain there. Workers mount compiled library directories read-only. They exclude the Topology by Example build from all Mathlib-only tasks. The exercise books and target source modules stay on the controller.
+Set the Lean paths **after** activating a virtual environment. Switching environments can restore an earlier `PATH`. Use the actual Lean binary for the offline workers. An elan shim cannot fetch a toolchain there. Workers mount compiled library directories read-only. They exclude the Topology by Example build from all Mathlib-only tasks. The exercise books and target source modules stay on the controller.
 
 ## Smoke tests and replay
 
