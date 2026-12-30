@@ -284,6 +284,9 @@ class LanguagePlugin:
 class NoOpImportHandler(ImportHandler):
     """Import handler that performs no operations (returns source unchanged)."""
 
+    def prepare_module_change(self, change: ModuleChange) -> str:
+        raise ValueError(f"Module relocation is unsupported for {change.source.suffix}")
+
     def extract_imports(self, source: str) -> str:
         return ""
 

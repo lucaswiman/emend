@@ -1,7 +1,19 @@
 """Tests for rename command (module mode)."""
 import pytest
 
-from emend.transform.rename_move import rename_module
+from emend.transform.rename_move import move_module, rename_module
+
+
+@pytest.mark.parametrize("extension", ["css", "dl", "html", "j2", "sql"])
+def test_unsupported_module_relocation_is_independent_of_source_text(tmp_path, extension):
+    # No candidate contains the old file stem, so validation must precede the scan.
+    module = tmp_path / f"theme.{extension}"
+    module.touch()
+    for operation in (rename_module, move_module):
+        for apply in (False, True):
+            with pytest.raises(ValueError, match="Module relocation is unsupported"):
+                operation(str(module), "other", str(tmp_path), apply=apply)
+    assert list(tmp_path.iterdir()) == [module]
 
 
 def test_rename_updates_module_bindings_without_rewriting_unrelated_strings(tmp_path):

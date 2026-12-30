@@ -177,6 +177,7 @@ Examples:
    emend edit rm api.py::deprecated_func --apply
    emend edit replace 'print($X)' 'logger.info($X)' src/ --apply
    emend edit rename models.py::User --to Account --apply
+   emend edit rename pkg/models.py --to entities --project .
    emend edit mv utils.py::helper helpers/core.py --apply
    emend edit cp workflow.py::Builder._build.helper tasks.py --dedent --apply
    emend edit batch refactor.yaml --apply
@@ -421,6 +422,22 @@ Separate servers can run in parallel.
 All profiles reject unrecognized arguments. Use JSON booleans for write
 flags. In the standard profile, ``transform`` also rejects filters for a
 different operation. To narrow a ``replace``, use ``where``.
+
+For a module rename, use the standard profile. For example,
+``transform(operation="rename", selector="pkg/models.py", to="entities")``
+shows the file rename and the import edits. Inspect both before repeating
+with ``apply=true``. Use a single new stem without a directory or extension.
+For a symbol, select ``pkg/models.py::User`` instead. The MCP no longer
+advertises ``no_hierarchy`` or ``unsure``, which had no effect.
+
+Module renames cover Python imports and exports, relative JavaScript and
+TypeScript imports, and Rust file modules. Review dynamic loads and macros
+separately. A Rust move across parent modules needs changes to the module
+declarations and is unsupported. For Lean, CSS, HTML, Jinja, SQL and Datalog,
+use ``edit`` or ``rewrite`` for changes inside files. When the server
+cannot find a project manifest or a Git root, it uses its working directory
+as the project boundary for sources underneath it.
+
 Omit ``check.paths`` for the whole project. Each explicit scope must
 select supported files. A named rule must be enabled and match the selected
 ``mode`` and ``kind``. A pattern the checker cannot compile for a selected

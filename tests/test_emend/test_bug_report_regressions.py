@@ -632,12 +632,8 @@ def test_move_symbol_split_import_preserves_utf8_prefix(tmp_path, emend_cmd):
 def test_rename_module_does_not_modify_unrelated_bare_name_strings(tmp_path, run_emend_cmd):
     """Renaming a module must not modify string literals in unrelated files.
 
-    The third pass of ``_rename_module_references`` scans ALL project files for
-    string-literal occurrences of the module name.  When the bare module name
-    (e.g. ``"models"``) appears as an exact-match standalone string in a file
-    that has *no* import relationship with the renamed module, it should be left
-    alone.  A string like ``TABLE = "models"`` in an unrelated file is almost
-    certainly NOT a reference to the Python module.
+    A comment mentioning the module makes this file a scan candidate.
+    Its table name has no import relationship with the module.
     """
     pkg = tmp_path / "pkg"
     pkg.mkdir()
