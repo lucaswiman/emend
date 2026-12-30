@@ -45,6 +45,10 @@ def validate(records, plan, thinking, retries=None):
                 if not session or row["status"] not in STATUSES or type(row["verified"]) is not bool:
                     raise ValueError(f"Invalid outcome for {spec['id']}")
                 validate_meter(row, effort(thinking, arm))
+                if "proof_stop_requests" in row:
+                    if (not spec["id"].startswith("lean/") or row["status"] != "ok"
+                            or not any(a["name"] == "prove" and a["error"] is False for a in row["actions"])):
+                        raise ValueError("Proof termination without a completed proof submission")
             if not failed:
                 active.append(pair)
                 break
@@ -67,6 +71,7 @@ def summarize(rows):
         values = [p[arm] for p in rows]
         result[arm] = dict(
             solved=sum(v["verified"] for v in values),
+            proof_stops=sum("proof_stop_requests" in v for v in values),
             calls=sum(len(v["actions"]) for v in values),
             common_tokens=sum(p[arm]["total_tokens"] for p in both),
             statuses=dict(Counter(v["status"] for v in values)),
@@ -162,6 +167,12 @@ def read_trial(path, task, arm, header):
         if call["tool"] == "mcp__emend__prove" and call.get("result", "").startswith("Rejected"):
             actions[-1]["rejected"] = True
     saved["actions"] = actions
+    if "proof_stop_requests" in row:
+        if not any(c.get("error") is False and c["tool"] == "mcp__emend__prove"
+                   and (c["result"] == "VERIFIED" or c["result"].startswith("Rejected. 0 attempts left."))
+                   for c in row["calls"]):
+            raise ValueError(f"Unconfirmed proof termination for {task.id}")
+        saved["proof_stop_requests"] = row["proof_stop_requests"]
     final = task.files.copy()
     if task.language == "lean":
         accepted = [(i, c["args"]["proof"]) for i, c in enumerate(row["calls"], 1)

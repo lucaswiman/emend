@@ -41,6 +41,12 @@ For uncertainty estimates, resample whole `(suite, family)` clusters, retaining 
 
 ### Final replication
 
+The RL environment ends a Lean episode as soon as the compiler accepts a proof or the last attempt fails. Older Pi runs could spend another full context on an acknowledgment. For `stop-train` and the final runtime, the new Pi policy stops at this same boundary. It leaves the task statement, tools, proof attempts, checks and reward unchanged. Programming agents can keep editing even after their public tests pass.
+
+The `stop-train` integration check pairs `817af2a` with the stop hook on `--split train --languages lean --per-suite 4 --thinking off --jobs 2 --seed 999107 --retries 2`. Use the same brief prompt on both sides. Require independent grading, replay and confirmed usage before retaining the hook. This check concerns termination and metering, independently of the prompt selection rule.
+
+The hook uses Pi 1.12's `turn_end` event after a terminal verifier response. It counts requests independently using `before_provider_request`. Pi emits a local cancellation with no provider level and zero tokens. Treat it as a local event only if all tool calls have completed, the server returned `VERIFIED` or a final rejection, the session settles as cancelled, and the hook reports exactly as many requests as the observer recorded metered turns. The archive records `proof_stop_requests` for these episodes. A genuine interruption receives no such credit.
+
 Run `final-off` once on all 855 tasks with `3211595` at low reasoning against the finished runtime with reasoning off. Use `--seed 622901 --split all --thinking low --after-thinking off --jobs 5 --retries 2`. Choose the prompt by the training rule above, freeze the implementation and record its Git revision before sampling. Keep this run separate from `direct-off`. The primary measures remain total tokens across all pairs and verified count, with common successes as a sensitivity check. This is a replication on a known task set. The first complete result and portions of the direct runs were available when planning it.
 
 The report also separates programming tasks (`programs`) by public fixture type. `stdio` is whole-program submission and `file` is the remaining file editing tasks. Inspect both when comparing raw and assisted agents, since only the latter group of programming tasks exposes different tools in that comparison.

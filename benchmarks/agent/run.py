@@ -172,7 +172,8 @@ def episode(task, arm, out, index, model, thinking, budget):
             workspace = Path(tmp) / "trial"
             write_sources(workspace, task.files)
             flags = agent_args(model, thinking, prompt, request)
-            with connection(worker(workspace, task, arm, "serve", index, budget)) as prefix:
+            server = worker(workspace, task, arm, "serve", index, budget)
+            with connection(server, proof=task.language == "lean") as prefix:
                 limits = {k: budget[k] for k in ("timeout", "max_output", "max_calls")}
                 result.update(run_agent([*prefix, *flags], **limits))
             files = read_sources(workspace, task.files)

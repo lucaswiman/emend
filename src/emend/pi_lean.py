@@ -124,7 +124,7 @@ def solve(args, task: str, prompt: str | None):
         index.write_bytes(catalog)
         worker = [*python_command(), "-m", "emend.pi_lean", target.selector]
         with connection([*box, "--ro-bind", str(index), "/catalog", "--", *worker,
-                         "serve", str(args.attempts)]) as prefix:
+                         "serve", str(args.attempts)], proof=True) as prefix:
             result = run_agent([*prefix, *flags], timeout=args.timeout,
                                max_calls=args.max_calls, max_output=args.max_output)
         result.update(verified=False, applied=False)

@@ -66,8 +66,33 @@ def python_command():
     return [str(runtime()[0]), "-B", "-s"]
 
 
+# A proof cannot change after the verifier accepts it or the budget runs
+# out. Stop at that turn boundary, before Pi requests a closing message.
+# The observer checks the request count against the metered provider turns.
+_PROOF_STOP = """
+export default function (pi) {
+  let requests = 0, done = false
+  pi.on("before_provider_request", () => { requests++ })
+  pi.on("turn_end", (event, ctx) => {
+    for (const r of event.toolResults) {
+      if (r.toolName !== "mcp__emend__prove" || r.isError) continue
+      const text = r.content.find(c => c.type === "text")?.text
+      if (text === "VERIFIED" || text?.startsWith("Rejected. 0 attempts left.")) {
+        done = true
+        ctx.abort()
+        break
+      }
+    }
+  })
+  pi.on("agent_settled", () => {
+    if (done) console.error("EMEND_PROOF_REQUESTS=" + requests)
+  })
+}
+"""
+
+
 @contextmanager
-def connection(server):
+def connection(server, *, proof=False):
     """One client, one disposable server, no ports or shared writable mounts."""
     with tempfile.TemporaryDirectory(prefix="emend-ipc-") as folder, socket.socket(socket.AF_UNIX) as sock:
         endpoint = str(Path(folder) / "mcp")
@@ -85,7 +110,8 @@ def connection(server):
                     except TimeoutError:
                         continue
                     with client, tempfile.TemporaryFile() as stderr:
-                        with subprocess.Popen(server, stdin=client, stdout=client, stderr=stderr) as proc:
+                        fd = client.fileno()
+                        with subprocess.Popen(server, stdin=fd, stdout=fd, stderr=stderr) as proc:
                             while proc.poll() is None and not done.wait(.2):
                                 pass
                             if proc.poll() is None:
@@ -103,11 +129,16 @@ def connection(server):
             except Exception as exc:
                 errors.append(str(exc))
 
+        flags = []
+        if proof:
+            hook = Path(folder) / "proof-stop.js"
+            hook.write_text(_PROOF_STOP)
+            flags = ["--extension", str(hook)]
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         try:
             yield ["pi-sandbox", "--ro", folder, "--mcp",
-                   "emend=" + shlex.join(["/usr/bin/nc.openbsd", "-U", endpoint]), "--"]
+                   "emend=" + shlex.join(["/usr/bin/nc.openbsd", "-U", endpoint]), "--", *flags]
         finally:
             done.set()
             thread.join(5)

@@ -57,7 +57,9 @@ def effort(thinking, arm):
 def validate_meter(row, thinking):
     level = {"off": "none", "minimal": "low"}.get(thinking, thinking)
     turns = row["turns"]
+    requests = row.get("proof_stop_requests", turns)
     if (type(turns) is not int or turns <= 0 or row["reported_turns"] != turns
+            or type(requests) is not int or requests != turns
             or row["provider_levels"] != {level: turns}
             or (level == "none" and row["reasoning"] != 0)
             or any(type(row[k]) is not int or row[k] < 0 for k in (*TOKENS, "reasoning", "total_tokens"))

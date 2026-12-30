@@ -81,6 +81,41 @@ def test_incomplete_session_is_not_a_model_loss(code):
     assert run_agent([sys.executable, "-c", code], timeout=10)["status"] == "error"
 
 
+@pytest.mark.parametrize("result,requests,extra,status", [
+    ("VERIFIED", 1, 0, "ok"),
+    ("Rejected. 0 attempts left.\nproof 1:3 unsolved", 1, 0, "ok"),
+    ("Rejected. 1 attempt left.", 1, 0, "error"),
+    ("VERIFIED", 0, 0, "error"),
+    ("VERIFIED", 2, 0, "error"),
+    ("VERIFIED", 1, 7, "error"),
+])
+def test_lean_terminal_stop_requires_verifier_and_matching_request_count(result, requests, extra, status):
+    import json
+
+    events = [
+        {"type": "session", "id": "one"},
+        {"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "toolUse", "providerThinkingLevel": "none",
+            "usage": {"input": 300, "output": 55, "totalTokens": 355}}},
+        {"type": "tool_execution_start", "toolCallId": "p", "toolName": "mcp__emend__prove",
+         "args": {"proof": "by trivial"}},
+        {"type": "tool_execution_end", "toolCallId": "p", "isError": False,
+         "result": {"content": [{"type": "text", "text": result}]}},
+        {"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "aborted", "usage": {"input": extra, "totalTokens": extra}}},
+        {"type": "agent_settled", "aborted": True},
+    ]
+    stream = "\n".join(map(json.dumps, events))
+    code = f"import sys; print({stream!r}); print('EMEND_PROOF_REQUESTS={requests}', file=sys.stderr)"
+    row = run_agent([sys.executable, "-c", code], timeout=5)
+    assert row["status"] == status
+    assert row["total_tokens"] == 355 + extra
+    if status == "ok":
+        assert row["proof_stop_requests"] == row["reported_turns"] == row["turns"] == 1
+    else:
+        assert "proof_stop_requests" not in row
+
+
 def test_lean_trial_masks_only_selected_proof(tmp_path):
     from emend.pi_lean import Target
 

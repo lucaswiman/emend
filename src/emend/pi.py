@@ -83,6 +83,22 @@ def _visible(content):
     return "\n".join(item.get("text", "") for item in content if item.get("type") == "text")
 
 
+def _proof_cancellation(msg, row):
+    """Pi 1.12 emits an empty assistant event when the turn-end hook stops the loop."""
+    if msg.get("stopReason") != "aborted" or msg.get("providerThinkingLevel") is not None:
+        return False
+    usage = msg.get("usage", {})
+    if usage.get("totalTokens") != 0 or any(
+        usage.get(k, 0) for k in ("input", "cacheRead", "cacheWrite", "output", "reasoning")
+    ):
+        return False
+    return row.get("finish") == "toolUse" and any(
+        c["tool"] == "mcp__emend__prove" and c.get("error") is False
+        and (c["result"] == "VERIFIED" or c["result"].startswith("Rejected. 0 attempts left."))
+        for c in row["calls"]
+    )
+
+
 def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
               max_calls: int | None = None, max_output: int | None = None) -> dict:
     """Collect public tool interactions and usage. Discard reasoning and raw events.
@@ -123,6 +139,7 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
         timer = threading.Timer(timeout, halt, args=("timeout",))
         timer.start()
         settled = False
+        cancelled = False
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
@@ -140,6 +157,9 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
                         row["error"] = "Pi changed models during the session"
                         halt("error")
                         break
+                    if not calls and not cancelled and _proof_cancellation(msg, row):
+                        cancelled = True
+                        continue
                     row["turns"] += 1
                     row["text"] = _visible(msg.get("content", []))
                     row["finish"] = msg.get("stopReason")
@@ -179,18 +199,27 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
                     call["result"] = _visible(event["result"].get("content", []))
                     call["ms"] = event.get("durationMs")
                 elif kind == "agent_settled":
-                    settled = not event["aborted"]
+                    settled = not event["aborted"] and not cancelled
                     # Pi can keep its MCP event loop alive after the final event.
                     try:
                         proc.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
                         halt("settled")
+                    if event["aborted"] and cancelled and row["finish"] == "toolUse":
+                        errors.seek(0)
+                        counts = [s.strip() for s in errors if s.startswith(b"EMEND_PROOF_REQUESTS=")]
+                        expected = f"EMEND_PROOF_REQUESTS={row['turns']}".encode()
+                        if counts == [expected] and row["turns"] == row["reported_turns"]:
+                            row.update(proof_stop_requests=row["turns"], finish="proof")
+                            settled = True
+                        else:
+                            row["error"] = "Could not confirm provider usage at proof termination"
                     break
             code = proc.wait()
             if stop and stop != "settled":
                 row["status"] = stop
             elif (settled and not calls and (not code or stop == "settled") and row["session"]
-                  and row.get("finish") == "stop"):
+                  and (row.get("finish") == "stop" or row.get("proof_stop_requests"))):
                 row["status"] = "ok"
             else:
                 errors.seek(0)

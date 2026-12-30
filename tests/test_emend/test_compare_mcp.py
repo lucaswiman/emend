@@ -193,6 +193,10 @@ def test_lower_effort_requires_confirmation_on_each_turn_of_the_correct_arm():
         validate([pair], plan, levels)
     pair["after"]["reasoning"] = 0
     assert validate([pair], plan, levels) == ([pair], [])
+    pair["after"]["proof_stop_requests"] = 2
+    with pytest.raises(ValueError, match="provider"):
+        validate([pair], plan, levels)
+    del pair["after"]["proof_stop_requests"]
     with pytest.raises(ValueError, match="provider level"):
         validate([pair], plan, {"before": "off", "after": "low"})
     for extra in ({"low": 1}, {"none": 1, "low": 1}, {}):
