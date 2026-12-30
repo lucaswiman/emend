@@ -89,6 +89,42 @@ The earlier active control uses reasoning off and predates Pi's terminal proof h
 
 This is a follow-up on a known curriculum, planned with the complete direct results and partial `control-off` and `final-off` results available. Use fresh sessions for all 855 pairs and keep all scored attempts. Use the same primary measures and family intervals. Report Lean, file edits and identical-action input/output tasks separately. Retain the results regardless of direction. No runtime or prompt changes will be selected on these runs.
 
+Check the starting observations on either control build from its own root. This exercises both MCP servers on each task. It compares the full shared action schemas, prompts and remaining budgets. The proof tools can also change subsequent responses.
+
+```bash
+python - <<'PY' > observations.jsonl
+from collections import Counter
+import json
+import sys
+
+from benchmarks.agent.curriculum import digest, select
+from benchmarks.agent.rl import EmendEnv
+from benchmarks.agent.run import LONG, system
+
+counts = Counter()
+for split in ("train", "dev", "test"):
+    with EmendEnv(split=split, arm="raw") as raw, EmendEnv(split=split) as assisted:
+        for task in select(split=split):
+            base, info = raw.reset(options={"id": task.id})
+            obs, check = assisted.reset(options={"id": task.id})
+            assert check == info and info["id"] == task.id
+            kind = "lean" if task.language == "lean" else json.loads(task.files["public.json"]).get("kind")
+            extra = {"lean": "goals", "stdio": None}.get(kind, "rewrite")
+            changed = obs["prompt"] != base["prompt"]
+            if changed:
+                assert extra == "rewrite" and obs["prompt"].startswith(base["prompt"] + "\n--- End of source ---\nRepeated calls")
+                counts["with_patterns"] += 1
+            common = [t for t in obs["tools"] if t["name"] != extra]
+            assert base == dict(obs, tools=common, prompt=base["prompt"])
+            assert len(obs["tools"]) == len(common) + (extra is not None)
+            counts[extra or "identical"] += 1
+            print(json.dumps([task.id, digest(base), digest(obs), digest(system(task, LONG))]), flush=True)
+assert counts["identical"] == 360 and counts["goals"] == 321 and counts["rewrite"] == 174
+print(counts, file=sys.stderr)
+PY
+sha256sum observations.jsonl
+```
+
 ### Interpreting tool activity
 
 The report includes `tools` (calls by name), `tool_errors` (responses marked as errors by Pi, including argument validation), `sessions_with_tool_errors` and `unanswered_calls` (no response recorded). A negative test or a rejected proof is ordinary feedback. The `rejected_proofs` count tracks the latter separately. A missing match or an edit that returns an explanation in normal text can also require a retry. The counts only cover observable calls and protocol errors. These diagnostics were added after `direct-low`.

@@ -69,6 +69,10 @@ At `3b1552f` and `0905cb3` a [control with the correct rewrite templates](MCP_PR
 
 ## Offline controls on the selected build
 
+The starting states were identical on all 855 tasks between `3b1552f` and `0905cb3`. The [reset check](MCP_PROTOCOL.md#isolate-the-reasoning-setting) produced the same `initial.jsonl` SHA-256 on each build, `c97284810068652cdf6832f97b11f49980645a9e75b3ec6dda70b4fed04a71f5`.
+
+Within `0905cb3` the [active control check](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning) found identical observations on all 360 complete programs. The assisted policy gained `goals` on the 321 Lean tasks and `rewrite` on the 174 file edits. It also saw repeated-call hints on 112 files, including all 111 SDK migrations. The digest of `observations.jsonl` was `c782eb151d5a6ee446f3cac5b8c69a66c128daf23e12d03e7fca8c1d7c001858`.
+
 On `0905cb3` the [fixture checks](REPRODUCE.md) covered all 855 tasks. They establish that each task has at least one accepted submission.
 
 * All 534 programming reference solutions passed. Every unchanged starter failed. We also checked old clients against their old SDK when supplied.
