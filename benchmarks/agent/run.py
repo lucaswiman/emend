@@ -36,6 +36,12 @@ and work backwards, checking each missing hypothesis. Prefer a short chain of ex
 theorems to unfolding definitions. Use each step in order. Write have, not haveI or letI.
 For a negation use intro, then derive a contradiction with the negative hypothesis.
 If a search misses, try one short fragment of a different name."""
+TRANSFERS = """
+For a map, derive the property on its original space, use the transfer theorem with the
+explicit map hypotheses in order, then derive the consequences on the other space.
+For paired goals establish the common facts once and finish with exact ⟨..., ...⟩.
+For a negative goal introduce the missing instance, derive the forbidden conclusion, then
+apply the negative hypothesis. Check both the type and direction of each map."""
 CODE = """Use read to inspect your file. For repeated calls, if rewrite is available, try it FIRST.
 It works for Python, Rust and TypeScript. One rewrite changes every occurrence.
 Example: pattern="old($A, $B)", replacement="new(($A) + 1, $B)". Nested arguments work.
@@ -49,6 +55,9 @@ For a witness construct it with refine and solve each obligation. Use the compil
 context and errors to repair your proof. When stuck try a genuinely different strategy.
 No sorry, admit, native_decide, commands, declarations, IO or extra axioms.
 Use prove with your entire proof beginning with by. Stop on VERIFIED."""
+STDIO = """Use read to inspect the starter and write to submit the whole program.
+No third-party libraries or external state. Follow the input and output formats exactly.
+Edits run the two public tests. Think through edge cases before you finish."""
 
 
 def sha(data):
@@ -76,7 +85,8 @@ def grading_input(task, files, proof):
     if files["public.json"] != task.files["public.json"]:
         raise ValueError("Agent modified public fixtures")
     data = json.loads(task.tests)
-    return json.dumps({k: data[k] for k in ("cases", "endpoint", "prelude", "functions", "fixed")})
+    keys = ("cases", "endpoint", "prelude", "functions", "fixed", "kind", "count")
+    return json.dumps({k: data[k] for k in keys if k in data})
 
 
 def grade(task, arm, files, proof, index, budget=LONG):
@@ -96,10 +106,14 @@ def grade(task, arm, files, proof, index, budget=LONG):
 
 def system(task, budget):
     language = LEAN if task.language == "lean" else CODE
-    if task.suite == "routes":
+    if task.suite in ("routes", "transfers"):
         language += ROUTES
+    if task.suite == "transfers":
+        language += TRANSFERS
     if task.suite in ("checkpoints", "workbook"):
         language = PROOF
+    elif task.suite == "rlvr":
+        language = STDIO
     return (BASE + "\n" + language).format(**budget)
 
 
@@ -153,7 +167,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--split", default="dev", choices=["dev", "test"])
     parser.add_argument("--language", default="lean", choices=["lean", *SUFFIX])
-    parser.add_argument("--suite", choices=["topology", "routes", "checkpoints"], default="topology")
+    parser.add_argument("--suite", choices=["topology", "routes", "transfers", "checkpoints"], default="topology")
     parser.add_argument("--long", action="store_true", help="40 calls, 16 proofs, 12k tokens, 15 min")
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--index", type=Path)
@@ -167,7 +181,7 @@ def main():
     if args.suite == "checkpoints":
         tasks = [public_lean(row, "checkpoints") for row in read_rows("tbe")]
     elif args.language == "lean":
-        tasks = TASKS if args.suite == "topology" else workbook("Routes")
+        tasks = TASKS if args.suite == "topology" else workbook(args.suite.capitalize())
     else:
         tasks = programs(args.language)
     selected = [t for t in tasks if t.split == args.split and t.language == args.language

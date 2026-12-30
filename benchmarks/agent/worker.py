@@ -39,8 +39,8 @@ if __name__ == "__main__":
             serve(target, "/signatures", arm == "emend", int(attempts), inspect="inspect" in extra)
         elif mode == "state":
             from emend.component_selector import parse_extended_selector
-            from emend.transform import initial_proof_state
-            print(json.dumps(initial_proof_state(parse_extended_selector(target))))
+            from emend.mcp.proof import opening_state
+            print(json.dumps(opening_state(parse_extended_selector(target))))
         elif mode == "control":
             from emend.component_selector import parse_extended_selector
             from emend.transform import verify_component_edit

@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 from emend import emend_core
-from emend.languages.lean.premises import plan
+from emend.languages.lean.premises import joint_plan
 from .isolate import write_sources
 from .run import grade, worker, LONG
 from .tasks import workbook
@@ -32,13 +32,47 @@ def script(target, steps):
     return "\n".join(lines)
 
 
-def initial_goal(task, index):
+def scripted_proof(goals, catalog):
+    """Literal rendering of the same plan, with no reference or model input."""
+    steps = joint_plan(catalog, goals)
+    if not steps or len(goals) > 2:
+        return None, 0
+    if len(goals) == 1 and not any(r.get("maps") for r in steps):
+        return script(goals[0]["goal"], steps), len(steps)
+    lines = ["by"]
+    negated = goals[0]["goal"].startswith("¬")
+    if negated:
+        lines.append("  intro step")
+    facts = {v.split()[0].rsplit(".", 1)[-1] + " " + " ".join(v.split()[1:]): k
+             for k, v in goals[0]["hypotheses"].items()}
+    for rule in steps:
+        if "maps" in rule:
+            args = []
+            for name, slots in zip(rule["needs"], rule["transfer"]["needs"]):
+                if all(i >= 2 for i in slots):
+                    key = " ".join([name, *(rule["maps"][i-2] for i in slots)])
+                    args.append(facts.get(key, "(by assumption)"))
+        else:
+            args = ["(by assumption)"] * rule["explicit"]
+        term = " ".join([rule["name"], *args])
+        prop = rule["head"] + " " + rule["carrier"]
+        lines.append(f"  have : {prop} := {term}")
+    if negated:
+        lines.append(f"  exact ‹¬ {prop}› this")
+    elif len(goals) == 2:
+        lines.append("  exact ⟨by assumption, by assumption⟩")
+    else:
+        lines.append("  exact this")
+    return "\n".join(lines), len(steps)
+
+
+def initial_goals(task, index):
     with tempfile.TemporaryDirectory(prefix="emend-state-") as tmp:
         workspace = Path(tmp) / "trial"
         write_sources(workspace, task.files)
         command = worker(workspace, task, "emend", "state", index, LONG)
         result = subprocess.check_output(command, timeout=90)
-        return json.loads(result)["goals"][0]
+        return json.loads(result)["goals"]
 
 
 def validate(task, index, catalog, reference):
@@ -48,20 +82,19 @@ def validate(task, index, catalog, reference):
     result = check(reference)
     if not result["verified"] or result.get("warnings"):
         raise ValueError(f"Invalid reference {task.name}: {result}")
-    goal = initial_goal(task, index)
-    steps = plan(catalog, goal)
-    candidate = script(goal["goal"], steps)
+    goals = initial_goals(task, index)
+    candidate, length = scripted_proof(goals, catalog)
     return dict(task=task.name, family=task.family, split=task.split,
                 reference=True, infer=check("by infer_instance")["verified"],
                 exact=check("by exact?")["verified"], script=check(candidate)["verified"],
-                candidate=candidate, steps=len(steps))
+                candidate=candidate, steps=length)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--book", choices=["Topology", "Routes"], default="Routes")
+    parser.add_argument("--book", choices=["Topology", "Routes", "Transfers"], default="Routes")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     catalog = [json.loads(line) for line in args.index.read_text().split("\n") if line]

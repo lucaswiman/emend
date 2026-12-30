@@ -4,24 +4,13 @@ from pathlib import Path
 
 import emend.emend_core as core
 
-MODULES = ["TopologyByExample.Theorems." + name for name in (
-    "Connectedness", "ConnectednessExtremes", "Separation", "SeparationVariants",
-    "CountableChainCondition", "Compactness", "CompactnessVariants", "Paracompactness",
-    "UniqueSequentialLimits", "SmallClasses", "ArcConnectedness", "CofiniteTopology")]
-ROUTE_MODULES = MODULES + ["TopologyByExample.Theorems." + name for name in (
-    "CollectionwiseNormal", "Disconnectedness", "CompactParacompactTransfers", "FullNormality",
-    "FullNormalityTransfers", "HasClosedPoint", "Indiscrete", "Metacompactness",
-    "NormalParacompactScattered", "ParacompactScattered", "Submetrizable", "UltraconnectedMetacompact",
-    "ZeroSetCompactness", "NormalCountablyMetacompact", "SelectionImages", "SigmaDiscreteBase")]
-
-
-def header(modules):
-    return "".join(f"import {m}\n" for m in modules) + """
-open Set Topology TopologicalSpace TopologyByExample
-set_option autoImplicit false
-universe u v
-
-"""
+def header(book):
+    """Use the exact import block of a reviewed workbook, excluding its introduction."""
+    source = Path(__file__).with_name(book + ".lean").read_text()
+    prefix = source.split("namespace EmendExamples", 1)[0].partition("-/")[2].lstrip()
+    if not prefix.startswith("import ") or core.declaration_ranges(prefix, "proof", "lean"):
+        raise ValueError(f"Unexpected declarations in the header of {book}")
+    return prefix
 
 
 @dataclass(frozen=True)
@@ -52,7 +41,7 @@ def public_lean(row, suite):
 
 
 def topology(name, statement, argument, *, split="test", family=None, suite="topology"):
-    source = header(ROUTE_MODULES if suite == "routes" else MODULES)
+    source = header(suite.capitalize())
     source += "theorem trial " + statement + " := by sorry\n"
     question = "Formalize this argument. " + argument if argument else "Prove this Lean theorem."
     return Task(name, family or name, split, "lean", {"Task.lean": source},
@@ -88,9 +77,13 @@ def workbook(book="Topology"):
         declaration = raw[left:item["component"][0]].decode().rstrip()
         if not declaration.startswith("theorem " + name + " ") or not declaration.endswith(":="):
             raise ValueError(f"Missing exercise signature: {name}")
+        family = name.split("_")[0]
+        if book == "Transfers":
+            # Different map hypotheses can transfer the same property.
+            family = {"quotient": "normal", "closed": "full", "retract": "meta"}.get(family, family)
         yield topology(name, declaration.removeprefix("theorem " + name + " ").removesuffix(":=").strip(),
                        comment[3:-2].strip() if book == "Topology" else "",
-                       family=name.split("_")[0], split="dev" if name.startswith("dev_") else "test",
+                       family=family, split="dev" if name.startswith("dev_") else "test",
                        suite=book.lower())
         start = right
 

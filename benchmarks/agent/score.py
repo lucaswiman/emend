@@ -56,10 +56,9 @@ def load_block(directories, control="raw", treatment="emend"):
     return data, excluded
 
 
-def paired(rows, control="raw", treatment="emend"):
+def _matched(rows, control, treatment):
     sessions = set()
     pairs = defaultdict(dict)
-    families = defaultdict(list)
     for r in rows:
         if r["arm"] not in {control, treatment}:
             raise ValueError("Unexpected arm")
@@ -71,13 +70,19 @@ def paired(rows, control="raw", treatment="emend"):
         pairs[r["task"]][r["arm"]] = r
     if not pairs:
         raise ValueError("No results")
-    wins = losses = both = 0
     for key, pair in pairs.items():
         if set(pair) != {control, treatment}:
             raise ValueError(f"Missing counterpart for {key}")
         a, b = pair[control], pair[treatment]
         if any(a.get(k) != b.get(k) for k in MATCH):
             raise ValueError(f"Unmatched pair for {key}")
+        yield a, b
+
+
+def paired(rows, control="raw", treatment="emend"):
+    families = defaultdict(list)
+    wins = losses = both = 0
+    for a, b in _matched(rows, control, treatment):
         x, y = a["verified"], b["verified"]
         wins += y and not x
         losses += x and not y
@@ -85,6 +90,29 @@ def paired(rows, control="raw", treatment="emend"):
         families[a["family"]].append(int(y) - int(x))
     n = wins + losses
     p = 2 * sum(comb(n, k) for k in range(min(wins, losses) + 1)) / (2**n)
+    return {"tasks": sum(map(len, families.values())), "families": len(families),
+            control: losses + both, treatment: wins + both, "both": both,
+            "wins": wins, "losses": losses, "p": min(1., p), **_clustered(families)}
+
+
+def efficiency(rows, control="raw", treatment="emend"):
+    """Restricted calls saved. Equivalent to summing the success-rate difference over all prefixes."""
+    def cost(row):
+        cap = row["budget"]["max_calls"]
+        if not row["verified"]:
+            return cap + 1
+        first = row["first_success"]
+        if type(first) is not int or not 1 <= first <= cap:
+            raise ValueError("Missing or out-of-range first success")
+        return first
+
+    families = defaultdict(list)
+    for a, b in _matched(rows, control, treatment):
+        families[a["family"]].append(cost(a) - cost(b))
+    return _clustered(families)
+
+
+def _clustered(families):
     rng = random.Random(301)
     # Swap the two arms for whole families. A pair of similar theorems is
     # not two independent votes just because they have different task IDs.
@@ -99,10 +127,7 @@ def paired(rows, control="raw", treatment="emend"):
     extreme = sum(c for value, c in counts.items() if abs(value) >= abs(sum(exact)))
     means = list(map(float, exact))
     draws = sorted(sum(rng.choices(means, k=len(means))) / len(means) for _ in range(10000))
-    return {"tasks": len(pairs), "families": len(families),
-            control: losses + both, treatment: wins + both, "both": both,
-            "wins": wins, "losses": losses, "p": min(1., p),
-            "family_p": extreme / (2**len(exact)),
+    return {"family_p": extreme / (2**len(exact)),
             "family_gain": round(sum(means) / len(means), 4),
             "family_ci95": [round(draws[i], 4) for i in (249, 9749)]}
 
@@ -117,4 +142,7 @@ if __name__ == "__main__":
     if excluded:
         print("Replaced infrastructure pairs", sorted({r["task"] for r in excluded}))
     for lang in sorted({r["language"] for r in data}):
-        print(lang, paired([r for r in data if r["language"] == lang], args.control, args.treatment))
+        rows = [r for r in data if r["language"] == lang]
+        print(lang, paired(rows, args.control, args.treatment))
+        if lang == "lean":
+            print("Restricted calls saved", efficiency(rows, args.control, args.treatment))

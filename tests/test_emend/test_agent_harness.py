@@ -57,6 +57,56 @@ def test_script_baseline_has_only_one_attempt_and_no_answer_input():
     assert script("Done α", []) is None
 
 
+def test_transfer_planner_tracks_types_and_actual_maps():
+    from emend.languages.lean.premises import plan
+
+    def rule(head, *needs, transfer=None):
+        return dict(name="P." + head, head=head, type="public", needs=list(needs),
+                    unary=transfer is None, transfer=transfer)
+
+    data = [rule("A", "P"), rule("B", "A", "Continuous", "Injective",
+                                transfer={"needs": [[1], [2], [2]], "target": 0}),
+            rule("Z", "B", "Q")]
+    hyps = {"p": "P Y", "q": "Q X", "e": "X → Y", "h": "Continuous e",
+            "i": "Function.Injective e"}
+    goal = {"goal": "Z X", "hypotheses": hyps}
+    path = plan(data, goal)
+    assert [(step["head"], step["carrier"]) for step in path] == [("A", "Y"), ("B", "X"), ("Z", "X")]
+    assert path[1]["maps"] == ["e"]
+    for change in [dict(h="Continuous f", f="X → Y"), dict(e="Y → X"), dict(q="Q Y"),
+                   dict(i="¬ Function.Injective e"), dict(p="P X")]:
+        assert plan(data, dict(goal, hypotheses={**hyps, **change})) == []
+    assert plan(data, {"goal": "¬P Y", "hypotheses": {**hyps, "p": "¬ Z X"}}) == path
+
+
+def test_retract_requires_a_matching_pair_of_maps():
+    from emend.languages.lean.premises import plan
+
+    rule = dict(name="P.retract", head="P", type="public",
+                needs=["P", "Continuous", "Continuous", "LeftInverse"],
+                transfer={"needs": [[1], [2], [3], [3, 2]], "target": 0})
+    hyps = {"p": "P Y", "e": "X → Y", "r": "Y → X", "he": "Continuous e",
+            "hr": "Continuous r", "inv": "Function.LeftInverse r e"}
+    goal = {"goal": "P X", "hypotheses": hyps}
+    assert plan([rule], goal)[0]["maps"] == ["e", "r"]
+    for change in [dict(inv="Function.LeftInverse e r"), dict(r="X → Y"), dict(hr="Continuous e")]:
+        assert not plan([rule], dict(goal, hypotheses={**hyps, **change}))
+
+
+def test_script_handles_map_arguments_and_shared_subgoals():
+    from benchmarks.agent.lean_controls import scripted_proof
+
+    catalog = [dict(name="P.trans", head="B", needs=["A", "Continuous"], type="demo", explicit=1,
+                    transfer={"needs": [[1], [2]], "target": 0}),
+               dict(name="P.finish", head="C", needs=["B"], type="demo", unary=True, explicit=0)]
+    context = {"p": "A Y", "f": "X → Y", "hc": "Continuous f"}
+    goals = [dict(hypotheses=context, goal=q) for q in ("B X", "C X")]
+    proof, length = scripted_proof(goals, catalog)
+    assert length == 2
+    assert proof == "by\n  have : B X := P.trans hc\n  have : C X := P.finish\n  exact ⟨by assumption, by assumption⟩"
+    assert scripted_proof(goals + [dict(hypotheses={}, goal="Unknown X")], catalog) == (None, 0)
+
+
 def test_no_reusing_workspace_or_traversal(tmp_path):
     from benchmarks.agent.isolate import write_sources
     folder = tmp_path / "case"
@@ -131,6 +181,27 @@ def test_infrastructure_replacements_are_whole_pairs(tmp_path):
         load_block([trial, write("changed", 6, code="2")])
 
 
+def test_efficiency_does_not_reward_abandoning_a_task():
+    from benchmarks.agent.score import efficiency
+
+    rows = []
+    for i, (base, assisted) in enumerate([(9, 2), (None, None), (None, 1), (2, None)]):
+        for arm, at in [("raw", base), ("emend", assisted)]:
+            rows.append(dict(session=f"{arm}{i}", arm=arm, task=str(i), family=i//2,
+                             status="ok", language="lean", budget={"max_calls": 10},
+                             first_success=at, verified=at is not None))
+    # Equal family weights. A failure consumes 11 units regardless of actual calls.
+    stats = efficiency(rows)
+    assert stats["family_gain"] == 2.0
+    assert stats["family_p"] == 0.5
+    rows[-1].update(verified=True)
+    with pytest.raises(ValueError):
+        efficiency(rows)
+    rows[-1]["first_success"] = 11
+    with pytest.raises(ValueError):
+        efficiency(rows)
+
+
 def test_workbook_only_exposes_masked_statement():
     from benchmarks.agent.tasks import workbook
     exercises = list(workbook())
@@ -154,6 +225,22 @@ def test_statement_only_tasks_hide_solution_and_hints():
         assert t.prompt.endswith(" := by sorry\n")
         assert "/--" not in t.prompt and "exact " not in t.prompt
         assert t.prompt.count("import ") == 28
+
+
+def test_transfer_statements_and_topic_clusters():
+    from benchmarks.agent.tasks import workbook
+    from collections import Counter
+
+    cases = list(workbook("Transfers"))
+    assert len([t for t in cases if t.split == "dev"]) == 4
+    test = [t for t in cases if t.split == "test"]
+    assert len(test) == 44
+    assert Counter(Counter(t.family for t in test).values()) == {2: 16, 4: 3}
+    for t in cases:
+        assert t.prompt.count("import ") == 52
+        assert t.prompt.count("theorem trial ") == 1
+        assert "have :" not in t.prompt and "obstruction" not in t.prompt
+        assert t.prompt.endswith(" := by sorry\n")
 
 
 @pytest.mark.parametrize("lang", ["python", "rust", "typescript"])
