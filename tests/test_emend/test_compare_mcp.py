@@ -662,7 +662,7 @@ def test_cross_build_replay_pins_the_compared_build_and_keeps_every_other_runtim
                        for sha in (header["implementations"]["after"], args[-1])]
 
 
-def test_project_replay_requires_the_recorded_runtime_and_complete_suite(tmp_path, monkeypatch):
+def test_project_replay_requires_the_recorded_runtime_and_complete_suite(tmp_path, monkeypatch, capsys):
     import json
     from benchmarks import replay_projects
     from benchmarks.agent.curriculum import digest
@@ -672,8 +672,13 @@ def test_project_replay_requires_the_recorded_runtime_and_complete_suite(tmp_pat
     monkeypatch.setattr(replay_projects, "_implementation", lambda: "other")
     with pytest.raises(ValueError, match="runtime"):
         replay_projects.load(archive)
+    with pytest.raises(ValueError, match="comparison build"):
+        replay_projects.load(archive, compare_build="wrong")
+    assert replay_projects.load(archive, compare_build="other") == rows
+    assert f"Recorded build {header['implementation']}, comparison build other" in capsys.readouterr().out
     monkeypatch.setattr(replay_projects, "_implementation", lambda: header["implementation"])
     assert replay_projects.load(archive) == rows
+    assert not capsys.readouterr().out
     bad = tmp_path / "changed.jsonl"
 
     def changed():
@@ -683,6 +688,8 @@ def test_project_replay_requires_the_recorded_runtime_and_complete_suite(tmp_pat
     bad.write_text(changed())
     with pytest.raises(ValueError, match="digest"):
         replay_projects.load(bad)
+    with pytest.raises(ValueError, match="digest"):
+        replay_projects.load(bad, compare_build=header["implementation"])
     rows[-1] = rows[0]
     header["records_hash"] = digest(rows)
     bad.write_text(changed())

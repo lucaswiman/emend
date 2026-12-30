@@ -284,6 +284,19 @@ archive="$PWD/benchmarks/agent/results/mcp/projects-0905cb3.jsonl"
 
 The script checks the implementation and record digests and sends each recorded call to the real stdio server in a new offline workspace. It compares error flags, the file list and the exact bytes of each resulting file. It runs the Python programs, compiles and runs Rust and TypeScript, and verifies the accepted Lean proof again in a separate process. These project archives preserve actions and final files. Only the paired gym archives also check intermediate feedback hashes.
 
+### Compare the project fixes with the sampled version
+
+We froze sampling at `0905cb3`. A subsequent review changed project matching, rule evaluation, migrations and store cleanup. To repeat our offline check of the same seven projects on `05c94c1`, use `build_mcp_snapshot` and the `controller` and `archive` paths above. The comparison requires the exact implementation fingerprint you name and prints both identities. Omitting `--compare-build` still requires the build that produced the archive.
+
+```bash
+build_mcp_snapshot 05c94c1
+review_build=5406ae9524eaa1e17ba6aa6f8ef2efd8fb83395f1272704d9e7d5e7b90a24105
+(
+    cd "$base/05c94c1"
+    PYTHONPATH="$PWD" .venv-rl/bin/python "$controller" "$archive" --compare-build "$review_build"
+)
+```
+
 ### Check whether the tools can express the migrations
 
 This offline control supplies the right template to `rewrite`. It isolates capture, substitution and grading from the policy's choice of edit. It uses the answer key and must stay outside policy context. From a built checkout with the same compilers, run

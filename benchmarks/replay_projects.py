@@ -20,15 +20,21 @@ PROGRAMS = {
 }
 
 
-def load(archive):
+def load(archive, *, compare_build=None):
     header, *rows = map(json.loads, archive.read_bytes().splitlines())
-    if header["implementation"] != _implementation():
+    recorded = header["implementation"]
+    if compare_build is not None:
+        if compare_build != _implementation():
+            raise ValueError("The installed implementation does not match the requested comparison build")
+    elif recorded != _implementation():
         raise ValueError("Use the recorded runtime for this archive")
     if header["records_hash"] != digest(rows):
         raise ValueError("Changed project archive digest")
     expected = {f"{task}-{ext}" for task in ("rename", "lint") for ext in PROGRAMS} | {"proof-lean"}
     if header["cases"] != len(rows) or len(rows) != len(expected) or {r["case"] for r in rows} != expected:
         raise ValueError("Missing, repeated or unexpected project cases")
+    if compare_build is not None:
+        print(f"Recorded build {recorded}, comparison build {compare_build}", flush=True)
     return rows
 
 
@@ -112,8 +118,8 @@ async def proof(root, row):
     check_files(root, row["after"])
 
 
-async def replay(archive):
-    for row in load(archive):
+async def replay(archive, *, compare_build=None):
+    for row in load(archive, compare_build=compare_build):
         with tempfile.TemporaryDirectory(prefix="emend-replay-") as folder:
             project = Path(folder) / "project"
             project.mkdir()
@@ -127,4 +133,7 @@ async def replay(archive):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
-    asyncio.run(replay(parser.parse_args().archive))
+    parser.add_argument("--compare-build", metavar="SHA256",
+                        help="Check recorded actions on another build with this implementation fingerprint")
+    args = parser.parse_args()
+    asyncio.run(replay(args.archive, compare_build=args.compare_build))
