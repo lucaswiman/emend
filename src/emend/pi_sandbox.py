@@ -1,0 +1,112 @@
+"""Linux compiler sandbox shared by the Pi launcher and its evaluation harness."""
+
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+
+from emend.pi import runtime
+
+
+def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=()):
+    """Mount only the task, interpreter, runtime and compiled dependencies."""
+    args = [
+        "bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL", "--die-with-parent",
+        "--new-session", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "RAYON_NUM_THREADS", "2", "--setenv", "LEAN_NUM_THREADS", "2",
+        "--symlink", "usr/lib", "/lib", "--symlink", "usr/bin", "/bin",
+        "--bind" if writable else "--ro-bind", str(directory), "/project", "--chdir", "/project",
+    ]
+    def mount(path, target=None):
+        args.extend(["--ro-bind", str(path), str(target or path)])
+
+    for path in ("/usr/bin", "/usr/lib", "/usr/share", "/usr/include", "/etc/ld.so.cache"):
+        mount(path)
+    if Path("/usr/lib64").is_dir():
+        mount("/usr/lib64")
+        args.extend(["--symlink", "usr/lib64", "/lib64"])
+    python, packages = runtime()
+    if Path(sys.base_prefix) != Path("/usr"):
+        mount(Path(sys.base_prefix).resolve())
+    for path in packages:
+        mount(path)
+    path = [str(python.parent), "/usr/bin"]
+    for source, target in mounts:
+        mount(source, target)
+    path[:0] = bins
+    if lean:
+        executable, search = lean
+        prefix = executable.parents[1]
+        mount(prefix)
+        libs = []
+        for part in search:
+            if part and Path(part).is_dir():
+                lib = Path(part).resolve()
+                libs.append(str(lib))
+                if not lib.is_relative_to(prefix):
+                    mount(lib)
+        args.extend(["--setenv", "LEAN_PATH", os.pathsep.join(libs)])
+        path.insert(0, str(executable.parent))
+    args.extend(["--setenv", "PATH", ":".join(path),
+                 "--setenv", "PYTHONPATH", os.pathsep.join(map(str, packages)),
+                 "--setenv", "PYTHONSAFEPATH", "1", "--setenv", "PYTHONDONTWRITEBYTECODE", "1"])
+    return args
+
+
+def python_command():
+    return [str(runtime()[0]), "-B", "-s"]
+
+
+@contextmanager
+def connection(server):
+    """One client, one disposable server, no ports or shared writable mounts."""
+    with tempfile.TemporaryDirectory(prefix="emend-ipc-") as folder, socket.socket(socket.AF_UNIX) as sock:
+        endpoint = str(Path(folder) / "mcp")
+        sock.bind(endpoint)
+        sock.listen(1)
+        sock.settimeout(.25)
+        done = threading.Event()
+        errors = []
+
+        def serve():
+            try:
+                while not done.is_set():
+                    try:
+                        client, _ = sock.accept()
+                    except TimeoutError:
+                        continue
+                    with client, tempfile.TemporaryFile() as stderr:
+                        with subprocess.Popen(server, stdin=client, stdout=client, stderr=stderr) as proc:
+                            while proc.poll() is None and not done.wait(.2):
+                                pass
+                            if proc.poll() is None:
+                                proc.terminate()
+                                try:
+                                    proc.wait(timeout=2)
+                                except subprocess.TimeoutExpired:
+                                    proc.kill()
+                            elif proc.returncode:
+                                stderr.seek(0)
+                                errors.append(stderr.read().decode(errors="replace")[-1000:])
+                    break
+                else:
+                    errors.append("No Pi MCP connection")
+            except Exception as exc:
+                errors.append(str(exc))
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield ["pi-sandbox", "--ro", folder, "--mcp",
+                   "emend=" + shlex.join(["/usr/bin/nc.openbsd", "-U", endpoint]), "--"]
+        finally:
+            done.set()
+            thread.join(5)
+        if errors or thread.is_alive():
+            raise RuntimeError(f"MCP server failed: {errors!r}")

@@ -9,8 +9,10 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 
+import emend
 from emend.pi import agent_args, run_agent
-from .isolate import connection, offline, python_command, read_sources, write_sources
+from emend.pi_sandbox import connection, python_command
+from .isolate import offline, read_sources, write_sources
 from .programs import programs, SUFFIX
 from .tasks import TASKS
 
@@ -27,9 +29,11 @@ Find public signatures with the available search tools. Prefer goal-based retrie
 Use intermediate facts as local instances with have : Class X := lemmaName.
 Do not pass implicit {{arguments}} positionally. Use (X := X) if needed.
 Use prove with the entire proof beginning with by. Stop on VERIFIED."""
-CODE = """Use read to inspect your file. Edit by exact text or write the entire file.
-For a repeated structural change use rewrite if available, with $X and $Y for subexpressions.
-Use parentheses around compound expressions. Edits run two public checks automatically.
+CODE = """Use read to inspect your file. For repeated calls, if rewrite is available, try it FIRST.
+It works for Python, Rust and TypeScript. One rewrite changes every occurrence.
+Example: pattern="old($A, $B)", replacement="new(($A) + 1, $B)". Nested arguments work.
+Otherwise edit literal text or write the full file. Parenthesize compound expressions.
+Edits run two public checks automatically.
 Check that your solution also covers edge cases. Keep all function signatures unchanged."""
 
 
@@ -54,7 +58,7 @@ def grading_input(task, files, proof):
     if files["public.json"] != task.files["public.json"]:
         raise ValueError("Agent modified public fixtures")
     data = json.loads(task.tests)
-    return json.dumps({k: data[k] for k in ("cases", "endpoint", "prelude")})
+    return json.dumps({k: data[k] for k in ("cases", "endpoint", "prelude", "functions", "fixed")})
 
 
 def grade(task, arm, files, proof, index, budget=LONG):
@@ -109,6 +113,8 @@ def episode(task, arm, out, index, model, thinking, budget):
                 else:
                     result["files"] = files
                 result.update(grade(task, arm, files, proof, index, budget))
+                if task.language != "lean" and result["status"] != "ok":
+                    result.update(verified=False, reason="Session ended at a budget limit")
             result["end"] = sha(files)
     except Exception as error:
         result.update(status="error", error=str(error), verified=False)
@@ -147,10 +153,15 @@ def main():
     rng = random.Random(args.seed)
     rng.shuffle(selected)
     schedule = [(task, arm) for task in selected for arm in rng.sample(args.arms, len(args.arms))]
+    package = Path(emend.__file__).resolve().parent
+    sources = [*DIR.glob("*.py"), *DIR.glob("*.lean"), *package.glob("pi*.py"),
+               *package.joinpath("mcp").glob("*.py"), *package.glob("languages/lean/*.*"),
+               package / "transform/verification.py"]
     manifest = {"schedule": [(t.name, a) for t, a in schedule],
                 "seed": args.seed, "model": args.model, "budget": budget,
                 "thinking": args.thinking, "jobs": args.jobs,
-                "code": {p.name: sha(p.read_text()) for p in sorted(DIR.glob("*.py"))},
+                "code": {str(p.relative_to(DIR if p.is_relative_to(DIR) else package)): sha(p.read_text())
+                         for p in sorted(sources) if p.suffix in (".py", ".lean", ".toml")},
                 "index_sha256": sha(args.index.read_text()) if args.index else None}
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:

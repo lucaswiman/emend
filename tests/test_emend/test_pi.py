@@ -53,3 +53,52 @@ def test_capture_observable_messages_only():
 @pytest.mark.parametrize("code", ["pass", "print('bad')", "raise SystemExit(1)"])
 def test_incomplete_session_is_not_a_model_loss(code):
     assert run_agent([sys.executable, "-c", code], timeout=10)["status"] == "error"
+
+
+def test_lean_trial_masks_only_selected_proof(tmp_path):
+    from emend.pi_lean import Target
+
+    path = tmp_path / "Pkg/T.lean"
+    path.parent.mkdir()
+    source = ("namespace N\n/-- λ -/\ntheorem ok : True := by exact True.intro\n"
+              "theorem other : True := by trivial\nend N\n")
+    path.write_bytes(source.replace("\n", "\r\n").encode())
+    target = Target.read(tmp_path, "Pkg/T.lean::N.ok[proof]")
+    assert target.relative == Path("Pkg/T.lean")
+    assert target.statement.strip() == "theorem ok : True :="
+    assert b"True.intro" not in target.masked
+    assert b"other : True := by trivial" in target.masked
+    assert target.splice("by\n  trivial") == path.read_bytes().replace(
+        b"by exact True.intro", b"by\r\n  trivial")
+    with pytest.raises(ValueError):
+        Target.read(path.parent / "nested", "../T.lean::N.ok[proof]")
+    with pytest.raises(ValueError):
+        Target.read(tmp_path, "Pkg/T.lean::N.ok[body]")
+
+
+def test_lean_trial_keeps_edits_in_sandbox(tmp_path):
+    from emend.pi_lean import Target
+    from emend.language_plugins import VerificationError
+
+    source = tmp_path / "Task.lean"
+    source.write_text("theorem selected : True := by sorry\n")
+    trial = Target.read(tmp_path, "Task.lean::selected[proof]")
+    source.write_text("theorem selected : True := by exact True.intro\n")
+    with pytest.raises(VerificationError, match="changed"):
+        trial.publish("by trivial")
+    assert source.read_text().endswith("by exact True.intro\n")
+
+
+@pytest.mark.parametrize("cap, field, event", [
+    (3, "max_output", {"type": "message_end", "message": {
+        "role": "assistant", "usage": {"output": 4}, "content": []}}),
+    (1, "max_calls", {"type": "tool_execution_start", "toolCallId": "b",
+                       "toolName": "edit", "args": {}})])
+def test_closed_session_at_budget(cap, field, event):
+    import json
+    start = {"type": "tool_execution_start", "toolCallId": "a", "toolName": "read", "args": {}}
+    code = "import time; print(%r,flush=True); time.sleep(20)" % (
+        json.dumps(start) + "\n" + json.dumps(event))
+    r = run_agent([sys.executable, "-c", code], timeout=3, **{field: cap})
+    assert r["status"] == {"max_output": "output_limit", "max_calls": "call_limit"}[field]
+    assert len(r["calls"]) == 1

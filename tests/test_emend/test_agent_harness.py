@@ -110,3 +110,20 @@ def test_program_grader_hides_reference_and_rejects_harness_edits():
     assert len(data["cases"]) > 2
     with pytest.raises(ValueError, match="public"):
         grading_input(case, dict(case.files, **{"public.json": "{}"}), None)
+
+
+@pytest.mark.parametrize("lang", ["python", "rust", "typescript"])
+def test_only_existing_function_bodies_are_editable(lang):
+    import json
+    from benchmarks.agent.programs import programs
+    from benchmarks.agent.program_worker import outside_bodies
+
+    for task in programs(lang):
+        public = json.loads(task.files["public.json"])
+        file = Path(public["file"])
+        original = task.files[file.name]
+        reference = json.loads(task.tests)["solution"]
+        expected = outside_bodies(file, original, public)
+        assert expected == outside_bodies(file, reference, public)
+        assert expected != outside_bodies(file, original + "\nextra\n", public)
+        assert expected == public["fixed"]

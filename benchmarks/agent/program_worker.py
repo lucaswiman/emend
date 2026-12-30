@@ -7,8 +7,25 @@ import subprocess
 import sys
 import tempfile
 
-from emend.mcp.file import file_server
+from emend.component_selector import parse_extended_selector
+from emend.emend_core import require_component_range
 from emend.transform import find_pattern
+
+
+def outside_bodies(path, source, suite):
+    """Pin the existing signatures and any code outside the editable functions."""
+    chunks = []
+    data = source.encode()
+    start = 0
+    for name in suite["functions"]:
+        selector = parse_extended_selector(f"{path.name}::{name}[body]")
+        left, right = require_component_range(source, selector, path.suffix[1:])
+        if left < start:
+            raise ValueError("Functions moved")
+        chunks.append(data[start:left])
+        start = right
+    chunks.append(data[start:])
+    return "".join(b"|".join(chunks).decode().split())
 
 
 def compile_and_run(path, suite):
@@ -35,7 +52,7 @@ def compile_and_run(path, suite):
         commands = {
             ".rs": [["rustc", "--edition=2021", "-Awarnings", "-C", "linker=gcc", "main.rs"], ["./main"]],
             ".ts": [["tsc", "--target", "ES2022", "--strict", "--skipLibCheck",
-                     "--module", "commonjs", "main.ts"], ["node", "main.js"]],
+                     "--module", "commonjs", "--moduleDetection", "force", "main.ts"], ["node", "main.js"]],
             ".py": [["/usr/bin/python3", "-I", "-B", "main.py"]],
         }[lang]
         for cmd in commands:
@@ -59,6 +76,11 @@ def compile_and_run(path, suite):
 
 
 def check(path, suite):
+    try:
+        if outside_bodies(path, path.read_text(), suite) != suite["fixed"]:
+            return "Change only the bodies of " + ", ".join(suite["functions"]) + "."
+    except (LookupError, ValueError) as error:
+        return f"Check the signatures: {error}"
     if name := suite["endpoint"]:
         count = len(find_pattern(f"{name}($X, $Y)", str(path)))
         if count != 12:
@@ -71,6 +93,8 @@ if __name__ == "__main__":
     public = json.loads(Path("public.json").read_text())
     target = Path(public["file"])
     if mode == "serve":
+        from emend.mcp.file import file_server
+
         def smoke():
             return check(target, public) or "Public checks passed."
 

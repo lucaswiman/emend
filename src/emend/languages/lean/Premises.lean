@@ -30,7 +30,13 @@ private def signature (c : ConstantInfo) : MetaM Json := do
 
 def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)
-  let modules := args.toArray.map String.toName
+  let modules ← if args == ["--stdin"] then do
+    let source ← (← IO.getStdin).readToEnd
+    let (header, _, messages) ← Parser.parseHeader (Parser.mkInputContext source "<task>")
+    if messages.hasErrors then throw <| IO.userError "Invalid Lean import header"
+    pure ((Elab.headerToImports header false).map Import.module |>.toList.eraseDups.toArray)
+  else pure (args.toArray.map String.toName)
+  if modules.isEmpty then return
   let env ← importModules (modules.map fun m => { module := m }) {}
   let run : MetaM Unit := do
     for m in modules do

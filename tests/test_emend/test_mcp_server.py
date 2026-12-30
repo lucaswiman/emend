@@ -271,6 +271,10 @@ def test_focused_structural_edits_and_undo(tmp_path, filename, source):
     checks = []
     app = file_server(target, lambda: checks.append(1) or "ok")
     tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    assert "2 × old($A, $B)" in tools["read"]()
+    assert source in tools["read"]()
+    plain = file_server(target, lambda: "", assist=False)
+    assert {t.name: t.fn for t in plain._tool_manager.list_tools()}["read"]() == source
     assert "2" in tools["matches"]("old($X, $Y)")
     assert "2" in tools["rewrite"]("old($X, $Y)", "new_api($Y, $X)")
     assert "new_api(n, 1) + new_api(2, n + 1)" in target.read_text()

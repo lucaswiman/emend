@@ -179,31 +179,48 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--system-prompt")
     group.add_argument("--system-file", type=Path)
-    parser.add_argument("--tools", default=DEFAULT_TOOLS, help="Comma-separated emend MCP tools")
-    parser.add_argument("--apply", action="store_true", help="Allow Pi to write the mounted project")
-    parser.add_argument("--timeout", type=int, default=300)
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--tools", help="Comma-separated emend MCP tools (default " + DEFAULT_TOOLS + ")")
+    scope.add_argument("--proof", metavar="SELECTOR", help="Focus on file.lean::theorem[proof]")
+    parser.add_argument("--attempts", type=int, default=16, help="Proof submissions in --proof mode")
+    parser.add_argument("--apply", action="store_true", help="Allow project edits or publish a verified proof")
+    parser.add_argument("--timeout", type=int, default=900, help="Pi wall-clock limit in seconds")
+    parser.add_argument("--max-calls", type=int, default=40, help="Pi tool call limit")
+    parser.add_argument("--max-output", type=int, default=12000, help="Output tokens, checked per message")
     parser.add_argument("--json", action="store_true", help="Include tool calls, timing and usage")
     args = parser.parse_args()
     if importlib.util.find_spec("mcp") is None:
         parser.error("Install emend[mcp] or run make test-mcp and use .venv-mcp/bin/emend-pi")
     from emend.mcp.dispatch import _ALL_TOOLS
-    tools = [name.strip() for name in args.tools.split(",")]
-    if args.timeout <= 0 or not set(tools).issubset(_ALL_TOOLS):
-        parser.error(f"Use a positive timeout and tools from {', '.join(sorted(_ALL_TOOLS))}")
+    tools = [name.strip() for name in (args.tools or DEFAULT_TOOLS).split(",")]
+    if min(args.timeout, args.max_calls, args.max_output, args.attempts) <= 0:
+        parser.error("Session limits must be positive")
+    if not set(tools).issubset(_ALL_TOOLS):
+        parser.error(f"Choose tools from {', '.join(sorted(_ALL_TOOLS))}")
     try:
-        system = args.system_file.read_text() if args.system_file else args.system_prompt or DEFAULT_PROMPT
-        system += ("\nApply the requested changes." if args.apply else
-                   "\nThe project is read-only. Use dry runs only.")
+        prompt = args.system_file.read_text() if args.system_file else args.system_prompt
         task = sys.stdin.read() if args.task == "-" else args.task
-        flags = agent_args(args.model, args.thinking, system, task)
-        cmd = command(args.project, tools, flags, apply=args.apply)
-        result = run_agent(cmd, timeout=args.timeout, cwd=args.project)
-    except (ValueError, OSError) as exc:
+        if args.proof:
+            from emend.pi_lean import solve
+            result = solve(args, task, prompt)
+        else:
+            system = (prompt or DEFAULT_PROMPT) + (
+                "\nApply the requested changes." if args.apply else
+                "\nThe project is read-only. Use dry runs only.")
+            flags = agent_args(args.model, args.thinking, system, task)
+            cmd = command(args.project, tools, flags, apply=args.apply)
+            result = run_agent(cmd, timeout=args.timeout, cwd=args.project,
+                               max_calls=args.max_calls, max_output=args.max_output)
+        if result.get("model") and result["model"] != args.model:
+            result.update(status="error", error=f"Pi selected {result['model']} instead of {args.model}")
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     elif result["status"] == "ok":
-        print(result["text"])
+        print(result.get("proof", result["text"]))
+        if result.get("applied"):
+            print("Applied verified proof.", file=sys.stderr)
     else:
         print(result.get("error") or result["status"], file=sys.stderr)
     return int(result["status"] != "ok")

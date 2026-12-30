@@ -7,8 +7,10 @@ worker. Only the isolated controller handles the hidden inputs and oracle.
 from dataclasses import dataclass
 import itertools
 import json
+from pathlib import Path
 
 from .tasks import Task
+from .program_worker import outside_bodies
 
 SUFFIX = {"python": "py", "rust": "rs", "typescript": "ts"}
 
@@ -119,13 +121,15 @@ def api_case(lang, task):
               "All functions are pure and all inputs signed integers. Preserve behavior on every input. "
               "Update all 12 calls directly in place. Keep other calculations, helper names, signatures, "
               "and mix(x,y) intact. Do not add shims, new declarations or imports. "
-              "The runner supplies the new API and mix. Only the client is editable.")
+              "The runner supplies the new API and mix. Edit only north, south and west bodies.")
     return case(lang, task.name, prompt, original, solution, cases, after, before, task.new)
 
 
 def case(lang, name, prompt, original, solution, cases, prelude="", old_api="", endpoint=""):
     filename = "client." + SUFFIX[lang]
     public = {"file": filename, "prelude": prelude, "cases": cases[:2], "endpoint": endpoint}
+    public["functions"] = ["north", "south", "west"] if endpoint else ["run"]
+    public["fixed"] = outside_bodies(Path(filename), original, public)
     hidden = dict(public, cases=cases, solution=solution, old_api=old_api)
     return Task(name, name, "dev" if name.startswith("dev_") else "test", lang,
                 {filename: original, "public.json": json.dumps(public)}, prompt,
