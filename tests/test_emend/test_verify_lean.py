@@ -338,6 +338,22 @@ theorem trial (n : Nat) (h : Certified n) : Unchanged n := by exact h.ok
     assert attempt.details["proof_state"]["goals"][0]["focus"] == focus
 
 
+def test_explained_goal_uses_one_definition_layer_without_bare_type_matches(demo, lean):
+    from emend.transform import initial_proof_state
+
+    demo.write_text("""def Original (n : Nat) : Prop := n = 0
+def Alias (n : Nat) : Prop := Original n
+def Wrapped (n : Nat) : Prop := Alias n
+theorem trial (n : Nat) (h : Alias n) : Wrapped n := by exact h
+""")
+    target = parse_extended_selector(f"{demo}::trial[proof]")
+    focus = initial_proof_state(target, explain=True)["goals"][0]["focus"]
+    assert {"Wrapped", "Alias"} <= set(focus["target"])
+    assert {"Alias", "Original"} <= set(focus["context"])
+    assert "Original" not in focus["target"]
+    assert "Nat" not in focus["target"] + focus["context"]
+
+
 def test_explanations_omit_definitions_with_inline_proof_values(demo, lean):
     from emend.transform import initial_proof_state
 
@@ -348,6 +364,7 @@ theorem trial (n : Nat) (h : Flag) : EvenZero n := by simp [EvenZero]
     target = parse_extended_selector(f"{demo}::trial[proof]")
     focus = initial_proof_state(target, explain=True)["goals"][0]["focus"]
     assert "Flag" in focus["context"]
+    assert "True.intro" not in str(focus)
     assert any("EvenZero" in s for s in focus["definitions"])
     assert all("witness" not in s and "True.intro" not in s for s in focus["definitions"])
 

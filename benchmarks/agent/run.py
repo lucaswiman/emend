@@ -83,7 +83,17 @@ You have {max_calls} tool calls including up to {attempts} proof submissions."""
 REPAIR = REWRITE_GUIDE + """
 The full source is below. Use read only after a change. For local changes edit
 unique text or write the file. Keep signatures. Fix failing public tests before stopping."""
-PRESENTATION = "guided"
+# Preserve the prompt bytes of proof-pilot and feedback-train.
+GUIDED = """Fill just the selected Lean proof. If a direct proof is apparent, try it now.
+Otherwise use goals if available. Read definitions and work backward from the target.
+Use signatures to check several exact names at once. Use lookup for two concepts
+together, e.g. "IsCompact image". Check the hypotheses before applying a lemma.
+Build a partial proof with refine and ?_ to see what remains. Keep the steps that
+worked. Use have for intermediate facts. Repair the first error. If stuck, change
+strategy instead of guessing new spellings. Try simp_all or grind on small goals.
+For polynomial goals try ring, or nlinarith with sign facts such as sq_nonneg x.
+Use ordinary proofs only. No sorry, admit, native_decide, commands, IO or new axioms."""
+PRESENTATION = "predicate"
 
 
 def sha(data):
@@ -143,9 +153,10 @@ def system(task, budget, *, presentation=PRESENTATION, gym=False):
         if task.mathlib_only:
             return BRIEF.format(**budget) + ("\n" + ending if gym else "")
         presentation = "direct"
-    if presentation == "guided":
+    if presentation in {"guided", "predicate"}:
         if task.mathlib_only:
-            prompt = proof_instructions(budget["max_calls"], budget["attempts"])
+            default = GUIDED if presentation == "guided" else None
+            prompt = proof_instructions(budget["max_calls"], budget["attempts"], default)
             return prompt + ("\n" + ending if gym else "")
         presentation = "repair"
     base = BASE

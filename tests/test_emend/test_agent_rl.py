@@ -601,7 +601,7 @@ def test_rewrite_prompt_preserves_previous_studies_and_whole_program_guidance():
 
 def test_proof_guidance_is_shared_by_pi_and_the_gym_without_changing_old_prompts():
     from benchmarks.agent.curriculum import select
-    from benchmarks.agent.run import LONG, system
+    from benchmarks.agent.run import LONG, sha, system
     from emend.pi_lean import proof_instructions
 
     example = select(language="lean", suite="practice", split="train")[0]
@@ -611,7 +611,9 @@ def test_proof_guidance_is_shared_by_pi_and_the_gym_without_changing_old_prompts
     prompt = system(example, LONG, presentation="brief")
     assert "If a direct proof is apparent" in original
     assert system(example, LONG, presentation="repair") == original
+    assert sha(system(example, LONG, presentation="guided")) == "559a590032f4c4c2edc06629ffc680aaeccc86db29fba73d889ac3bee05d07d8"
     for text in [system(example, LONG), system(example, LONG, gym=True), proof_instructions(40, 16)]:
+        assert "contradict" in text and "coercions" in text
         for phrase in ("goals", "signatures", "refine", "lookup", "entire proof", "VERIFIED",
                        "sorry", "native_decide", "40", "16"):
             assert phrase in text

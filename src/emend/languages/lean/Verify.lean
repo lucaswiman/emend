@@ -11,7 +11,7 @@ open Lean Elab
 
 -- A predicate's type alone often just says "Prop". Give one layer of its
 -- definition, or its structure fields. Never inspect theorem proof terms.
-private def predicateInfo? (name : Name) : MetaM (Option String) := do
+private def predicateInfo? (name : Name) : MetaM (Option (String × Array Name)) := do
   let env ← getEnv
   let some c := env.find? name | return none
   if c.isTheorem || name == ``And || name == ``Iff || name == ``Not then return none
@@ -20,7 +20,7 @@ private def predicateInfo? (name : Name) : MetaM (Option String) := do
     if isStructure env name then
       let fields := (getStructureFields env name).toList.map Name.toString
       if fields.isEmpty then return none
-      return some s!"{name} fields: {String.intercalate ", " fields}"
+      return some (s!"{name} fields: {String.intercalate ", " fields}", #[])
     let .defnInfo d := c | return none
     for x in xs do
       let binder ← x.fvarId!.getDecl
@@ -34,13 +34,16 @@ private def predicateInfo? (name : Name) : MetaM (Option String) := do
     let lhs ← Meta.ppExpr (mkAppN (mkConst name (c.levelParams.map Level.param)) xs)
     let rhs ← Meta.ppExpr body
     let text := s!"{lhs} := {rhs}"
-    return if text.length ≤ 260 then some text else none
+    return if text.length ≤ 260 then some (text, body.getUsedConstants) else none
 
 private def goalFocus (id : MVarId) (type : Expr) : MetaM Json := id.withContext do
   let env ← getEnv
+  -- Sharing a carrier (e.g. Real) is insufficient evidence for a hint.
+  -- Keep predicates and operations on the carrier for premise retrieval.
   let visible := fun (n : Name) =>
     !n.isInternal && !n.isInternalDetail && !isPrivateName n && !Meta.isInstanceCore env n &&
-      !(env.getProjectionFnInfo? n).any (·.fromClass)
+      !(env.getProjectionFnInfo? n).any (·.fromClass) &&
+      (env.find? n).any (fun c => let r := c.type.getForallBody; !r.isSort || r.isProp)
   let publicNames := fun (e : Expr) => e.getUsedConstants.filter visible
   let target := publicNames type
   let mut names := #[]
@@ -52,12 +55,20 @@ private def goalFocus (id : MVarId) (type : Expr) : MetaM Json := id.withContext
     if isStructure env n then
       names := names ++ (← getAllParentStructures n).filter visible
   let context := names.toList.eraseDups
+  let mut targetKeys := target.toList
+  let mut contextKeys := context
   let mut definitions := #[]
   for n in (target.toList ++ context).eraseDups do
     if definitions.size ≥ 5 then break
-    if let some text ← predicateInfo? n then definitions := definitions.push text
-  return Json.mkObj [("target", toJson (target.map Name.toString)),
-                     ("context", toJson (context.map Name.toString)),
+    if let some (text, used) ← predicateInfo? n then
+      definitions := definitions.push text
+      -- Only expand the original keys, and only through definitions safe
+      -- to display. This also bounds work for recursive predicates.
+      let extra := used.toList.filter visible
+      if target.contains n then targetKeys := targetKeys ++ extra
+      if context.contains n then contextKeys := contextKeys ++ extra
+  return Json.mkObj [("target", toJson (targetKeys.eraseDups.map Name.toString)),
+                     ("context", toJson (contextKeys.eraseDups.map Name.toString)),
                      ("definitions", toJson definitions)]
 
 -- Use Lean's own name sanitization and pretty printer. This keeps shadowed
