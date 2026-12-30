@@ -125,6 +125,33 @@ pub fn collect_source_files_rs(project_root: &Path) -> Vec<String> {
     files
 }
 
+pub(crate) fn source_language(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    Some(&crate::scope::known_config_for_ext(ext)?.language.name)
+}
+
+/// Structural search and editing support every bundled grammar, including
+/// templates and stylesheets that the project fact index does not scan.
+pub(crate) fn collect_pattern_files(target: &Path) -> Result<Vec<String>, String> {
+    if target.is_file() {
+        if source_language(target).is_none() {
+            return Err(format!("unsupported source extension: {}", target.display()));
+        }
+        return Ok(vec![target.to_string_lossy().into_owned()]);
+    }
+    if !target.is_dir() {
+        return Err(format!("expected a file or directory: {}", target.display()));
+    }
+    let mut files: Vec<_> = scanner::collect_matching_files(target, scanner::SKIP_DIRS, |name| {
+        source_language(Path::new(name)).is_some()
+    })
+    .into_iter()
+    .map(|p| p.to_string_lossy().into_owned())
+    .collect();
+    files.sort();
+    Ok(files)
+}
+
 /// Collect source files under `target` (which may be a single file or a directory).
 pub fn collect_target_files_rs(target: &Path, extensions: &[&str]) -> Vec<String> {
     if target.is_file() {

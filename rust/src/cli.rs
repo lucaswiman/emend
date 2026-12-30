@@ -734,8 +734,10 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
     output_in("pattern", &["location", "code", "json", "count"])?;
     let files = pattern_files(&args.paths)?;
     let code = !is_json && matches!(output, None | Some("code"));
+    use crate::refactor::MatchOutput;
     let matches = crate::refactor::find_pattern_matches(
-        q, &files, args.within.as_deref(), args.not_within.as_deref(), code,
+        q, &files, args.within.as_deref(), args.not_within.as_deref(),
+        if code { MatchOutput::Lines } else { MatchOutput::Exact },
     )?;
     if is_json && !files.is_empty() && files.iter().all(|f| has_namespaces(f)) {
         let rows: Vec<_> = matches.iter().map(|m| json!({

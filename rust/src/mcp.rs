@@ -14,10 +14,10 @@ use crate::duplicate::find_duplicates_in_files_rs;
 use crate::editor_server::NativeEditorEngine;
 use crate::fact_db::NativeFactDb;
 use crate::refactor::{
-    find_pattern_in_files_rs, rename_symbol_in_project_rs, replace_pattern_in_files_rs,
+    find_pattern_matches, rename_symbol_in_project_rs, replace_matches, MatchOutput,
 };
 use crate::rules_config::{load_rules_doc_rs, path_matches_glob_rs, MappingsFileRs};
-use crate::store::{collect_source_files_rs, find_project_root_rs};
+use crate::store::{collect_pattern_files, collect_source_files_rs, find_project_root_rs, source_language};
 
 /// Return the MCP `tools/list` schema array for emend's native tools.
 pub fn mcp_tools_schema() -> Value {
@@ -27,6 +27,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Search symbols, files, or structural code patterns across the project.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "query": { "type": "string", "description": "Pattern (with $METAVARS), symbol name, or file query." },
                     "mode": { "type": "string", "enum": ["hybrid", "pattern", "symbol", "file"] },
@@ -41,6 +42,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Edit code: pattern replace, component edit/add/remove, or scope-aware rename. Dry-run unless apply is true. Argument names are those of the Python server's transform tool; operations and options the native binary does not implement are rejected.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "operation": { "type": "string", "enum": ["replace", "edit", "add", "remove", "rename", "move"], "description": "replace, edit, add, remove, rename (move is not implemented natively)." },
                     "apply": { "type": "boolean", "default": false, "description": "Write changes to disk. Default is dry-run." },
@@ -51,7 +53,7 @@ pub fn mcp_tools_schema() -> Value {
                     "at": { "type": "integer", "description": "Not implemented natively." },
                     "pattern": { "type": "string", "description": "Code pattern for replace." },
                     "replacement": { "type": "string", "description": "Replacement pattern for replace." },
-                    "path": { "type": "string", "description": "File or directory to replace in (required for replace)." },
+                    "path": { "type": "string", "description": "File or single-language directory for replace. Use . for the project." },
                     "destination": { "type": "string", "description": "Not implemented natively (move)." },
                     "to": { "type": "string", "description": "New name for rename." },
                     "where": { "type": "string", "description": "Not implemented natively." },
@@ -71,6 +73,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Find references, callers, or callees of a symbol via the FactGraph.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "symbol": { "type": "string" },
                     "mode": { "type": "string", "enum": ["refs", "callers", "callees"], "default": "refs" },
@@ -87,6 +90,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Run static analyses: deadcode, dupes, graph, impact, or cfg.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "mode": { "type": "string", "enum": ["deadcode", "dupes", "graph", "impact", "cfg"] },
                     "path": { "type": "string" },
@@ -99,9 +103,10 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "check",
-            "description": "Run declarative lint/policy rules from .emend/rules.yaml.",
+            "description": "Check pattern rules from .emend/rules.yaml. Other rule kinds are unsupported.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "config": { "type": "string" },
                     "rule": { "type": "string" }
@@ -113,6 +118,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Execute a read-only CozoScript/Datalog query against the project FactGraph.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "query": { "type": "string" }
                 },
@@ -124,6 +130,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Look up or search cross-repo identifier/module mappings in .emend/mappings.yaml.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "action": { "type": "string", "enum": ["lookup", "search", "list_modules"], "default": "search" },
                     "query": { "type": "string", "default": "" }
@@ -154,7 +161,6 @@ fn validate_tool_args(name: &str, args: &Value) -> Result<(), String> {
             continue;
         };
         let ok = match property["type"].as_str() {
-            _ if value.is_null() => true,
             Some("string") => value.is_string(),
             Some("boolean") => value.is_boolean(),
             Some("integer") => {
@@ -175,6 +181,11 @@ fn validate_tool_args(name: &str, args: &Value) -> Result<(), String> {
                 "argument '{key}' of {name} must be {}",
                 property["type"].as_str().unwrap_or("of the declared type")
             ));
+        }
+        if matches!(key.as_str(), "path" | "project" | "file" | "pattern" | "to")
+            && value.as_str().is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(format!("argument '{key}' of {name} cannot be blank"));
         }
         if let (Some(allowed), Some(text)) = (property["enum"].as_array(), value.as_str()) {
             if !allowed.iter().any(|a| a == text) {
@@ -238,7 +249,6 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
         .filter(|(key, value)| {
             !matches!(key.as_str(), "operation" | "apply")
                 && !implemented.contains(&key.as_str())
-                && !value.is_null()
                 && value.as_bool() != Some(false)
         })
         .map(|(key, _)| key.as_str())
@@ -254,6 +264,9 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
         let selector = text("selector").ok_or("missing 'selector'")?;
         let mut sel = crate::syntax::parse_extended_selector_rs(selector)?;
         let file = project_path(root, &sel.file_path);
+        if source_language(&file).is_none() {
+            return Err(format!("unsupported source extension: {}", file.display()));
+        }
         sel.file_path = file.to_string_lossy().into_owned();
         let content = std::fs::read_to_string(&file)
             .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
@@ -279,8 +292,16 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
                     target.display()
                 ));
             }
-            let files = crate::store::collect_target_files_rs(&target, &[]);
-            let diffs = replace_pattern_in_files_rs(pattern, replacement, &files, None, None, apply)?;
+            let files = collect_pattern_files(&target)?;
+            let Some(first) = files.first() else {
+                return Err(format!("no source files under {}", target.display()));
+            };
+            let language = source_language(Path::new(first));
+            if files.iter().any(|file| source_language(Path::new(file)) != language) {
+                return Err("Mixed languages. Choose a file or single-language directory.".into());
+            }
+            let matches = find_pattern_matches(pattern, &files, None, None, MatchOutput::Checked)?;
+            let diffs = replace_matches(matches, replacement, apply, true)?;
             Ok(json!({ "applied": apply, "files": diffs }))
         }
         "edit" => selector_edit(crate::refactor::SelectorEdit::Set(
@@ -456,7 +477,12 @@ fn dispatch_tool_call(
                 ));
             }
             let filter_rule = args.get("rule").and_then(|v| v.as_str());
-            let files = collect_source_files_rs(&root);
+            if let Some(want) = filter_rule {
+                if !doc.patterns.iter().any(|rule| rule.name == want) {
+                    return Err(format!("unknown rule '{want}' in {}", cfg_path.display()));
+                }
+            }
+            let files = collect_pattern_files(&root)?;
             let root_str = root.to_string_lossy().to_string();
             let mut violations = Vec::new();
             for rule in &doc.patterns {
@@ -466,12 +492,10 @@ fn dispatch_tool_call(
                 let matching_files: Vec<String> = files
                     .iter()
                     .filter(|f| {
-                        let ext = Path::new(f.as_str())
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("");
-                        let language = crate::scope::config_for_ext(ext).language.name.as_str();
-                        (rule.languages.is_empty() || rule.languages.iter().any(|l| l == language))
+                        (rule.languages.is_empty()
+                            || source_language(Path::new(f)).is_some_and(|lang| {
+                                rule.languages.iter().any(|l| l == lang)
+                            }))
                             && (rule.files.is_empty()
                                 || rule
                                     .files
@@ -480,11 +504,12 @@ fn dispatch_tool_call(
                     })
                     .cloned()
                     .collect();
-                let hits = find_pattern_in_files_rs(
+                let hits = find_pattern_matches(
                     &rule.find,
                     &matching_files,
                     rule.inside.as_deref(),
                     rule.not_inside.as_deref(),
+                    MatchOutput::Checked,
                 )
                 .map_err(|e| format!("rule {}: {e}", rule.name))?;
                 for h in hits {

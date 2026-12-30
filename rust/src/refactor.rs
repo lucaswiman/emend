@@ -947,17 +947,24 @@ pub fn find_pattern_in_files_rs(
     inside: Option<&str>,
     not_inside: Option<&str>,
 ) -> Result<Vec<PatternMatchRs>, String> {
-    find_pattern_matches(pattern_str, files, inside, not_inside, false)
+    find_pattern_matches(pattern_str, files, inside, not_inside, MatchOutput::Exact)
 }
 
-/// Text output includes complete source lines from the matching snapshot.
-/// Replacements, JSON, and other consumers need only the exact matched text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatchOutput {
+    Exact,
+    /// Include complete source lines for CLI text output.
+    Lines,
+    /// MCP clients cannot see CLI warnings. Reject a partial result.
+    Checked,
+}
+
 pub(crate) fn find_pattern_matches(
     pattern_str: &str,
     files: &[String],
     inside: Option<&str>,
     not_inside: Option<&str>,
-    whole_lines: bool,
+    output: MatchOutput,
 ) -> Result<Vec<PatternMatchRs>, String> {
     // Group files by extension so each grammar compiles once.
     let mut by_ext: FxHashMap<String, Vec<String>> = FxHashMap::default();
@@ -979,21 +986,12 @@ pub(crate) fn find_pattern_matches(
             .transpose()?;
         let cfg = config_for_ext(&ext);
 
-        let group_hits: Vec<Vec<PatternMatchRs>> = group_files
+        let group_hits: Vec<Result<Vec<PatternMatchRs>, String>> = group_files
             .par_iter()
-            .filter_map(|path| {
-                let bytes = std::fs::read(path).ok()?;
-                // A lossy decode would shift every byte offset after the first
-                // invalid byte, and those offsets drive edits. Skip the file
-                // and say so.
-                let source = match String::from_utf8(bytes) {
-                    Ok(text) => text,
-                    Err(_) => {
-                        eprintln!("warning: skipping {path}: not valid UTF-8");
-                        return None;
-                    }
-                };
-                let tree = parse_by_extension(&source, &ext)?;
+            .map(|path| {
+                let source = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                let tree = parse_by_extension(&source, &ext)
+                    .ok_or_else(|| format!("{path}: could not parse source"))?;
                 let spans = find_pattern_spans_in_tree(
                     &tree,
                     source.as_bytes(),
@@ -1004,9 +1002,9 @@ pub(crate) fn find_pattern_matches(
                     cfg,
                 );
                 if spans.is_empty() {
-                    return None;
+                    return Ok(Vec::new());
                 }
-                let lines = whole_lines.then(|| source.lines().collect::<Vec<_>>());
+                let lines = (output == MatchOutput::Lines).then(|| source.lines().collect::<Vec<_>>());
                 let hits = spans
                     .into_iter()
                     .map(|s| {
@@ -1040,10 +1038,16 @@ pub(crate) fn find_pattern_matches(
                         }
                     })
                     .collect();
-                Some(hits)
+                Ok(hits)
             })
             .collect();
-        all_hits.extend(group_hits.into_iter().flatten());
+        for result in group_hits {
+            match result {
+                Ok(hits) => all_hits.extend(hits),
+                Err(error) if output == MatchOutput::Checked => return Err(error),
+                Err(error) => eprintln!("warning: skipping {error}"),
+            }
+        }
     }
 
     all_hits.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.start_byte.cmp(&b.start_byte)));
@@ -1055,36 +1059,39 @@ pub(crate) fn find_pattern_matches(
 /// The template is scanned once: text that comes from a capture is never
 /// scanned for further metavariables, so a captured `"price $B"` stays as
 /// written whatever else was captured.
-pub fn interpolate_replacement(template: &str, captures: &HashMap<String, String>) -> String {
-    // Longest name first, so `$FOOBAR` is not read as `$FOO` followed by `BAR`.
-    let mut names: Vec<&str> = captures.keys().map(String::as_str).collect();
-    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+fn interpolate_replacement(
+    template: &str,
+    captures: &HashMap<String, String>,
+    strict: bool,
+) -> Result<String, String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(pos) = rest.find('$') {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
         let reference = after.strip_prefix("...").unwrap_or(after);
-        let matched = names.iter().find(|name| {
-            reference.starts_with(**name)
-                && !reference[name.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        });
-        match matched {
-            Some(name) => {
-                out.push_str(&captures[*name]);
-                rest = &reference[name.len()..];
+        let name = reference.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+        if let Some(value) = captures.get(name) {
+            out.push_str(value);
+            rest = &reference[name.len()..];
+            continue;
+        }
+        if strict {
+            if let Some((field, _)) = after.strip_prefix('{').and_then(|s| s.split_once('}')) {
+                if field.ends_with(".content") {
+                    return Err("native replacement does not support .content expansion".into());
+                }
             }
-            None => {
-                out.push('$');
-                rest = after;
+            let uppercase = name.chars().any(char::is_uppercase) && !name.chars().any(char::is_lowercase);
+            if !name.is_empty() && (name == "_" || uppercase || after.starts_with("...")) {
+                return Err(format!("unbound replacement capture ${name}"));
             }
         }
+        out.push('$');
+        rest = after;
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// Generate a standard unified diff between `old_text` and `new_text`.
@@ -1153,6 +1160,15 @@ pub fn replace_pattern_in_files_rs(
     apply: bool,
 ) -> Result<Vec<FileDiffRs>, String> {
     let matches = find_pattern_in_files_rs(pattern_str, files, inside, not_inside)?;
+    replace_matches(matches, replacement, apply, false)
+}
+
+pub(crate) fn replace_matches(
+    matches: Vec<PatternMatchRs>,
+    replacement: &str,
+    apply: bool,
+    strict: bool,
+) -> Result<Vec<FileDiffRs>, String> {
     let mut by_file: FxHashMap<String, Vec<PatternMatchRs>> = FxHashMap::default();
     for m in matches {
         by_file.entry(m.file.clone()).or_default().push(m);
@@ -1176,7 +1192,10 @@ pub fn replace_pattern_in_files_rs(
             if h.start_byte < last_end {
                 continue; // skip nested/overlapping match
             }
-            let repl = interpolate_replacement(replacement, &h.captures);
+            if old_text.get(h.start_byte..h.end_byte) != Some(h.matched_text.as_str()) {
+                return Err(format!("{file}: source changed during matching; nothing written"));
+            }
+            let repl = interpolate_replacement(replacement, &h.captures, strict)?;
             ft.replace_match(h.start_byte, h.end_byte, repl, ext);
             last_end = h.end_byte;
             count += 1;

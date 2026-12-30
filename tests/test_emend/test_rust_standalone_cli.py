@@ -1538,7 +1538,8 @@ def _mcp_calls(root: Path, calls: list[tuple[str, dict]]) -> list[tuple[bool, st
         }) + "\n"
         for i, (name, arguments) in enumerate(calls)
     )
-    res = _run(["tool", "mcp", "--project", str(root)], root, input_text=requests)
+    # Check that a server started from elsewhere honors its project.
+    res = _run(["tool", "mcp", "--project", str(root)], root.parent, input_text=requests)
     assert res.returncode == 0, res.stderr
     responses = [json.loads(line) for line in res.stdout.splitlines()]
     assert [r["id"] for r in responses] == list(range(1, len(calls) + 1))
@@ -1554,7 +1555,9 @@ def test_mcp_transform_schema_has_the_python_servers_arguments() -> None:
     python_arguments = {arg.arg for arg in transform.args.args + transform.args.kwonlyargs}
     res = _run(["tool", "mcp", "--schema"], REPO_ROOT)
     assert res.returncode == 0, res.stderr
-    tool = next(t for t in json.loads(res.stdout) if t["name"] == "transform")
+    tools = json.loads(res.stdout)
+    assert all(t["inputSchema"]["additionalProperties"] is False for t in tools)
+    tool = next(t for t in tools if t["name"] == "transform")
     assert set(tool["inputSchema"]["properties"]) == python_arguments
 
 
@@ -1579,6 +1582,55 @@ def test_mcp_transform_replace_touches_only_the_given_path(tmp_path: Path) -> No
     assert [Path(f["file"]).name for f in json.loads(text)["files"]] == ["api.py"]
     assert "log(n)" in (root / "pkg/api.py").read_text(encoding="utf-8")
     assert (root / "pkg/core.py").read_text(encoding="utf-8") == MCP_FILES["pkg/core.py"]
+
+
+def test_mcp_rejects_ambiguous_rewrites_before_saving(tmp_path: Path) -> None:
+    files = {"a.py": "print(1)\n", "data.txt": "print(2)\n", "app.ts": "print(3);\n",
+             "styles/a.css": ".print { color: red; }\n", "styles/page.py": "print(4)\n"}
+    root = _project(tmp_path, files)
+    replace = {"operation": "replace", "pattern": "print($X)", "replacement": "log($X)", "apply": True}
+    invalid = [
+        {"path": ""}, {"path": "data.txt"}, {"path": "."}, {"path": "styles"},
+        {"path": "a.py", "apply": None}, {"path": "app.ts", "replacement": "log($TYPO)"},
+        {"path": "app.ts", "replacement": "log('${X.content}')"},
+    ]
+    for (error, text), args in zip(_mcp_calls(root, [
+        ("transform", {**replace, **args}) for args in invalid
+    ]), invalid, strict=True):
+        assert error, (args, text)
+    assert {name: (root / name).read_text() for name in files} == files
+
+
+def test_mcp_rewrite_aborts_on_unreadable_source(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"pkg/a.py": "print(1)\n"})
+    (root / "pkg/b.py").write_bytes(b"\xff")
+    (error, message), = _mcp_calls(root, [
+        ("transform", {"operation": "replace", "pattern": "print($X)", "replacement": "log($X)",
+                       "path": "pkg", "apply": True}),
+    ])
+    assert error and "b.py" in message
+    assert (root / "pkg/a.py").read_text() == "print(1)\n"
+
+
+def test_mcp_scopes_search_check_and_replace_to_configured_grammars(tmp_path: Path) -> None:
+    rules = "rules:\n  old-style:\n    language: css\n    find: '.old'\n    message: 'migrate'\n"
+    root = _project(tmp_path, {"styles/site.css": ".old { color: red; }\n", ".emend/rules.yaml": rules})
+    search = {"query": ".old", "mode": "pattern"}
+    scoped, missing, unscoped, unknown, check, edit, recheck = _mcp_calls(root, [
+        ("search", {**search, "file": "styles/site.css"}),
+        ("search", {**search, "file": "missing.css"}),
+        ("search", search),
+        ("check", {"rule": "typo"}),
+        ("check", {"rule": "old-style"}),
+        ("transform", {"operation": "replace", "pattern": ".old", "replacement": ".new",
+                       "path": "styles", "apply": True}),
+        ("check", {}),
+    ])
+    assert missing[0] and unknown[0]
+    for error, text in (scoped, unscoped, check):
+        assert not error and json.loads(text)["count"] == 1, text
+    assert not edit[0] and (root / "styles/site.css").read_text() == ".new { color: red; }\n"
+    assert not recheck[0] and json.loads(recheck[1])["count"] == 0
 
 
 def test_mcp_transform_operations(tmp_path: Path) -> None:

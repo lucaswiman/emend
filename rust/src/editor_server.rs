@@ -16,7 +16,7 @@ use crate::editor_search::{
 };
 use crate::fact_db::NativeFactDb;
 use crate::refactor::{
-    find_pattern_in_files_rs, rename_symbol_in_project_rs, replace_pattern_in_files_rs,
+    find_pattern_matches, rename_symbol_in_project_rs, replace_pattern_in_files_rs, MatchOutput,
 };
 use crate::rules_config::MappingsFileRs;
 use crate::store::{
@@ -120,11 +120,17 @@ impl NativeEditorEngine {
             "pattern" => {
                 let (norm, _hints) = normalize_partial_pattern_rs(trimmed);
                 let pat = norm.as_deref().unwrap_or(trimmed);
-                let files: Vec<String> = match file_scope {
-                    Some(fp) => vec![fp.to_string()],
-                    None => self.cached_files.clone(),
+                let files = match file_scope {
+                    Some(fp) => {
+                        let file = self.project_root.join(fp);
+                        if !file.is_file() {
+                            return Err(format!("expected a single source file: {}", file.display()));
+                        }
+                        crate::store::collect_pattern_files(&file)?
+                    }
+                    None => crate::store::collect_pattern_files(&self.project_root)?,
                 };
-                let matches = find_pattern_in_files_rs(pat, &files, None, None)?;
+                let matches = find_pattern_matches(pat, &files, None, None, MatchOutput::Checked)?;
                 let items: Vec<Value> = matches
                     .into_iter()
                     .take(limit)
