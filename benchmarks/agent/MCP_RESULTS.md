@@ -12,6 +12,27 @@ Start with [`emend-pi --thinking low`](README.md#one-agent-with-pi). For an RL e
 
 For a new project, check the [results by language](#results-by-language). For experiments on hard mathematics, report the [original Topology by Example tests](#low-reasoning) separately. Constructed routes and transfers account for 86% of the token saving in the low specialized-tools comparison. A deterministic planner can already solve all the test routes and transfers.
 
+## Completion pilots at low reasoning
+
+The [file prompt pilot](results/mcp/rewrite-pilot.jsonl.gz) asked Luna to name captures
+by role, check units and a boundary, and undo a failed rewrite before trying another.
+The model, tools, tasks and limits stayed fixed. We included the original editing
+tests in development, so this is an exploratory comparison on familiar tasks.
+
+| Language | Verified out of 42 | Total tokens before → after |
+|---|---:|---:|
+| Python | 41 → 42 | 132,539 → 111,179 |
+| Rust | 39 → 41 | 114,592 → 115,718 |
+| TypeScript | 40 → 42 | 160,126 → 99,987 |
+
+Both arms solved all 72 training migrations. On the 54 editing tasks Luna went
+from 48 to 53 solves, with five wins and zero losses. Across all 126 pairs, calls
+fell from 254 to 187 and total tokens from 407,257 to 326,884. The 19.74% saving
+has a wide 95% family interval (−4.17% to 39.77%). Only 62 tasks used fewer
+tokens. The saving on the 120 common successes was 13.83%. The pass-rate change
+was +3.97 percentage points (0.00 to 10.10). There were no retries. Independent
+grading and exact replay agreed on all 252 sessions.
+
 ## Eight complete comparisons
 
 Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The last five use the earlier assisted harness at low as the baseline.

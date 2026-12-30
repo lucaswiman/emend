@@ -31,6 +31,8 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `lookup-train` | `6677b21` | `b274031` | off → off | 9171 | 3 | Lean sample |
 | `brief-train` | `d83840f` | `1a309ba` | off → off | 30011 | 2 | All Lean training |
 | `stop-train` | `817af2a` | `e11b48f` | off → off | 999107 | 2 | 4 per Lean training suite |
+| `rewrite-pilot` | `f410a29` | `4b32b26` | low → low | 916773 | 5 | All editing and migration |
+| `proof-pilot` | `f410a29` | `8a76464` | low → low | 916981 | 5 | 24 each from practice and workbook |
 
 The first comparison holds the prompts fixed while pruning the file tools and changing proof feedback. The two direct comparisons include the revised MCP, prompts, starter presentation, and automatic checks. Each control comparison keeps the revision and system prompt fixed. `--before-env raw` removes goal-directed retrieval, expanded imported search, structural rewriting and repeated-call hints. The raw policy retains literal edits, checks and compiler feedback. Input/output tasks present the same `write` action to both sides and serve as a negative control.
 
@@ -65,6 +67,18 @@ Completion takes priority here. Keep the same verification, limits and token acc
   Report even a null or negative result. This tests reproducibility on a
   previously studied distribution. Independent sessions do not make these
   exercises unseen.
+
+Use the [snapshot builder](#rebuild-and-replay-both-sides) and run the paired controller
+from the corresponding after revision. For example, after building both snapshots,
+
+```bash
+python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/4b32b26" \
+  --split all --suites editing migration --thinking low --seed 916773 --jobs 5 --retries 2 \
+  --out "$base/rewrite-pilot"
+python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/8a76464" \
+  --split train --suites practice workbook --per-suite 24 --thinking low --seed 916981 \
+  --jobs 5 --retries 2 --out "$base/proof-pilot"
+```
 
 ### Final replication
 
