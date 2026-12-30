@@ -802,7 +802,7 @@ def test_component_edit_matches_python_cli(tmp_path: Path, edit: list[str]) -> N
         # definition's indentation (the Python CLI writes them at column 0).
         (["add", "m.py::K.q[decorators]", "staticmethod"], "    @staticmethod\n    def q(self, x):\n"),
         (["add", "m.py::K.p[decorators]", "functools.cache"], "    @property\n    @functools.cache\n    def p(self):\n"),
-        (["set", "m.py::K.q[body]", "return x * 2"], "    def q(self, x):\n\n        return x * 2\n"),
+        (["set", "m.py::K.q[body]", "return x * 2"], "    def q(self, x):\n        return x * 2\n"),
         (["set", "m.py::tail[decorators]", "functools.cache"], "@functools.cache\ndef tail():\n"),
         (["set", "m.py::Plain[bases]", "A"], "class Plain(A):\n"),
     ],
@@ -1653,13 +1653,23 @@ def test_check_does_not_judge_files_with_noqa_suppressions(tmp_path: Path) -> No
     assert [v["line"] for v in json.loads(res.stdout)] == [1, 2]
 
 
-def test_inline_body_method_is_refused_without_corrupting_header(tmp_path: Path) -> None:
-    """`edit set ...[body]` must not delete `def foo(self):` on an inline-body method."""
+@pytest.mark.parametrize("body", [" pass", "\n        pass"])
+def test_body_replacement_preserves_header_and_first_line_indent(tmp_path: Path, body: str) -> None:
+    source = f"class C:\n    def foo(self):{body}\n"
+    args = ["edit", "set", "src/app.py::C.foo[body]", "return 2", "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {"src/app.py": source}, args)
+    assert rust.returncode == py.returncode == 0
+    for root in (rust_root, py_root):
+        assert (root / "src/app.py").read_text() == source.replace("pass", "return 2")
+
+
+def test_multiline_body_in_inline_method_is_refused_without_corrupting_header(tmp_path: Path) -> None:
     source = "class C:\n    def foo(self): pass\n"
-    root = _project(tmp_path, {"src/app.py": source})
-    res = _run(["edit", "set", "src/app.py::C.foo[body]", "return 2", "--apply"], root)
-    assert res.returncode != 0
-    assert (root / "src/app.py").read_text(encoding="utf-8") == source
+    args = ["edit", "set", "src/app.py::C.foo[body]", "x = 2\nreturn x", "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {"src/app.py": source}, args)
+    assert rust.returncode != 0 and py.returncode != 0
+    for root in (rust_root, py_root):
+        assert (root / "src/app.py").read_text() == source
 
 
 def test_policy_evaluates_unified_rules_section(tmp_path: Path) -> None:

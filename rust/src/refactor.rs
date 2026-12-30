@@ -1747,10 +1747,15 @@ fn set_component_edit(
             }
         }
         "body" if start > 0 && bytes[start - 1] != b'\n' && bytes[start - 1] != b'\r' => {
-            return Err(format!(
-                "Cannot set the body of {}: it is not an indented block",
-                sel.symbol_path.join(".")
-            ));
+            // The body range of an inline suite begins *after* its header.
+            // Only replace that range, without reindenting the declaration.
+            if stripped.contains(['\n', '\r']) {
+                return Err(format!(
+                    "Cannot put a multiline body in the inline declaration {}",
+                    sel.symbol_path.join(".")
+                ));
+            }
+            stripped.to_owned()
         }
         "body" if !value.starts_with('\n') => {
             // The range starts at the first body line; keep that line's indentation.
@@ -1762,7 +1767,7 @@ fn set_component_edit(
                 ));
             }
             let sep = format!("\n{indent}");
-            format!("{sep}{}", stripped.replace('\n', &sep))
+            format!("{indent}{}", stripped.replace('\n', &sep))
         }
         "bases" if whole && start == end && (start == 0 || bytes[start - 1] != b'(') => {
             // `class K:` has no parentheses to write between.
