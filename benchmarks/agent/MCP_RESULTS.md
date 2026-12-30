@@ -12,6 +12,25 @@ Start with [`emend-pi --thinking low`](README.md#one-agent-with-pi). For an RL e
 
 For a new project, check the [results by language](#results-by-language). For experiments on hard mathematics, report the [original Topology by Example tests](#low-reasoning) separately. Constructed routes and transfers account for 86% of the token saving in the low specialized-tools comparison. A deterministic planner can already solve all the test routes and transfers.
 
+### Where the gains came from
+
+The earlier [low-reasoning control](results/mcp/release-control.jsonl.gz)
+used one revision and system prompt on both sides. The effect differed
+sharply by which lemmas the worker could access.
+
+| Task group | Verified with raw → assisted tools | Total tokens saved | Tokens per verified task |
+|---|---:|---:|---:|
+| Lean with project imports (125) | 110 → 125 | 90.40% | 48,190 → 4,072 |
+| Lean with Mathlib only (196) | 156 → 162 | 3.09% | 24,261 → 22,641 |
+| File edits (174) | 160 → 168 | 49.80% | 6,052 → 2,893 |
+| Standard I/O (360) | 360 → 360 | −0.05% | 1,510 → 1,511 |
+| All (855) | 786 → 815 | 50.87% | 13,483 → 6,389 |
+
+The Mathlib-only gain was 3.06 percentage points with a 95% family
+interval of −1.05 to 11.76. The 15 extra project solves accounted for
+most of the Lean improvement. The separately locked challenge excludes
+the project imports. Tokens per verified task include failed sessions.
+
 ## Completion pilots at low reasoning
 
 The [file prompt pilot](results/mcp/rewrite-pilot.jsonl.gz) asked Luna to name captures

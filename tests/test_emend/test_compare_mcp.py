@@ -157,6 +157,9 @@ def test_savings_include_failed_episodes_and_distinguish_common_successes():
     assert result["after"]["unanswered_calls"] == result["after"]["rejected_proofs"] == 1
     assert result["before"]["total_tokens"] == 200 and result["after"]["total_tokens"] == 100
     assert result["before"]["solved"] == result["after"]["solved"] == 2
+    assert result["before"]["tokens_per_solve"] == 100
+    assert result["after"]["tokens_per_solve"] == 50
+    assert summarize(rows[1:2])["after"]["tokens_per_solve"] is None
     assert result["wins"] == result["losses"] == result["both"] == 1
     assert result["savings_pct"] == 50 and result["common_savings_pct"] == 20
     assert summarize(rows[1:])["common_savings_pct"] is None
@@ -181,10 +184,17 @@ def test_lean_progress_counts_all_calls_up_to_the_first_verified_submission():
     miss = dict(_observed("c", 30, False), submission=None, actions=[failed])
     pairs = [dict(id="i", attempt=0, before=early, after=late),
              dict(id="j", attempt=0, before=miss, after=miss)]
-    tasks = {i: SimpleNamespace(id=i, language="lean", suite="routes", family=i, split="test")
+    tasks = {i: SimpleNamespace(id=i, language="lean", suite="routes" if i == "i" else "standalone",
+                                mathlib_only=i == "j", family=i, split="test")
              for i in ("i", "j")}
     header = dict(model="m", thinking="low", release="r")
-    lean = report(header, tasks, pairs, [])["groups"]["lean"]
+    groups = report(header, tasks, pairs, [])["groups"]
+    lean = groups["lean"]
+    assert groups["mathlib"]["pairs"] == groups["lean-project"]["pairs"] == 1
+    assert groups["mathlib"]["before"]["tokens_per_solve"] is None
+    assert groups["lean-project"]["before"]["tokens_per_solve"] == 40
+    assert groups["mathlib"]["before"]["verified_by_call"]["4"] == 0
+    assert groups["lean-project"]["before"]["verified_by_call"]["4"] == 1
     assert lean["before"]["verified_by_call"]["4"] == 1
     assert lean["after"]["verified_by_call"]["4"] == 0
     for side in ("before", "after"):

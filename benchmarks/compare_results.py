@@ -83,6 +83,10 @@ def summarize(rows):
             statuses=dict(Counter(v["status"] for v in values)),
             **{k: sum(v[k] for v in values) for k in (*TOKENS, "turns", "total_tokens", "reasoning")},
         )
+        # Charge all retained attempts, including failures, to the solved set.
+        stats = result[arm]
+        stats["tokens_per_solve"] = (round(stats["total_tokens"] / stats["solved"], 2)
+                                     if stats["solved"] else None)
     a, b = result["before"], result["after"]
     result.update(
         wins=b["solved"] - len(both), losses=a["solved"] - len(both),
@@ -364,7 +368,9 @@ def report(header, tasks, rows, excluded):
         for name in (task.language, task.split, f"{task.language}/{task.suite}",
                      f"{task.split}/{task.language}", f"{task.split}/{task.language}/{task.suite}"):
             groups[name].append(pair)
-        if task.language != "lean":
+        if task.language == "lean":
+            groups["mathlib" if task.mathlib_only else "lean-project"].append(pair)
+        else:
             groups["programs"].append(pair)
             whole_program = json.loads(task.files["public.json"]).get("kind") == "stdio"
             groups["stdio" if whole_program else "file"].append(pair)
@@ -376,10 +382,10 @@ def report(header, tasks, rows, excluded):
     if 0 < len(uninterrupted) < len(rows):
         groups["uninterrupted"] = uninterrupted
     summaries = {k: summarize(v) for k, v in sorted(groups.items())}
-    if "lean" in groups:
-        for arm in ARMS:
-            summaries["lean"][arm]["verified_by_call"] = verified_by_call(p[arm] for p in groups["lean"])
     for name, pairs in groups.items():
+        if name in ("lean", "mathlib", "lean-project"):
+            for arm in ARMS:
+                summaries[name][arm]["verified_by_call"] = verified_by_call(p[arm] for p in pairs)
         if "/" not in name:
             summaries[name]["ci95"] = intervals(pairs, families)
     return dict(model=header["model"], thinking=header["thinking"], release=header["release"],

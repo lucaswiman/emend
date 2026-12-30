@@ -244,6 +244,19 @@ The separate `retry_sensitivity` section gives two descriptive checks added afte
 
 ## Audit an archive
 
+Read `all` first. Each arm's `tokens_per_solve` is its total retained tokens
+including losses divided by the number of verified tasks, or null if none passed.
+Read this alongside completion and `retry_sensitivity`. A policy can save
+tokens by abandoning difficult problems. This ratio measures throughput
+on the sampled task mix and does not measure the cost of retrying each task
+until success.
+
+In `groups`, `mathlib` is the set of Lean tasks that cannot import the project
+build (196 of 855), and `lean-project` contains those that can (125).
+They partition `lean`. The `file` (174) and `stdio` (360) groups likewise
+partition `programs`. Counts refer to the original release. All 37 Lean
+challenge tasks are in `mathlib`, and the other 36 are in `file`.
+
 From the repository root, use the [pinned build and toolchain](REPRODUCE.md). Summary, metering and session checks run without model access. Regrading needs the pinned compilers. Never run untrusted checkout code on the host.
 
 ```bash
