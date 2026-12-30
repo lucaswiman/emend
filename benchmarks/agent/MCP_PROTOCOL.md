@@ -143,6 +143,21 @@ By default a different error string or any action after termination fails replay
 * Pi can reject a missing or extra field before dispatch. The environment must also reject the action, and the schema and arguments must reproduce the exact Pi error hash. Subsequent actions and final grading are still checked.
 * Pi can continue talking to the MCP after the last permitted proof. In that case a second fresh MCP worker replays the entire sequence and checks every response. The proof server must refuse further submissions, the original file must remain unchanged, and the session must respect the call limit. The gym stops at its original terminal transition. Later calls still count toward provider usage and cannot earn a reward.
 
+### Replay multi-file projects
+
+Use the same pinned compilers and Lean path as the gym. From the repository root, use the current replay script with the archived runtime.
+
+```bash
+controller="$PWD/benchmarks/replay_projects.py"
+archive="$PWD/benchmarks/agent/results/mcp/projects-3b1552f.jsonl"
+(
+    cd "$base/3b1552f"
+    PYTHONPATH="$PWD" .venv-rl/bin/python "$controller" "$archive"
+)
+```
+
+The script checks the implementation and record digests and sends each recorded call to the real stdio server in a new offline workspace. It compares error flags, the file list and the exact bytes of each resulting file. It runs the Python programs, compiles and runs Rust and TypeScript, and verifies the accepted Lean proof again in a separate process. These project archives preserve actions and final files. Only the paired gym archives also check intermediate feedback hashes.
+
 ## Sample new sessions
 
 Sampling needs a logged-in Pi and the external `pi-sandbox` launcher. Budget for both sides of every pair. The launcher and provider can keep their own settings and caches. New samples need not match earlier generations.

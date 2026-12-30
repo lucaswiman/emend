@@ -539,3 +539,55 @@ def test_pi_can_receive_a_refusal_after_the_last_gym_attempt_but_no_extra_grade(
         replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw")
     with pytest.raises(ValueError, match="after termination"):
         replay_mcp.play(task, row, 3, dict(budget, max_calls=1), {}, pi_client=True, environment="raw")
+
+
+def test_project_replay_requires_the_recorded_runtime_and_complete_suite(tmp_path, monkeypatch):
+    import json
+    from benchmarks import replay_projects
+    from benchmarks.agent.curriculum import digest
+
+    archive = Path(replay_projects.__file__).parent / "agent/results/mcp/projects-3b1552f.jsonl"
+    header, *rows = map(json.loads, archive.read_bytes().splitlines())
+    monkeypatch.setattr(replay_projects, "_implementation", lambda: "other")
+    with pytest.raises(ValueError, match="runtime"):
+        replay_projects.load(archive)
+    monkeypatch.setattr(replay_projects, "_implementation", lambda: header["implementation"])
+    assert replay_projects.load(archive) == rows
+    bad = tmp_path / "changed.jsonl"
+
+    def changed():
+        return "\n".join(map(json.dumps, [header, *rows]))
+
+    rows[0]["actions"][0]["tool"] = "wrong"
+    bad.write_text(changed())
+    with pytest.raises(ValueError, match="digest"):
+        replay_projects.load(bad)
+    rows[-1] = rows[0]
+    header["records_hash"] = digest(rows)
+    bad.write_text(changed())
+    with pytest.raises(ValueError, match="cases"):
+        replay_projects.load(bad)
+
+
+def test_project_replay_preserves_bytes_and_rejects_unexpected_files(tmp_path):
+    from benchmarks.replay_projects import stage, check_files
+
+    root = tmp_path / "root"
+    root.mkdir()
+    files = {"src/client.py": "inc(42)\r\n", ".emend/rules.yaml": "rules: {}\n"}
+    for bad in ("../unexpected", "/unexpected", "src/../other.py", "./src/client.py"):
+        with pytest.raises(ValueError, match="path"):
+            stage(root, {bad: ""})
+    stage(root, files)
+    check_files(root, files)
+    with pytest.raises(ValueError, match="contents"):
+        check_files(root, {**files, "src/client.py": "inc(42)\n"})
+    for child in ("extra", "link"):
+        path = root / child
+        if child == "link":
+            path.symlink_to("src/client.py")
+        else:
+            path.touch()
+        with pytest.raises(ValueError, match="files"):
+            check_files(root, files)
+        path.unlink()
