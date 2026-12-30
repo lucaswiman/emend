@@ -4,11 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 
-from . import THEOREMS
+from . import THEOREMS, theorem_rows
 from .clients import off_by_one
 from ..controls import validate
 from ..curriculum import index_for, release, select
-from ..public_data import canonical, standalone, validate_lean
+from ..public_data import canonical, read_rows, standalone, validate_lean
 from ..run import grade
 
 # Last import, section context lines and theorem line at public_data.TBE_REV.
@@ -53,14 +53,31 @@ MODULES = {
 }
 
 
+def check_statements(rows):
+    """Flag possible duplicates conservatively, ignoring all whitespace."""
+    def key(row):
+        return "".join(row["statement"].split())
+
+    seen = {key(row): row["id"] for book in ("practice", "workbook", "tbe", "standalone")
+            for row in read_rows(book)}
+    for row in rows:
+        statement = key(row)
+        if statement in seen:
+            raise ValueError(f"Check overlapping statements in {row['id']} and {seen[statement]}")
+        seen[statement] = row["id"]
+
+
 def check(tbe, jobs):
+    release()
     release("challenge")
     if tbe:
         rows = sorted(standalone(tbe, MODULES), key=lambda row: row["family"])
         if "".join(canonical(r) + "\n" for r in rows).encode() != THEOREMS.read_bytes():
             raise ValueError("Challenge statements, context or proofs changed upstream")
 
-    records = {r["id"]: r for r in map(json.loads, THEOREMS.read_bytes().splitlines())}
+    records = theorem_rows()
+    check_statements(records)
+    references = {r["id"]: r for r in records}
 
     def verify(task):
         if task.language != "lean":
@@ -70,7 +87,7 @@ def check(tbe, jobs):
             result = grade(task, "raw", wrong, None, None)
             if result["verified"] or not result["reason"].startswith("run("):
                 raise ValueError(f"Expected a numeric mismatch for {task.id}: {result}")
-        elif not validate_lean(records[task.name], index_for(task)):
+        elif not validate_lean(references[task.name], index_for(task)):
             raise ValueError(f"Rejected reference for {task.id}")
         return task.id
 

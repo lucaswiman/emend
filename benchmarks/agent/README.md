@@ -126,6 +126,8 @@ python -m benchmarks.agent.rl serve --split challenge --language rust
 ```
 
 Use `EmendEnv(split="challenge", language="lean")` for a policy in Python.
+Keep this split out of prompt development. For evaluations, group the three
+translations of each SDK task together and report the 37 proofs separately.
 Use the [control checks](REPRODUCE.md#checking-the-challenge) to verify
 the original proofs, broken clients and reference migrations without Pi.
 

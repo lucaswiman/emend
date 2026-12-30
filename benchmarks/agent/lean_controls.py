@@ -109,10 +109,10 @@ def main():
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     if args.challenge:
-        from .challenge import THEOREMS
+        from .challenge import theorem_rows
         release("challenge")
         tasks = select(split="challenge", language="lean")
-        proofs = {r["id"]: r["proof"] for r in map(json.loads, THEOREMS.read_bytes().splitlines())}
+        proofs = {r["id"]: r["proof"] for r in theorem_rows()}
     elif args.suite:
         rows = read_rows("tbe" if args.suite == "checkpoints" else args.suite)
         tasks = [public_lean(r, args.suite) for r in rows]

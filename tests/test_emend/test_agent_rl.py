@@ -234,6 +234,19 @@ def test_challenge_has_an_independent_lock_and_preserves_every_original_task():
             assert hidden["solution"] not in task.prompt
 
 
+def test_new_challenge_statements_cannot_repeat_an_earlier_exercise_with_new_spacing():
+    from benchmarks.agent.challenge import theorem_rows
+    from benchmarks.agent.challenge.verify import check_statements
+    from benchmarks.agent.public_data import read_rows
+
+    rows = theorem_rows()
+    check_statements(rows)
+    for previous in (rows[0], read_rows("workbook")[0], read_rows("practice")[0]):
+        changed = dict(previous, id="another_module", statement=previous["statement"].replace(" ", "\n  "))
+        with pytest.raises(ValueError, match="another_module"):
+            check_statements([*rows, changed])
+
+
 def test_challenge_controls_only_use_the_locked_lean_selection(tmp_path, monkeypatch):
     import sys
     from benchmarks.agent import lean_controls

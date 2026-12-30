@@ -473,6 +473,7 @@ Work with the agent profile
 * ``edit(path, old, new)`` requires a unique match. For example, ``aba``
   has two possible starts in ``ababa``. Include more context to pick one.
   With ``all_matches=true`` replacements run left to right without overlap.
+  This includes text inside strings, comments and longer identifiers.
   ``rewrite(path, pattern, replacement)`` changes every structural match
   in a file, glob or single-language directory.
 * ``set_component(selector, value)`` takes a selector such as
@@ -538,3 +539,13 @@ belong to one vocabulary. The project is mounted read-only
 unless ``--apply`` is given. Use ``--file`` for a staged syntax-checked
 edit or ``--proof`` for compiler verification of a single Lean proof.
 These focused modes supply their own tool sets.
+
+In ``--file`` mode, a short file can include suggestions below
+``--- End of source ---``. For repeated calls, name each capture by its
+role. For example, to migrate a call from end coordinates to lengths,
+rewrite ``interval($START, $END)`` as
+``span($START, ($END) - ($START))`` if the end is exclusive and the
+arguments have no side effects. Inspect the diff for duplicated evaluation.
+When an identifier also appears in literal text, the source view can
+show the separate match counts. Treat the suggestions as guidance.
+Only the text above the marker belongs in a whole-file write.

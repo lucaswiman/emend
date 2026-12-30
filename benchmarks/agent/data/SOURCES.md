@@ -23,11 +23,17 @@ for grading. Public tasks can be in a model's pretraining data.
   [line selections](../challenge/verify.py). The challenge clients are
   original exercises with one independent numeric oracle per SDK change.
 * [Lean Workbook](https://huggingface.co/datasets/internlm/Lean-Workbook/tree/2e066e310b2c6d2c27616927ae131f82901c8f1c)
-  from InternLM, Apache 2.0. We selected 120 distinct algebra statements
+  from InternLM, Apache 2.0. We selected 120 algebra rows
   from the workbook split, renamed each target, changed the import block,
   separated its proof and checked compatibility with our Lean toolchain.
   The original theorem names are retained as ids. Levels use reference
-  proof lengths as a rough proxy for difficulty.
+  proof lengths as a rough proxy for difficulty. Two training rows,
+  `lean_workbook_982` and `lean_workbook_6412`, differ only in spacing
+  in the theorem statement. The locked release keeps both, giving 119
+  statements after removing whitespace. They share the algebra family.
+  Challenge verification checks the new statements for whitespace-only
+  variants of each other and of the four earlier public Lean datasets.
+  This check cannot detect all mathematically equivalent formulations.
 * [OpenEuroLLM Code RLVR](https://huggingface.co/datasets/openeurollm/oellm-code-rlvr/tree/ef3c674ce28617d14e8b265e6106d1c36d2c8c3c)
   by Birger Moell, copyright 2026, Apache 2.0. See OpenEuroLLM-NOTICE.txt.
   We sampled the training shard only, kept two semantic groups per family

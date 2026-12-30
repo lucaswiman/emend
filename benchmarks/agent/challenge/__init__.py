@@ -11,8 +11,12 @@ THEOREMS = Path(__file__).with_name("theorems.jsonl")
 LOCK = Path(__file__).with_name("curriculum.lock.json")
 
 
+def theorem_rows():
+    return [json.loads(line) for line in THEOREMS.read_bytes().splitlines()]
+
+
 def tasks():
-    for line in THEOREMS.read_bytes().splitlines():
-        yield replace(public_lean(json.loads(line), "standalone"), split="challenge")
+    for row in theorem_rows():
+        yield replace(public_lean(row, "standalone"), split="challenge")
     for lang in SUFFIX:
         yield from clients(lang)
