@@ -22,7 +22,7 @@ python -m benchmarks.agent.rl manifest
 python -m benchmarks.agent.results
 ```
 
-The wheel and an independent editable build at `3b1552f` produced the same native extension SHA-256, `cdae8823f2d005e245306385449d3ccc76681190504dcd47ae6fb44106abbfd2`, on the test machine. The previous baseline at `3211595` used `a5096011b07344d7c89bdf0016fb6407f231c453db58756fa544e9dc15480aef`. A different target, compiler, linker or build flags may produce a different binary. Keep the build for strict playback. To establish a fresh baseline on a different system, run `smoke` there and keep its traces.
+The wheel and an independent editable build at `0905cb3` produced the same native extension SHA-256, `cdae8823f2d005e245306385449d3ccc76681190504dcd47ae6fb44106abbfd2`, on the test machine. The previous baseline at `3211595` used `a5096011b07344d7c89bdf0016fb6407f231c453db58756fa544e9dc15480aef`. A different target, compiler, linker or build flags may produce a different binary. Keep the build for strict playback. To establish a fresh baseline on a different system, run `smoke` there and keep its traces.
 
 For paired comparisons, use the [MCP study protocol](MCP_PROTOCOL.md). It explains how to build each recorded revision, verify the paired archives and reproduce tool interactions independently of hosted sampling.
 
