@@ -730,12 +730,25 @@ pub fn compile_rules_doc_rs(root: &Yaml) -> Result<CompiledRulesDocRs, String> {
             };
             match pattern {
                 Some(serde_json::Value::String(find)) if !find.is_empty() => {
-                    let text = |key: &str| {
-                        yaml_key(def, key)
-                            .and_then(|v| v.as_str())
-                            .map(|v| expand_macros(v, &macros))
-                    };
                     if enabled {
+                        // An invalid constraint must never turn a scoped fix into a global one.
+                        let mut inside = None;
+                        let mut not_inside = None;
+                        for (key, value) in def {
+                            let slot = match key.as_str() {
+                                "within" | "inside" => &mut inside,
+                                "not-within" | "not_within" | "not-inside" | "not_inside" => &mut not_inside,
+                                _ => continue,
+                            };
+                            let scope = value.as_str().map(|v| expand_macros(v, &macros));
+                            if slot.is_some() || scope.as_ref().is_none_or(|s| s.trim().is_empty()) {
+                                unsupported.push(format!("{what}.{key} (expected one nonempty scope)"));
+                            }
+                            *slot = scope;
+                        }
+                        if inside.is_some() && not_inside.is_some() {
+                            unsupported.push(format!("{what} (conflicting scope constraints)"));
+                        }
                         doc.patterns.push(PatternRuleRs {
                             name: name.clone(),
                             find: expand_macros(find, &macros),
@@ -746,8 +759,8 @@ pub fn compile_rules_doc_rs(root: &Yaml) -> Result<CompiledRulesDocRs, String> {
                                 .and_then(|v| v.as_str())
                                 .map(|v| expand_macros(v, &macros)),
                             severity: severity.clone(),
-                            inside: text("within").or_else(|| text("inside")),
-                            not_inside: text("not_within").or_else(|| text("not_inside")),
+                            inside,
+                            not_inside,
                             files: files.clone(),
                             languages: languages.clone(),
                         });

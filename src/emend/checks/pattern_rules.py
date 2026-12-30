@@ -1,4 +1,4 @@
-"""Pattern-based lint rules: find/not-inside/replace matching."""
+"""Pattern-based lint rules with scoped matching and optional replacements."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ class LintRule:
     files: list[str] | None = None
     language: str | list[str] | None = None
     severity: str = "warning"
+    inside: str | None = None
 
 
 @dataclass
@@ -143,7 +144,7 @@ def load_rules(
             language = list(rule.languages)
         rules.append(LintRule(
             name=rule.name, find=rule.pattern, message=rule.message,
-            not_inside=rule.not_inside, replace=rule.replace,
+            inside=rule.inside, not_inside=rule.not_inside, replace=rule.replace,
             flows_from=flow.sources[0].pattern if flow else None,
             flows_to=flow.sinks[0].pattern if flow else None,
             not_through=(sanitizers[0] if len(sanitizers) == 1 else sanitizers or None),

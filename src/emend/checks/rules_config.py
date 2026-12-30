@@ -457,17 +457,41 @@ def _compile_duplicate(raw: object) -> CompiledDuplicateRule | None:
     )
 
 
+_SCOPE_FIELDS = {"within", "inside", "where", "not_within", "not_inside"}
+
+
+def _structural_pattern(
+    name: str, raw: dict[str, Any], pattern: str, macros: dict[str, str],
+) -> CompiledStructuralCheck:
+    """Give report and fix paths the same expanded pattern and scope."""
+    fields = [key for key in raw if key.replace("-", "_") in _SCOPE_FIELDS]
+    inside = not_inside = None
+    if fields and raw.get("enabled", True):
+        if len(fields) > 1:
+            raise ValueError(f"Rule {name!r} has conflicting scope fields: {', '.join(fields)}")
+        key = fields[0]
+        value = raw[key]
+        scope = expand_macros(value, macros) if isinstance(value, str) else ""
+        if not scope.strip():
+            raise ValueError(f"Rule {name!r} needs a nonempty pattern for {key!r}")
+        if key.replace("-", "_").startswith("not_"):
+            not_inside = scope
+        else:
+            inside = scope
+    return CompiledStructuralCheck(
+        expand_macros(pattern, macros), inside=inside, not_inside=not_inside,
+        languages=_str_tuple(raw.get("language")), files=_str_tuple(raw.get("files")),
+    )
+
+
 def _compiled_pattern(
-    name: str, raw: dict[str, Any], macros: dict[str, str],
+    name: str, raw: dict[str, Any], macros: dict[str, str], structural: CompiledStructuralCheck,
 ) -> CompiledPatternRule:
     flow = normalize_flow_definition(raw, macros)
     is_flow = bool(flow["from"] and flow["to"])
-    pattern = (
-        str(raw.get("find", "")) if is_flow
-        else expand_macros(str(raw.get("match", raw.get("find", ""))), macros)
-    )
+    pattern = str(raw.get("find", "")) if is_flow else structural.pattern
     known = {
-        "match", "find", "message", "not_within", "not_inside", "fix",
+        "match", "find", "message", *_SCOPE_FIELDS, "fix",
         "replace", "flow", "flows_from", "flows_to", "not_through", "dsl",
         "files", "language", "severity", "enabled", "label", "options",
     }
@@ -478,12 +502,13 @@ def _compiled_pattern(
         name=name,
         pattern=pattern,
         message=str(raw.get("message", "")),
-        not_inside=expand_pattern_macros(yaml_key(raw, "not_within", "not_inside"), macros),
+        inside=structural.inside,
+        not_inside=structural.not_inside,
         replace=expand_pattern_macros(raw.get("fix", raw.get("replace")), macros),
         dsl=raw.get("dsl"),
         severity=str(raw.get("severity", "warning")),
-        languages=_str_tuple(raw.get("language")),
-        files=_str_tuple(raw.get("files")),
+        languages=structural.languages,
+        files=structural.files,
         enabled=bool(raw.get("enabled", True)),
         options=freeze_options(option_values),
     )
@@ -492,20 +517,12 @@ def _compiled_pattern(
 def _unified_policy(
     name: str,
     raw: dict[str, Any],
-    macros: dict[str, str],
+    structural: CompiledStructuralCheck,
     flow: CompiledFlowRule | None,
 ) -> CompiledPolicy | None:
     checks: list[CompiledPolicyCheck] = []
     prefix = f"rule:{name}"
     if "match" in raw or "find" in raw:
-        structural = CompiledStructuralCheck(
-            expand_macros(str(raw.get("match", raw.get("find", ""))), macros),
-            expand_pattern_macros(yaml_key(raw, "within", "inside"), macros),
-            expand_pattern_macros(yaml_key(raw, "not_within", "not_inside"), macros),
-            raw.get("where"),
-            languages=_str_tuple(raw.get("language")),
-            files=_str_tuple(raw.get("files")),
-        )
         checks.append(CompiledPolicyCheck(
             f"{prefix}:structural", "structural", structural,
         ))
@@ -591,12 +608,7 @@ def _policy_check(
         pattern = raw.get("pattern")
         if not pattern:
             raise ValueError("StructuralCheck requires 'pattern'")
-        payload = CompiledStructuralCheck(
-            str(pattern), yaml_key(raw, "inside", "within"),
-            yaml_key(raw, "not_inside", "not_within"), raw.get("where"),
-            languages=_str_tuple(raw.get("language")),
-            files=_str_tuple(raw.get("files")),
-        )
+        payload = _structural_pattern(policy_name, raw, str(pattern), {})
     elif kind == "type":
         symbol, expected = yaml_key(raw, "symbol_pattern"), yaml_key(raw, "expected_type")
         if not symbol or not expected:
@@ -779,6 +791,7 @@ def compile_rules_document(
                 f"rule {name!r} must be a mapping of settings such as 'find' and "
                 f"'message', not {'empty' if raw is None else type(raw).__name__}"
             )
+        structural = _structural_pattern(name, raw, str(raw.get("match", raw.get("find", ""))), macros)
         if "deadcode" in raw:
             candidate = _compile_deadcode(
                 raw.get("deadcode"), rule_name=name, rule_id=f"rule:{name}:deadcode",
@@ -788,7 +801,7 @@ def compile_rules_document(
             if raw.get("enabled", True):
                 embedded_deadcode = embedded_deadcode or candidate
         else:
-            patterns.append(_compiled_pattern(name, raw, macros))
+            patterns.append(_compiled_pattern(name, raw, macros, structural))
         flow = compile_flow_rule(
             raw, rule_id=f"rule:{name}:flow", name=name,
             macros=macros, exclude_paths=top_excludes,
@@ -796,7 +809,7 @@ def compile_rules_document(
         if flow:
             flows.append(flow)
         if raw.get("enabled", True):
-            policy = _unified_policy(name, raw, macros, flow)
+            policy = _unified_policy(name, raw, structural, flow)
             if policy:
                 unified_policies.append(policy)
 

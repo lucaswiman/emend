@@ -486,18 +486,14 @@ Lint engine
 
 ``lint.py`` loads rules from ``.emend/rules.yaml`` (or the file given with
 ``--config``).  Each rule specifies a ``match`` pattern, a
-``message``, an optional ``not-within`` constraint, and an optional ``fix``
+``message``, an optional ``within`` or ``not-within`` constraint, and an optional ``fix``
 pattern for ``--fix`` mode.
 
-The lint engine applies a two-tier scan:
-
-1. **Batch Rust path** — rules whose ``match`` pattern compiles to Rust IR are
-   batched into a single ``find_multi_patterns_in_files`` call.  This handles
-   the common case of simple pattern rules (function calls, attribute accesses)
-   with no structural scope constraint.
-2. **Single-file Rust path** — rules with complex patterns or ``not-within``
-   constraints are evaluated per-file using ``find_pattern()`` with the Rust
-   structural matcher.
+The lint engine groups candidate files by grammar, with separate groups
+for dialects such as TypeScript and TSX. It compiles each applicable rule
+and its scope for that grammar, then calls ``find_multi_patterns_in_files``
+to parse each file once. Fixes run in rule order, so the matcher checks
+the current file contents and suppressions again after each edit.
 
 ``# noqa`` suppression is implemented by tokenizing the source for ``# noqa``
 comments, then mapping each comment to its enclosing statement range.  A

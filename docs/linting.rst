@@ -87,6 +87,9 @@ Each rule is a mapping with a unique key (the rule name) and the following field
    * - ``message``
      - Yes
      - Human-readable violation message.
+   * - ``within``
+     - No
+     - Restrict matches and fixes to this context.
    * - ``not-within``
      - No
      - Scope constraint: exclude matches inside this context (for example,
@@ -111,14 +114,24 @@ Each rule is a mapping with a unique key (the rule name) and the following field
 Patterns support the full emend pattern syntax including metavariables (``$X``, ``$...ARGS``), type constraints (``$X:str``), and all expression/statement forms. See :doc:`patterns` for the complete reference.
 
 
-Scope constraints (not-within)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Scope constraints
+~~~~~~~~~~~~~~~~~
 
-The ``not-within`` field filters out matches that occur within certain code structures:
+Use ``within`` to select matches inside a structure or ``not-within``
+to exclude them. The same constraint applies when reporting matches and
+applying fixes. Supply one nonempty scope per rule. The Python CLI and
+MCP also accept ``inside`` or ``where`` for ``within`` and ``not-inside``
+for ``not-within``.
 
 .. code-block:: yaml
 
    rules:
+     update-test-helper:
+       match: "old_helper($X)"
+       within: "def test_*"
+       fix: "new_helper($X)"
+       message: "Use the new test helper"
+
      no-print-in-production:
        match: "print($...ARGS)"
        not-within: "def test_*"          # Skip matches inside test functions

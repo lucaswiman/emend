@@ -849,6 +849,10 @@ def test_checks_skip_disabled_rules_and_policies_even_when_fixing(tmp_path, monk
 
 @pytest.mark.parametrize("invalid", [
     {"rules": {"broken": {"find": "old($X"}}},
+    {"rules": {"broken": {"find": "old($X)", "within": None}}},
+    {"rules": {"broken": {"find": "old($X)", "not_inside": []}}},
+    {"rules": {"broken": {"find": "old($X)", "within": "def", "not-within": "class"}}},
+    {"rules": {"broken": {"find": "old($X)", "where": "def", "inside": "def"}}},
     {"policies": [{"name": "broken", "checks": [{"type": "structural", "pattern": "old($X"}]}]},
 ])
 def test_unusable_rule_fails_both_profiles_before_migration(tmp_path, monkeypatch, invalid):
@@ -864,6 +868,25 @@ def test_unusable_rule_fails_both_profiles_before_migration(tmp_path, monkeypatc
     assert path.read_text() == "old(1)\n"
     with pytest.raises(ToolError, match="broken"):
         _agent_tools()["check"]()
+
+
+@pytest.mark.parametrize("field", ["within", "inside", "where"])
+def test_migration_respects_positive_scope_in_reports_and_fixes(tmp_path, monkeypatch, field):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "client.py"
+    source = "def keep():\n    old(1)\n\ndef test_run():\n    old(2)\n"
+    path.write_text(source)
+    config = tmp_path / ".emend/rules.yaml"
+    config.parent.mkdir()
+    rule = {"find": "old($X)", "replace": "fresh($X)", field: "{tests}"}
+    config.write_text(json.dumps({"macros": {"tests": "def test_*"}, "rules": {"upgrade": rule}}))
+    for mode in ("all", "lint", "policy"):
+        hit, = json.loads(check(mode=mode))
+        assert (hit["line"], hit["col"]) == (5, 4)
+    assert path.read_text() == source
+    check(fix=True)
+    assert path.read_text() == source.replace("old(2)", "fresh(2)")
+    assert _agent_tools()["check"]() == "No violations."
 
 
 def test_agent_preview_delimits_both_sides_without_trailing_newlines(tmp_path):

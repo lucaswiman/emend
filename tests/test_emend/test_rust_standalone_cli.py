@@ -1336,6 +1336,36 @@ def test_bad_pattern_or_missing_config_is_an_error(tmp_path: Path) -> None:
     assert _run(["check", "."], root).returncode == 2
 
 
+def test_lint_positive_scope_matches_python_before_and_after_fix(tmp_path: Path) -> None:
+    source = "def keep(): old(1)\ndef test_run(): old(2)\n"
+    files = {
+        "app.py": source,
+        ".emend/rules.yaml": "rules:\n  upgrade:\n    find: old($X)\n    replace: fresh($X)\n    within: def test_*\n",
+    }
+    for run, directory in ((_py, "py"), (_run, "rust")):
+        root = _project(tmp_path / directory, files)
+        report = run(["check", ".", "--json"], root)
+        assert report.returncode == 1, report.stderr
+        assert [v["line"] for v in json.loads(report.stdout)] == [2]
+        run(["lint", ".", "--fix"], root)
+        assert (root / "app.py").read_text() == source.replace("old(2)", "fresh(2)")
+        assert run(["check", ".", "--json"], root).returncode == 0
+
+
+@pytest.mark.parametrize("scope", ["within: null", "inside: def\n    not-within: class", "not_inside: []"])
+def test_lint_refuses_ambiguous_fixes(tmp_path: Path, scope: str) -> None:
+    files = {
+        "app.py": "old(1)\n",
+        ".emend/rules.yaml": f"rules:\n  upgrade:\n    find: old($X)\n    replace: fresh($X)\n    {scope}\n",
+    }
+    for run, directory in ((_py, "py"), (_run, "rust")):
+        root = _project(tmp_path / directory, files)
+        failure = run(["lint", ".", "--fix"], root)
+        assert failure.returncode != 0
+        assert "upgrade" in failure.stderr + failure.stdout
+        assert (root / "app.py").read_text() == files["app.py"]
+
+
 def test_lint_fix_applies_valid_fixes_and_matches_python(tmp_path: Path) -> None:
     rules = (
         "rules:\n"

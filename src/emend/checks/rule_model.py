@@ -84,6 +84,7 @@ class CompiledPatternRule:
     files: tuple[str, ...] = ()
     enabled: bool = True
     options: FrozenOptions = field(default_factory=FrozenOptions)
+    inside: str | None = None
 
 
 @dataclass(frozen=True)

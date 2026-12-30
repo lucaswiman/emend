@@ -160,16 +160,16 @@ def run_lint(
                 continue
             try:
                 parse_pattern(rule.find).oracle_constraints(None)
-                pattern, _, negative = compile_matcher(rule.find, lang, extension, None, rule.not_inside)
+                matcher = compile_matcher(rule.find, lang, extension, rule.inside, rule.not_inside)
             except ValueError as error:
                 if strict_files:
                     raise ValueError(f"Rule {rule.name!r} failed for .{extension}: {error}") from error
                 logger.debug("Cannot compile rule %s for .%s", rule.name, extension, exc_info=True)
                 continue
-            for name in required_pattern_names(pattern):
+            for name in required_pattern_names(matcher[0]):
                 scope = {p for p in scope if name in all_file_contents[p]}
             if scope:
-                matchers.append((pattern, negative))
+                matchers.append(matcher)
                 selected.append((rule, scope))
                 candidates.update(scope)
         if not candidates:
@@ -385,7 +385,7 @@ def run_lint(
                     if not _rule_matches_language(rule, file_lang):
                         continue
                     matches = find_pattern(
-                        rule.find, file_path, not_inside=rule.not_inside,
+                        rule.find, file_path, inside=rule.inside, not_inside=rule.not_inside,
                         language=file_lang, source_override=source,
                     )
                     if not matches:

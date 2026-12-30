@@ -360,6 +360,8 @@ Set ``enabled: false`` on a rule or policy to exclude it from checks
 and fixes. Omit ``replace`` for a report-only pattern. An explicit
 ``replace: ""`` deletes the matching text during a fix. The check reports
 policy violations on the original files. Run it again after applying the fixes.
+Use ``within`` or ``not-within`` to restrict both matches and edits to a
+structural scope. See :doc:`linting` for examples.
 
 ``lint`` and ``policy`` remain available for focused workflows and compatibility
 with older configs.  They fall back to ``.emend/rules.yaml`` when possible.

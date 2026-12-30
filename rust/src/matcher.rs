@@ -10,7 +10,7 @@ use pyo3::types::{PyDict, PyList};
 #[cfg(feature = "python")]
 use rayon::prelude::*;
 use tree_sitter::Node;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::scope::LanguageConfig;
 
 // ---------------------------------------------------------------------------
@@ -3310,21 +3310,54 @@ fn walk_with_ancestors<'a, F>(
     ancestors.pop();
 }
 
-fn any_ancestor_matches(ancestors: &[Node], source: &[u8], pattern: &PatternNode, config: &LanguageConfig) -> bool {
-    let mut dummy_captures = Captures::default();
-    ancestors
-        .iter()
-        .any(|anc| matches_node(*anc, source, pattern, &mut dummy_captures, config).is_some())
+fn any_ancestor_matches(
+    ancestors: &[Node], source: &[u8], pattern: &PatternNode, config: &LanguageConfig,
+) -> bool {
+    // A partial match on one ancestor must not bind names for the next one.
+    ancestors.iter().any(|anc| {
+        matches_node(*anc, source, pattern, &mut Captures::default(), config).is_some()
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Per-file matching
 // ---------------------------------------------------------------------------
 
+/// Emit each matched span once, in tree order, for both text and range callers.
+fn visit_matches(
+    tree: &tree_sitter::Tree,
+    source: &[u8],
+    pattern: &PatternNode,
+    inside: Option<&PatternNode>,
+    not_inside: Option<&PatternNode>,
+    config: &LanguageConfig,
+    collect_ranges: bool,
+    mut visit: impl FnMut(Node, Captures),
+) {
+    let mut seen = HashSet::new();
+    walk_with_ancestors(tree.root_node(), config, &mut Vec::new(), &mut |node, ancestors| {
+        let mut captures = Captures {
+            ranges: collect_ranges.then(HashMap::new),
+            ..Captures::default()
+        };
+        let Some(matched) = matches_node(node, source, pattern, &mut captures, config) else {
+            return;
+        };
+        if inside.is_some_and(|p| !any_ancestor_matches(ancestors, source, p, config))
+            || not_inside.is_some_and(|p| any_ancestor_matches(ancestors, source, p, config))
+        {
+            return;
+        }
+        if seen.insert((matched.start_byte(), matched.end_byte())) {
+            visit(matched, captures);
+        }
+    });
+}
+
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
 fn find_pattern_in_tree(
     tree: &tree_sitter::Tree,
-    source_bytes: &[u8],
+    source: &[u8],
     file_path: &str,
     pattern: &PatternNode,
     inside: Option<&PatternNode>,
@@ -3332,54 +3365,14 @@ fn find_pattern_in_tree(
     config: &LanguageConfig,
 ) -> Vec<(String, usize, usize, usize, usize, String, HashMap<String, String>)> {
     let mut results = Vec::new();
-    let mut ancestors: Vec<Node> = Vec::new();
-
-    walk_with_ancestors(
-        tree.root_node(),
-        config,
-        &mut ancestors,
-        &mut |node, ancs| {
-            let mut captures = Captures::default();
-            let matched_node = match matches_node(node, source_bytes, pattern, &mut captures, config) {
-                Some(n) => n,
-                None => return,
-            };
-            if let Some(inside_pat) = inside {
-                if !any_ancestor_matches(ancs, source_bytes, inside_pat, config) {
-                    return;
-                }
-            }
-            if let Some(not_inside_pat) = not_inside {
-                if any_ancestor_matches(ancs, source_bytes, not_inside_pat, config) {
-                    return;
-                }
-            }
-
-            let start = matched_node.start_position();
-            let end = matched_node.end_position();
-            let text = std::str::from_utf8(&source_bytes[matched_node.start_byte()..matched_node.end_byte()])
-                .unwrap_or("")
-                .to_string();
-
-            // Deduplicate: skip if we already have a match at this exact position
-            if results.iter().any(|r: &(String, usize, usize, usize, usize, String, HashMap<String, String>)| {
-                r.1 == start.row + 1 && r.2 == start.column && r.3 == end.row + 1 && r.4 == end.column
-            }) {
-                return;
-            }
-
-            results.push((
-                file_path.to_string(),
-                start.row + 1,
-                start.column,
-                end.row + 1,
-                end.column,
-                text,
-                captures.text,
-            ));
-        },
-    );
-
+    visit_matches(tree, source, pattern, inside, not_inside, config, false, |matched, captures| {
+        let start = matched.start_position();
+        let end = matched.end_position();
+        results.push((
+            file_path.to_string(), start.row + 1, start.column, end.row + 1, end.column,
+            node_text(matched, source).into(), captures.text,
+        ));
+    });
     results
 }
 
@@ -3427,15 +3420,7 @@ pub(crate) fn find_pattern_spans_in_tree(
     config: &LanguageConfig,
 ) -> Vec<PatternSpanHit> {
     let mut results = Vec::new();
-    let mut ancestors = Vec::new();
-    walk_with_ancestors(tree.root_node(), config, &mut ancestors, &mut |node, ancs| {
-        let mut captures = Captures { ranges: Some(HashMap::new()), ..Captures::default() };
-        let Some(matched) = matches_node(node, source, pattern, &mut captures, config) else { return };
-        if inside.is_some_and(|p| !any_ancestor_matches(ancs, source, p, config)) { return; }
-        if not_inside.is_some_and(|p| any_ancestor_matches(ancs, source, p, config)) { return; }
-        if results.iter().any(|hit: &PatternSpanHit| {
-            hit.start_byte == matched.start_byte() && hit.end_byte == matched.end_byte()
-        }) { return; }
+    visit_matches(tree, source, pattern, inside, not_inside, config, true, |matched, captures| {
         let start = matched.start_position();
         let end = matched.end_position();
         let mut ranges = captures.ranges.unwrap_or_default();
@@ -3631,15 +3616,17 @@ pub fn find_multi_pattern_spans_in_files(
 pub fn find_multi_patterns_in_files(
     py: Python,
     file_contents: Vec<(String, String)>,
-    patterns: Vec<(Bound<'_, PyAny>, Option<Bound<'_, PyAny>>)>,
+    patterns: Vec<(Bound<'_, PyAny>, Option<Bound<'_, PyAny>>, Option<Bound<'_, PyAny>>)>,
     extension: Option<&str>,
 ) -> PyResult<Vec<(usize, String, usize, usize, usize, usize, String)>> {
-    let compiled: Vec<(PatternNode, Option<PatternNode>)> = patterns
+    let compiled: Vec<(PatternNode, Option<PatternNode>, Option<PatternNode>)> = patterns
         .iter()
-        .map(|(pat_ir, ni_ir)| {
-            let pat = deserialize_pattern(pat_ir)?;
-            let ni = ni_ir.as_ref().map(|ir| deserialize_pattern(ir)).transpose()?;
-            Ok((pat, ni))
+        .map(|(pattern, inside, not_inside)| {
+            Ok((
+                deserialize_pattern(pattern)?,
+                inside.as_ref().map(deserialize_pattern).transpose()?,
+                not_inside.as_ref().map(deserialize_pattern).transpose()?,
+            ))
         })
         .collect::<PyResult<_>>()?;
 
@@ -3666,18 +3653,18 @@ pub fn find_multi_patterns_in_files(
                     };
                     let source_bytes = source.as_bytes();
                     let mut file_results = Vec::new();
-                    for (rule_idx, (pattern, not_inside)) in compiled.iter().enumerate() {
-                        for hit in find_pattern_in_tree(
-                            &tree,
-                            source_bytes,
-                            path,
-                            pattern,
-                            None,
-                            not_inside.as_ref(),
-                            &config,
-                        ) {
-                            file_results.push((rule_idx, hit.0, hit.1, hit.2, hit.3, hit.4, hit.5));
-                        }
+                    for (rule_idx, (pattern, inside, not_inside)) in compiled.iter().enumerate() {
+                        visit_matches(
+                            &tree, source_bytes, pattern, inside.as_ref(), not_inside.as_ref(),
+                            &config, false, |matched, _| {
+                                let start = matched.start_position();
+                                let end = matched.end_position();
+                                file_results.push((
+                                    rule_idx, path.clone(), start.row + 1, start.column,
+                                    end.row + 1, end.column, node_text(matched, source_bytes).into(),
+                                ));
+                            },
+                        );
                     }
                     file_results
                 })
