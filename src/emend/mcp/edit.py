@@ -59,7 +59,7 @@ def replace(
     if len(paths) > 1:
         # Match in a single native batch before allocating per-file edit buffers.
         candidates = {hit.file_path for hit in find_pattern_in_project(
-            pattern, paths, language=None, scope=scope, inside=inside, not_inside=not_inside,
+            pattern, paths, language=None, scope=scope, inside=inside, not_inside=not_inside, strict_files=True,
         )}
         paths = [p for p in paths if p in candidates]
     total_count = 0

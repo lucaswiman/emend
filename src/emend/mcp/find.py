@@ -24,7 +24,7 @@ def display_path(path) -> str:
 
 def code_matches(query, paths, *, strict=False, **filters):
     files = source_files(paths, strict=strict)
-    return find_pattern_in_project(query, [str(f) for f in files], language=None, **filters)
+    return find_pattern_in_project(query, [str(f) for f in files], language=None, strict_files=strict, **filters)
 
 
 @mcp_app.tool()

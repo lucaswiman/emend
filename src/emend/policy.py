@@ -252,6 +252,7 @@ def run_policy_checks(
     language: str | None = None,
     project_path: str | None = None,
     compiled_flows=None,
+    strict_files: bool = False,
 ) -> list[PolicyViolation]:
     """Run all policy checks against the given file paths."""
     from emend import emend_core
@@ -340,7 +341,7 @@ def run_policy_checks(
 
     if file_policies:
         file_contents: dict[str, str] = dict(
-            emend_core.read_and_filter_files(paths, [], strict=True)
+            emend_core.read_and_filter_files(paths, [], strict=strict_files)
         )
 
         for file_path, source in file_contents.items():

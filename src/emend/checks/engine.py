@@ -152,7 +152,7 @@ def run_checks(
     fix: bool = False,
     language: str | None = None,
     project_path: str | None = None,
-    require_rule: bool = False,
+    strict: bool = False,
 ) -> list[CheckViolation]:
     """Run unified rules from ``rules.yaml``.
 
@@ -167,7 +167,7 @@ def run_checks(
         fix: Apply auto-fix replacements for pattern rules.
         language: Source language override; omitted detects each file's language.
         project_path: Project root for cross-file analysis.
-        require_rule: Reject an unknown or disabled rule filter.
+        strict: Reject unknown or disabled rule filters and unreadable input files.
     """
     from emend.lint import load_rules, load_duplicate_code_config, run_lint
     from emend.policy import load_policies, run_policy_checks
@@ -181,7 +181,7 @@ def run_checks(
     normalized: list[CheckViolation] = []
     lint_checks: list[CheckViolation] = []
     compiled = load_compiled_rules(config)
-    if require_rule and rule_name:
+    if strict and rule_name:
         names = {r.name for r in (*compiled.pattern_rules, *compiled.flow_rules, *compiled.policies)
                  if r.enabled}
         names.update(r.rule_name for r in (compiled.deadcode, compiled.duplicate) if r and r.enabled)
@@ -228,6 +228,7 @@ def run_checks(
             duplicate_code_config=duplicate_code_config,
             project_path=project_path,
             language=language,
+            strict_files=strict,
             compiled_flows=(
                 tuple(rule for rule in compiled.flow_rules
                       if rule_name is None or rule.name == rule_name)
@@ -276,6 +277,7 @@ def run_checks(
                 language=language,
                 project_path=project_path,
                 compiled_flows=policy_flows,
+                strict_files=strict,
             )
             policy_checks = _policy_violations_to_checks(policy_violations)
             normalized.extend(policy_checks)

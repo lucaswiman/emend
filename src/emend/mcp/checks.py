@@ -28,7 +28,7 @@ def collect_checks(paths, *, config=None, rule=None, kind=None, mode=None, fix=F
         config = project / DEFAULT_RULES_PATH
     return run_checks(
         [str(f) for f in resolved], config=config, rule_name=rule, kind=kind, mode=mode, fix=fix,
-        language=language, project_path=str(project), require_rule=strict,
+        language=language, project_path=str(project), strict=strict,
     )
 
 

@@ -96,6 +96,7 @@ def run_lint(
     language: str | None = None,
     duplicate_code_config: DuplicateCodeConfig | None = None,
     compiled_flows=None,
+    strict_files: bool = False,
 ) -> list[LintViolation]:
     """Run lint rules against files and return violations.
 
@@ -133,7 +134,7 @@ def run_lint(
 
     # Batch-read all candidate files in parallel via Rust
     from emend import emend_core
-    all_file_contents: dict[str, str] = dict(emend_core.read_and_filter_files(paths, [], strict=True))
+    all_file_contents: dict[str, str] = dict(emend_core.read_and_filter_files(paths, [], strict=strict_files))
 
     # Update file_languages for files resolved by the Rust reader (may
     # differ from the input paths when symlinks or canonical paths are

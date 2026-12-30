@@ -60,6 +60,7 @@ def find_pattern_in_project(
     type_oracle: TypeOracle | None = None,
     limit: int | None = None,
     language: str | None = "python",
+    strict_files: bool = False,
 ) -> list[ProjectPatternMatch]:
     """Compile once per dialect, then batch the candidate files in Rust."""
     from concurrent.futures import ThreadPoolExecutor
@@ -97,7 +98,7 @@ def find_pattern_in_project(
         if len(paths) == 1 or current_edit_session() is not None:
             contents = [(p, read_source(p)) for p in paths]
         else:
-            contents = _rust.read_and_filter_files(paths, _required_names(pattern), strict=True)
+            contents = _rust.read_and_filter_files(paths, _required_names(pattern), strict=strict_files)
         if not contents:
             continue
         if scope is not None or imported_from is not None or scope_local or type_oracle is not None:
