@@ -16,18 +16,24 @@ def collect_checks(paths, *, config=None, rule=None, kind=None, mode=None, fix=F
                    language=None, strict=False):
     """Resolve the source scope once and return typed violations to both frontends."""
     from emend.checks import run_checks
+    from emend.checks.rules_config import DEFAULT_RULES_PATH
     from emend.cli_base import resolve_file_scopes
     from emend.language_registry import is_source_file
+    from emend.project_config import find_project_root
 
     paths = paths or ["."]
     resolved, _ = resolve_file_scopes(paths, language=language)
     if strict and (not resolved or any(not f.is_file() or not is_source_file(f) for f in resolved)):
         raise ValueError("Choose an existing source file or a scope containing supported source files.")
-    scopes = [Path(path).resolve() for path in paths]
-    project = os.path.commonpath([path if path.is_dir() else path.parent for path in scopes])
+    # Rule globs are relative to the checkout, independent of how narrowly
+    # this invocation selects files within it.
+    base = os.path.commonpath([f.resolve().parent for f in resolved]) if resolved else Path.cwd()
+    project = find_project_root(base, markers=(str(DEFAULT_RULES_PATH),))
+    if config is None:
+        config = project / DEFAULT_RULES_PATH
     return run_checks(
         [str(f) for f in resolved], config=config, rule_name=rule, kind=kind, mode=mode, fix=fix,
-        language=language, project_path=project, require_rule=strict,
+        language=language, project_path=str(project), require_rule=strict,
     )
 
 

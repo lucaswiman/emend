@@ -8,26 +8,24 @@ from unittest.mock import Mock
 
 import pytest
 
-# Skip the entire module if the mcp package isn't usable (e.g. on Python
-# 3.14t where Pydantic has compatibility issues with the mcp SDK).
-try:
-    from emend.mcp import (
-        mcp_app,
-        dump_schema,
-        configure_profile,
-        search,
-        transform,
-        references,
-        analyze,
-        trace_analysis,
-        check_duplicates,
-        check,
-        facts_query,
-        mappings,
-        grammar_and_cookbook,
-    )
-except Exception:
-    pytest.skip("mcp SDK not usable in this environment", allow_module_level=True)
+pytest.importorskip("mcp")
+from mcp.server.mcpserver.exceptions import ToolError
+
+from emend.mcp import (
+    mcp_app,
+    dump_schema,
+    configure_profile,
+    search,
+    transform,
+    references,
+    analyze,
+    trace_analysis,
+    check_duplicates,
+    check,
+    facts_query,
+    mappings,
+    grammar_and_cookbook,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -35,6 +33,11 @@ def _core_profile():
     configure_profile(profile="core")
     yield
     configure_profile(profile="core")
+
+
+def _agent_tools():
+    configure_profile("agent")
+    return {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
 
 
 def test_all_tools_registered_core():
@@ -116,15 +119,13 @@ def test_compact_project_tools_are_typed_and_preserve_general_tools():
 
 
 def test_project_agent_inspects_and_edits_via_existing_operations(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".emend").mkdir()
     path = tmp_path / "sample.py"
     original = "def greet(name):\n    return str(name)\n\nprint(greet(1))\n"
     path.write_text(original)
     assert "sample.py::greet" in search(mode="symbol", query="greet")
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     selector = "sample.py::greet"
     assert selector in tools["search"](query="greet")
     assert "return str(name)" in tools["search"](query=selector)
@@ -145,10 +146,8 @@ def test_project_agent_inspects_and_edits_via_existing_operations(tmp_path, monk
 
 
 def test_project_agent_reads_whole_pages_and_rejects_ambiguous_or_invalid_edits(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
     monkeypatch.chdir(tmp_path)
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     path = tmp_path / "long.py"
     source = 'title = "' + ("α" * 4800) + '"\nold(1)\nold(2)\n'
     before = source.replace("\n", "\r\n").encode()
@@ -168,7 +167,6 @@ def test_project_agent_reads_whole_pages_and_rejects_ambiguous_or_invalid_edits(
 
 
 def test_project_agent_bounds_large_searches_and_rejects_ignored_scope(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
     monkeypatch.chdir(tmp_path)
     source = "print(0)\n" * 550
     path = tmp_path / "large.py"
@@ -190,8 +188,7 @@ def test_agent_can_preview_across_files_without_creating_project_metadata(tmp_pa
     monkeypatch.setenv("EMEND_ANALYSIS_CACHE_DIR", str(tmp_path / "private"))
     (project / "util.py").write_text("def greet(name): return name\n")
     (project / "web.py").write_text("from util import greet\nprint(greet('user'))\n")
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     assert "web.py" in tools["references"]("util.py::greet")
     assert "welcome('user')" in tools["rename"]("util.py::greet", "welcome")
     assert "greet('user')" in (project / "web.py").read_text()
@@ -199,13 +196,10 @@ def test_agent_can_preview_across_files_without_creating_project_metadata(tmp_pa
 
 
 def test_agent_asks_for_a_symbol_selector_before_reference_lookup_or_rename(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
-
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "sample.py"
     path.write_text("def foo(): pass\n")
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     with pytest.raises(ToolError, match="file.py::name"):
         tools["references"]("foo")
     with pytest.raises(ToolError, match="file.py::name"):
@@ -221,8 +215,7 @@ def test_agent_keeps_check_counts_and_confirms_rewrite_without_repeating_preview
         "rules:\n  old-api:\n    find: old($X)\n    message: Upgrade old calls\n")
     path = tmp_path / "client.py"
     path.write_text("def run(n):\n    return old(n) + old(n + 1)\n")
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     report = tools["check"]("client.py")
     assert report.count("Upgrade old calls") == 1 and "2 ×" in report
     args = dict(path="client.py", pattern="old($X)", replacement="new($X)")
@@ -234,10 +227,8 @@ def test_agent_keeps_check_counts_and_confirms_rewrite_without_repeating_preview
 
 
 def test_project_agent_does_not_claim_to_have_checked_an_empty_scope(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
     monkeypatch.chdir(tmp_path)
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     (tmp_path / ".emend").mkdir()
     (tmp_path / ".emend/rules.yaml").write_text(
         "rules:\n  old-api:\n    find: old($X)\n    message: Upgrade old calls\n")
@@ -260,7 +251,6 @@ def test_project_agent_does_not_claim_to_have_checked_an_empty_scope(tmp_path, m
     ("client.ts", "function greet(x: number) { return x; }\n", "function"),
 ])
 def test_agent_rejects_reserved_rename_before_preview_or_apply(tmp_path, monkeypatch, name, source, reserved):
-    from mcp.server.mcpserver.exceptions import ToolError
     monkeypatch.chdir(tmp_path)
     path = tmp_path / name
     path.write_text(source)
@@ -293,8 +283,7 @@ def test_mcp_pattern_scopes_respect_source_extensions(tmp_path, monkeypatch, ext
     src.mkdir()
     path = src / f"Client.{extension}"
     path.write_text(source)
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     for scope in ("src", f"src/*.{extension}"):
         assert path.name in tools["search"](query=pattern, mode="code", path=scope)
         assert "new_api" in tools["rewrite"](scope, pattern, replacement)
@@ -304,14 +293,11 @@ def test_mcp_pattern_scopes_respect_source_extensions(tmp_path, monkeypatch, ext
 
 
 def test_mixed_language_pattern_rewrites_require_explicit_scope_before_editing(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
-
     monkeypatch.chdir(tmp_path)
     one, two = tmp_path / "one.py", tmp_path / "two.ts"
     one.write_text("old(1)\n")
     two.write_text("old(1);\n")
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     preview = tools["search"]("old($X)", mode="code")
     assert one.name in preview and two.name in preview
     with pytest.raises(ToolError, match="glob"):
@@ -386,10 +372,13 @@ def test_project_and_file_tools_across_registered_extensions(tmp_path, monkeypat
     from emend.mcp.file import file_server
 
     monkeypatch.chdir(tmp_path)
-    configure_profile("agent")
-    project = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    project = _agent_tools()
     source, pattern, replacement, old, new = _LANGUAGE_EXAMPLES[language]
     expected = source.replace(old, new)
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / ".emend/rules.yaml").write_text(json.dumps({
+        "rules": {"upgrade": {"find": pattern, "message": "migrate"}},
+    }))
 
     def propose(args, flags, folder):
         staged = folder / args.file
@@ -414,10 +403,12 @@ def test_project_and_file_tools_across_registered_extensions(tmp_path, monkeypat
         assert path.read_text() == expected
         path.write_text(source)
         assert path.name in project["search"](pattern, mode="code", path=path.name)
+        assert "upgrade" in project["check"](path.name)
         assert new in project["rewrite"](path.name, pattern, replacement)
         assert path.read_text() == source
         project["rewrite"](path.name, pattern, replacement, apply=True)
         assert path.read_text() == expected
+        assert project["check"](path.name) == "No violations."
         path.write_text(source)
         args = Namespace(project=tmp_path, file=path.relative_to(tmp_path), apply=True,
                          model="test", thinking="low")
@@ -647,8 +638,6 @@ def test_focused_structural_edits_and_undo(tmp_path, filename, source):
 def test_focused_servers_reject_stray_fields_and_coerced_flags_before_work(tmp_path):
     from emend.mcp.file import file_server
     from emend.mcp.proof import proof_server
-    from mcp.server.mcpserver.exceptions import ToolError
-
     target = tmp_path / "target.py"
     source = "old(1)\nold(2)\n"
     target.write_text(source)
@@ -1292,7 +1281,6 @@ def test_complete_program_interface_checks_each_new_submission(tmp_path):
     ("task.rs", "fn f() { old(1); }\n"),
 ])
 def test_agents_refuse_unbound_captures_and_invalid_templates(tmp_path, monkeypatch, filename, source):
-    from mcp.server.mcpserver.exceptions import ToolError
     from emend.mcp.file import file_server
 
     monkeypatch.chdir(tmp_path)
@@ -1311,8 +1299,6 @@ def test_agents_refuse_unbound_captures_and_invalid_templates(tmp_path, monkeypa
 
 
 def test_project_rewrites_reject_unhandled_filter_before_any_write(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
-
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "example.py"
     source = "def f():\n    old(1)\n\ndef g():\n    old(2)\n"
@@ -1327,8 +1313,6 @@ def test_project_rewrites_reject_unhandled_filter_before_any_write(tmp_path, mon
 
 
 def test_project_rewrites_do_not_silently_skip_unsupported_replacements(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
-
     monkeypatch.chdir(tmp_path)
     sources = {"one.py": 'old("a")\n', "two.py": "old(2)\n"}
     for name, text in sources.items():
@@ -1342,16 +1326,13 @@ def test_project_rewrites_do_not_silently_skip_unsupported_replacements(tmp_path
 
 
 def test_agent_search_returns_usable_relative_paths_and_infers_structural_patterns(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
-
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".emend").mkdir()
     (tmp_path / ".emend/rules.yaml").write_text("rules:\n  use_new:\n    find: old($X)\n    message: change\n")
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib/a.py").write_text('def old(x):\n    return x\nold("hi")\n')
     (tmp_path / "b.py").write_text("from lib.a import old\nold(1)\n")
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     search = tools["search"]
     symbol = search("old")
     assert symbol.startswith("lib/a.py::old")
@@ -1380,15 +1361,12 @@ def test_agent_uses_paths_only_for_locations_and_keeps_code_verbatim(tmp_path, m
 
 
 def test_project_edits_require_one_exact_selector_and_return_small_confirmation(tmp_path, monkeypatch):
-    from mcp.server.mcpserver.exceptions import ToolError
-
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".emend").mkdir()
     path = tmp_path / "test.py"
     initial = "def first(): return 1\ndef second(): return 2\nprint(first())\n"
     path.write_text(initial)
-    configure_profile("agent")
-    tools = {t.name: t.fn for t in mcp_app._tool_manager.list_tools()}
+    tools = _agent_tools()
     for s in ["test.py::*[body]", "*.py::first[body]", "first"]:
         with pytest.raises(ToolError, match="file.py::name"):
             tools["set_component"](s, "return 0", apply=True)
@@ -1401,3 +1379,67 @@ def test_project_edits_require_one_exact_selector_and_return_small_confirmation(
     assert "applied" in reply.lower() and "---" not in reply and "return 3" in path.read_text()
     reply = tools["rename"]("test.py::first", "other", True)
     assert "applied" in reply.lower() and "---" not in reply and "print(other())" in path.read_text()
+
+
+@pytest.mark.parametrize("pattern", ["old(0x1)", "old($X:int)", "old($X:!identifier)"])
+def test_directory_and_single_file_agree_on_semantic_patterns(tmp_path, monkeypatch, pattern):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / ".emend/rules.yaml").write_text(json.dumps({
+        "rules": {"upgrade": {"find": pattern, "files": ["src/**"], "message": "migrate"}},
+    }))
+    (tmp_path / "src").mkdir()
+    for name in ("a", "b"):
+        (tmp_path / f"src/{name}.py").write_text("old(1)\nold(x)\n")
+    tools = _agent_tools()
+    search = tools["search"]
+    assert "old(1)" in search(pattern, "code", "src/a.py")
+    assert search(pattern, "code", "src").count("old(1)") == 2
+    assert tools["check"](".").count("upgrade") == 2
+    assert tools["check"]("src").count("upgrade") == 2
+    assert "2 replacement" in tools["rewrite"]("src", pattern, "new_fn(1)", apply=True)
+    for name in ("a", "b"):
+        assert (tmp_path / f"src/{name}.py").read_text() == "new_fn(1)\nold(x)\n"
+
+
+def test_malformed_project_patterns_are_not_empty_matches(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "one.py").write_text("old(1)\n")
+    (tmp_path / "two.py").write_text("old(2)\n")
+    tools = _agent_tools()
+    for invalid in ["old(", "missing(", "old($X)\nold(2)"]:
+        with pytest.raises(ToolError, match="(?i)pattern"):
+            tools["search"](invalid, mode="code")
+        with pytest.raises(ToolError, match="(?i)pattern"):
+            tools["rewrite"](".", invalid, "other", apply=True)
+    assert (tmp_path / "one.py").read_text() == "old(1)\n"
+
+
+def test_structural_replacement_allows_literal_dollar_names_and_empty_text(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "use.ts"
+    path.write_text("fetch(1);\n")
+    configure_profile("agent")
+    rewrite = mcp_app._tool_manager.get_tool("rewrite").fn
+    rewrite(path.name, "fetch($X)", '$fetch($X, "$status")', apply=True)
+    assert path.read_text() == '$fetch(1, "$status");\n'
+    path.write_text("log(1);\n")
+    assert "minLength" not in mcp_app._tool_manager.get_tool("rewrite").parameters["properties"]["replacement"]
+    rewrite(path.name, "log($X)", "", apply=True)
+    assert "log" not in path.read_text()
+
+
+def test_scoped_check_uses_rules_in_the_target_project(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    checkout = tmp_path / "repo"
+    src = checkout / "src"
+    src.mkdir(parents=True)
+    for root, name in [(tmp_path, "outer"), (checkout, "inner")]:
+        (root / ".emend").mkdir()
+        (root / ".emend/rules.yaml").write_text(json.dumps({
+            "rules": {name: {"find": "old($X)", "files": ["src/**"], "message": "migrate"}},
+        }))
+    (src / "a.py").write_text("old(1)\n")
+    check = _agent_tools()["check"]
+    assert "inner" in check(str(src))
+    assert "inner" in check("repo/src/a.py")

@@ -127,7 +127,7 @@ def check(path: Nonempty = ".", rule: str = "") -> str:
     return "\n".join(f"{n} × {line}" if n > 1 else line for line, n in counts.items()) or "No violations."
 
 
-def rewrite(path: Nonempty, pattern: Nonempty, replacement: Nonempty, apply: StrictBool = False) -> str:
+def rewrite(path: Nonempty, pattern: Nonempty, replacement: str, apply: StrictBool = False) -> str:
     """Preview all structural replacements, e.g. old($A, $B) to new($B, $A). Set apply to write."""
     return replace(pattern, replacement, path, apply=apply, include_diff=not apply)
 

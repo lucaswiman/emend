@@ -203,7 +203,7 @@ def transform(
     """Apply write-style refactoring operations through one discriminated endpoint."""
     op = (operation or "").lower()
     if op == "replace":
-        if not pattern or not replacement or not path:
+        if not pattern or replacement is None or not path:
             return json.dumps({"error": "replace requires pattern, replacement, and path"})
         return replace(
             pattern=pattern,

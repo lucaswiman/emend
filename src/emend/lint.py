@@ -144,16 +144,21 @@ def run_lint(
 
     # Pre-filter per rule using already-read content (no extra I/O).
     # Also respects per-rule language scope.
+    from emend.language_registry import grammar_extension
     rule_file_sets: dict[str, set[str]] = {}
     for rule in find_only_rules:
-        literals = extract_pattern_literals(rule.find)
+        literals = {}
         matching: set[str] = set()
         for fpath, content in all_file_contents.items():
             if not _path_matches_rule_globs(fpath, rule.files, project_root=project_path):
                 continue
-            if not _rule_matches_language(rule, file_languages.get(fpath, language)):
+            lang = file_languages[fpath]
+            if not _rule_matches_language(rule, lang):
                 continue
-            if all(lit in content for lit in literals):
+            dialect = grammar_extension(fpath, lang)
+            if dialect not in literals:
+                literals[dialect] = extract_pattern_literals(rule.find, lang, extension=dialect)
+            if all(lit in content for lit in literals[dialect]):
                 matching.add(fpath)
         rule_file_sets[rule.name] = matching
 

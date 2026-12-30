@@ -164,6 +164,22 @@ def _filter_matches_by_type_oracle(
     )]
 
 
+def compile_matcher(pattern: str, language: str, extension: str, inside, not_inside):
+    """Use one dialect for the pattern, its constraints and the source."""
+    def constraint(value):
+        if not value:
+            return None
+        compiled = compile_constraint_to_rust_ir(value, language=language, extension=extension)
+        if compiled is None:
+            raise ValueError(f"Unknown inside/not_inside constraint: {value!r}")
+        return compiled
+
+    compiled = compile_pattern_to_rust_ir(pattern, language=language, extension=extension)
+    if compiled is None:
+        raise ValueError(f"Pattern {pattern!r} could not be compiled for {language}. Use one expression or statement.")
+    return compiled, constraint(inside), constraint(not_inside)
+
+
 def find_pattern(
     pattern_str: str,
     file_path: str,
@@ -230,18 +246,7 @@ def find_pattern(
     from emend.language_registry import grammar_extension
     ext = grammar_extension(file_path, language)
 
-    # Compile pattern, constraints and source with the same grammar dialect.
-    rust_ir = compile_pattern_to_rust_ir(pattern_str, language=language, extension=ext)
-    if rust_ir is None:
-        raise ValueError(f"Pattern '{pattern_str}' could not be compiled to Rust IR")
-
-    inside_ir = compile_constraint_to_rust_ir(inside, language=language, extension=ext) if inside else None
-    not_inside_ir = compile_constraint_to_rust_ir(not_inside, language=language, extension=ext) if not_inside else None
-    
-    if inside and inside_ir is None:
-        raise ValueError(f"Unknown inside/not_inside constraint: '{inside}'")
-    if not_inside and not_inside_ir is None:
-        raise ValueError(f"Unknown inside/not_inside constraint: '{not_inside}'")
+    rust_ir, inside_ir, not_inside_ir = compile_matcher(pattern_str, language, ext, inside, not_inside)
 
     # Find matches using Rust engine
     raw_matches = _rust.find_pattern_spans_in_files(
@@ -783,7 +788,7 @@ def _substitute_metavars(
         name = ref.group("content") or ref.group("name")
         captured = captures.get(name)
         if captured is None:
-            if strict:
+            if strict and (ref.group("content") or ref.group("ellipsis") or name.isupper() or name == "_"):
                 raise ValueError(f"Unbound replacement {ref.group(0)}. Use a capture from the pattern.")
             # Unknown regular references are intentionally left untouched.
             # A missing content reference remains invalid, as before.
