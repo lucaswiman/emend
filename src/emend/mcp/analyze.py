@@ -91,57 +91,32 @@ def _graph_symbol(symbol: str, direction: str, transitive: bool, depth: int | No
     else:
         qn = ".".join(sel.symbol_path)
 
-    edges: list[tuple[str, str]] = []
+    namespace = fg.namespace_for_file(sel.file_path) if sel.file_path else None
+    edges = {}
+
+    def walk(upstream):
+        query = fg.callers_datalog if upstream else fg.callees_datalog
+        seen = {qn}
+        frontier = [qn]
+        level = 0
+        while frontier:
+            following = []
+            for current in frontier:
+                for fact in query(current, namespace=namespace):
+                    edges[fact.caller_qn, fact.callee_qn] = None
+                    neighbor = fact.caller_qn if upstream else fact.callee_qn
+                    if neighbor not in seen:
+                        seen.add(neighbor)
+                        following.append(neighbor)
+            level += 1
+            if not transitive or (depth is not None and level >= depth):
+                break
+            frontier = following
 
     if direction in ("callers", "both"):
-        caller_facts = fg.callers_datalog(qn)
-        if not caller_facts:
-            caller_facts = fg.callers_datalog(sym_name)
-        for c in caller_facts:
-            edges.append((c.caller_qn, qn))
-        if transitive:
-            visited = {qn}
-            frontier = [c.caller_qn for c in caller_facts]
-            current_depth = 1
-            while frontier and (depth is None or current_depth < depth):
-                next_level: list[str] = []
-                for caller_qn in frontier:
-                    if caller_qn in visited:
-                        continue
-                    visited.add(caller_qn)
-                    upstream = fg.callers_datalog(caller_qn)
-                    for u in upstream:
-                        edges.append((u.caller_qn, caller_qn))
-                        if u.caller_qn not in visited:
-                            next_level.append(u.caller_qn)
-                current_depth += 1
-                frontier = next_level
-
+        walk(upstream=True)
     if direction in ("callees", "both"):
-        callee_facts = fg.callees_datalog(qn)
-        if not callee_facts:
-            callee_facts = fg.callees_datalog(sym_name)
-        for c in callee_facts:
-            edges.append((qn, c.callee_qn))
-        if transitive:
-            visited_callees = {qn}
-            frontier_callees = [c.callee_qn for c in callee_facts]
-            current_depth = 1
-            while frontier_callees and (depth is None or current_depth < depth):
-                next_level_c: list[str] = []
-                for callee_qn in frontier_callees:
-                    if callee_qn in visited_callees:
-                        continue
-                    visited_callees.add(callee_qn)
-                    downstream = fg.callees_datalog(callee_qn)
-                    for d in downstream:
-                        edges.append((callee_qn, d.callee_qn))
-                        if d.callee_qn not in visited_callees:
-                            next_level_c.append(d.callee_qn)
-                current_depth += 1
-                frontier_callees = next_level_c
-
-    edges = list(dict.fromkeys(edges))
+        walk(upstream=False)
 
     if format == "json":
         return json.dumps({"symbol": sym_name, "direction": direction, "transitive": transitive, "edges": [{"caller": c, "callee": e} for c, e in edges]}, indent=2)

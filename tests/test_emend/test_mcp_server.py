@@ -1590,3 +1590,62 @@ def test_project_save_failure_rolls_back_earlier_files(tmp_path, monkeypatch, ac
     assert len(attempts) == 3
     assert {p: (tmp_path / p).read_bytes() for p in before} == before
     assert not list(tmp_path.glob(".emend-*"))
+
+
+def test_filtering_a_qualified_symbol_never_picks_up_an_unresolved_use(tmp_path, monkeypatch):
+    from emend.mcp.analyze import graph
+    from emend.transform import find_callers
+    from emend.component_selector import parse_extended_selector
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / "lib.py").write_text("def quiet(): pass\n")
+    (tmp_path / "other.py").write_text("def loud(): return quiet()\n")
+    selector = "lib.py::quiet"
+    refs = _agent_tools()["references"]
+    assert refs(selector) == "lib.py:1:4 definition"
+    assert refs(selector, kind="calls") == "No references."
+    assert list(find_callers(parse_extended_selector(selector))) == []
+    assert json.loads(graph(symbol=selector))["edges"] == []
+
+
+def test_each_agent_preview_explicitly_distinguishes_preview_and_publication(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    path = tmp_path / "lib.py"
+    before = "def f(n):\n    return old(n)\n"
+    path.write_text(before)
+    tools = _agent_tools()
+    for tool, args in [
+        ("edit", ("lib.py", "old(n)", "new(n)")),
+        ("rewrite", ("lib.py", "old($N)", "new($N)")),
+        ("set_component", ("lib.py::f[body]", "return new(n)")),
+        ("rename", ("lib.py::f", "g")),
+    ]:
+        result = tools[tool](*args)
+        assert "Preview only" in result and "apply=true" in result
+        assert path.read_text() == before
+    assert tools["rename"]("lib.py::f", "f") == "No change."
+    assert "Preview" not in tools["edit"]("lib.py", "old(n)", "old(n)")
+
+
+def test_mcp_graph_scopes_transitive_edges_to_the_selected_language(tmp_path, monkeypatch):
+    from emend.mcp.analyze import graph
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / "lib.py").write_text(
+        "def root(): return middle()\ndef middle(): return leaf()\ndef leaf(): return root()\n"
+    )
+    (tmp_path / "lib.ts").write_text(
+        "function root(){ return extra(); }\nfunction extra(){ return root(); }\n"
+    )
+
+    def edges(direction, depth=None):
+        report = json.loads(graph(symbol="lib.py::root", direction=direction, transitive=True, depth=depth))
+        return [(e["caller"], e["callee"]) for e in report["edges"]]
+
+    expected = [("lib.root", "lib.middle"), ("lib.middle", "lib.leaf"), ("lib.leaf", "lib.root")]
+    assert edges("callees", 2) == expected[:2]
+    assert edges("callers", 2) == expected[::-1][:2]
+    assert edges("both") == expected[::-1]

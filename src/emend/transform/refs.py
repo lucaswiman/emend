@@ -78,9 +78,6 @@ def find_references(
         include_imports=include_imports,
     )
     ref_facts = graph.refs_datalog(target_qn, **filters)
-    # Also try bare name if qualified name yields nothing
-    if not ref_facts:
-        ref_facts = graph.refs_datalog(symbol_name, **filters)
 
     project_root_resolved = str(Path(module_root).resolve())
 
@@ -135,8 +132,6 @@ def find_callers(
     graph = _get_or_build_fact_graph(scan_root)
 
     call_facts = graph.callers_datalog(target_qn, namespace=graph.namespace_for_file(selector.file_path))
-    if not call_facts:
-        call_facts = graph.callers_datalog(symbol_name, namespace=graph.namespace_for_file(selector.file_path))
 
     project_root_resolved = str(Path(module_root).resolve())
 

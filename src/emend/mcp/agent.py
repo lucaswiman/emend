@@ -14,7 +14,7 @@ from emend.language_registry import is_source_file
 from emend.mcp.analyze import reference_rows
 from emend.mcp.checks import collect_checks
 from emend.mcp.dispatch import EmendServer, source_files
-from emend.mcp.edit import modify, replace
+from emend.mcp.edit import modify, preview, replace
 from emend.mcp.find import code_matches, display_path, search as find
 from emend.transform import get_symbol_source, rename_symbol
 
@@ -162,7 +162,7 @@ def edit(path: Nonempty, old: Nonempty, new: str, all_matches: StrictBool = Fals
     if not emend_core.validate_syntax(source, file.suffix[1:], fragment=False):
         raise ToolError(f"Edit would produce invalid syntax in {path}. No change.")
     if not apply:
-        return _generate_diff(path, before.decode(), after.decode())
+        return preview(_generate_diff(path, before.decode(), after.decode()))
     publish_verified_source(file, before, after)
     return f"{count} replacement(s) applied."
 
@@ -173,17 +173,20 @@ def set_component(selector: Nonempty, value: str, apply: StrictBool = False) -> 
     diff = modify(selector, value, apply=apply)
     if not diff:
         return "No change."
-    return f"Edit applied to {selector}." if apply else diff
+    return f"Edit applied to {selector}." if apply else preview(diff)
 
 
 def rename(selector: Nonempty, to: Nonempty, apply: StrictBool = False) -> str:
     """Rename file.py::name and resolved uses. Check dynamic calls in the preview. Set apply to write."""
-    from emend.cli_base import format_symbol_rename_move
-
-    diffs = rename_symbol(_require_symbol(selector), to, apply=apply)
-    if apply and diffs:
+    parsed = _require_symbol(selector)
+    if parsed.symbol_path[-1] == to:
+        return "No change."
+    diffs = rename_symbol(parsed, to, apply=apply)
+    if not diffs:
+        raise ToolError(f"Could not resolve a rename for {selector}. No change.")
+    if apply:
         return f"Rename applied to {len(diffs)} file(s)."
-    return format_symbol_rename_move(diffs, apply=apply)
+    return preview("".join(diffs.values()))
 
 
 def project_tools():

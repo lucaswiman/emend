@@ -25,6 +25,10 @@ from emend import ast_commands
 from emend.mcp.dispatch import mcp_app, source_files
 
 
+def preview(diff: str) -> str:
+    return diff.rstrip("\n") + "\nPreview only. Nothing saved. Repeat with apply=true to write."
+
+
 def replace(
     pattern: Annotated[str, Field(description="Pattern to find (e.g. 'print($X)').")],
     replacement: Annotated[str, Field(description="Replacement pattern using same $X captures (e.g. 'logger.info($X)').")],
@@ -79,7 +83,8 @@ def replace(
     if not diff:
         return "No change."
     status = f"{total_count} replacement(s) {'applied' if apply else 'found (dry-run)'}."
-    return diff + "\n" + status if include_diff else status
+    result = diff + "\n" + status if include_diff else status
+    return result if apply else preview(result)
 
 
 def modify(

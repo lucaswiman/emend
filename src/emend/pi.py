@@ -18,8 +18,8 @@ import time
 DEFAULT_MODEL = "gpt-6-luna"
 DEFAULT_PROMPT = """If given a file, read it first. Use edit for exact text, including markup and data.
 Use rewrite for repeated expressions with varying arguments. For symbols use search,
-then the returned file.py::name for references or rename. Preview changes, then
-repeat with apply=true if authorized. Stay in scope and report what you verified."""
+then the returned file.py::name for references or rename. Preview multi-file changes first.
+Stay in scope and report what you verified."""
 CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
 FILE_PROMPT = """If given the complete source, start with an edit. Use read only after a change
@@ -290,7 +290,7 @@ def main():
         else:
             default = DEFAULT_PROMPT if tools is None else CUSTOM_TOOLS_PROMPT
             system = (prompt or default) + (
-                "\nApply the requested changes." if args.apply else
+                "\nSave each requested change with apply=true. A preview never changes the file." if args.apply else
                 "\nThe project is read-only. Use dry runs only.")
             flags = agent_args(args.model, args.thinking, system, task)
             cmd = command(args.project, tools, flags, apply=args.apply)
