@@ -26,6 +26,15 @@ def test_declaration_assignment_fields(tmp_path, extension, source, pattern, cap
     assert [m.captures["X"] for m in matches] == [capture]
 
 
+def test_identifier_scan_uses_the_file_grammar_and_original_columns(tmp_path):
+    from emend import emend_core
+
+    rust = tmp_path / "demo.rs"
+    rust.write_bytes("/* Widget */\r// Widget\r\nstruct Widget;\r".encode())
+    hits = emend_core.find_name_in_files([str(rust)], "Widget")
+    assert [(hit.line, hit.column) for hit in hits] == [(3, 7)]
+
+
 def _rust_match(file_contents, pattern_str):
     """Run pattern matching via the Rust fast-path directly.
 

@@ -232,16 +232,10 @@ def visit_project_ts(
                         if f in candidate_files
                         or (target_file and str(Path(f).resolve()) == target_file)]
 
-    # Structural pre-filter: use tree-sitter to find files containing
-    # an actual identifier matching name_hint (not just substring matches
-    # in strings/comments).
-    if name_hint and session is None:
-        _name_matches = _rust.find_name_in_files(source_files, name_hint)
-        source_files = list({m.file for m in _name_matches})
-        if target_file and target_file not in source_files:
-            source_files.append(target_file)
-
-    # Read and filter files
+    # A use may be a field, a type, or a module path rather than an identifier.
+    # Filter on bytes once, then let the resolver decide which tokens bind.
+    if target_file and target_file not in source_files:
+        source_files.append(target_file)
     file_contents = ([(path, read_source(path)) for path in source_files] if session
                      else _rust.read_and_filter_files(source_files, [name_hint] if name_hint else []))
     if session and name_hint:

@@ -4813,7 +4813,7 @@ fn module_name_for_rel_path(rel_path: &str, ext: &str) -> String {
 /// Identifies a database built by this binary and the form of its revision
 /// records (`file_revision` rows with origin `native`). Change the suffix when
 /// that form changes.
-const NATIVE_BUILDER: &str = concat!("emend-native-", env!("CARGO_PKG_VERSION"), "-r2");
+const NATIVE_BUILDER: &str = concat!("emend-native-", env!("CARGO_PKG_VERSION"), "-r3");
 
 /// `(size, modification time in nanoseconds)` of a file.
 fn file_stat(path: &Path) -> Option<(u64, i64)> {

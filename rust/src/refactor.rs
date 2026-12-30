@@ -14,7 +14,7 @@ use crate::matcher::{
     find_pattern_spans_in_tree, ArgPattern, DictElementPattern, GlobalName, ImportAlias,
     NameOrMetavar, ParamPattern, PatternNode,
 };
-use crate::pattern::parse_by_extension;
+use crate::pattern::{parse_by_extension, parser_source};
 use crate::scope::{config_for_ext, LanguageConfig, ScopeResolver};
 use crate::symbols::{collect_symbols_from_source, get_symbol_component_range_rs, RustSymbol};
 use crate::syntax::{replace_pattern_metavars_rs, ParsedMetaVar, ParsedSelector};
@@ -1004,7 +1004,8 @@ pub(crate) fn find_pattern_matches(
                 if spans.is_empty() {
                     return Ok(Vec::new());
                 }
-                let lines = (output == MatchOutput::Lines).then(|| source.lines().collect::<Vec<_>>());
+                let display = (output == MatchOutput::Lines).then(|| parser_source(&source));
+                let lines = display.as_ref().map(|text| text.lines().collect::<Vec<_>>());
                 let hits = spans
                     .into_iter()
                     .map(|s| {
@@ -1099,6 +1100,8 @@ pub fn unified_diff_rs(file_path: &str, old_text: &str, new_text: &str) -> Strin
     if old_text == new_text {
         return String::new();
     }
+    let old_text = parser_source(old_text);
+    let new_text = parser_source(new_text);
     let old_lines: Vec<&str> = old_text.lines().collect();
     let new_lines: Vec<&str> = new_text.lines().collect();
 

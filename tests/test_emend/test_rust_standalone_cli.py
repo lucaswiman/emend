@@ -638,6 +638,28 @@ def test_rename_local_method_uses_owner_at_the_call(tmp_path, file, source):
         assert (root / file).read_text() == source.replace("run(", "start(")
 
 
+@pytest.mark.parametrize(("file", "source", "call"), [
+    ("sample.py", "# note\r\n# old(3) café\rdef old(x): return x\rresult = old(3)\r", "result = old(3)"),
+    ("sample.rs", "// note\r\n// old(3) café\rfn old(x: i32) -> i32 { x }\rfn f() { old(3); }\r",
+     "fn f() { old(3); }"),
+])
+def test_find_and_rename_use_the_same_cr_boundaries(tmp_path, file, source, call):
+    root = _project(tmp_path, {file: source})
+    for run in (_py, _run):
+        result = run(["find", "old($X)", file, "--output=code"], root)
+        assert result.returncode == 0, result.stderr
+        assert call in result.stdout and "café" not in result.stdout
+    command = ["edit", "rename", file + "::old"]
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, {file: source}, command + ["next_name", "--apply"],
+        command + ["--to", "next_name", "--apply"],
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    expected = source.replace("old(", "next_name(").replace("next_name(3) café", "old(3) café")
+    for project in (rust_root, py_root):
+        assert (project / file).read_bytes() == expected.encode()
+
+
 def test_rename_method_selector_targets_the_method(tmp_path: Path) -> None:
     rust_root, py_root, rust, py = _apply_both(
         tmp_path,

@@ -512,9 +512,9 @@ take full advantage:
   (``AnalysisStore``, used by indexing and by ``refs`` when files are stale)
   fan files out over a ``ThreadPoolExecutor``; on free-threaded Python those
   workers run the Rust extension in parallel.
-- ``rename`` does not use a Python thread pool.  Its file pre-filters
-  (``find_name_in_files``, ``read_and_filter_files``) are parallelised inside
-  the Rust extension with rayon.
+- ``rename`` uses the Rust extension's parallel ``read_and_filter_files``
+  to select candidates by text. The scope resolver identifies the exact
+  names to edit in each candidate.
 
 To enable free-threaded speedups, install emend with a free-threaded Python:
 

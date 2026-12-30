@@ -161,6 +161,43 @@ def test_project_agent_inspects_and_edits_via_existing_operations(tmp_path, monk
     assert path.read_text() == original.replace("greet(1)", "welcome(1)")
 
 
+@pytest.mark.parametrize("extension,comment,definition,body,client", [
+    ("py", "#", "def plus(x):\n    return x + 1", "return x + 2",
+     "from helpers import plus\nresult = plus(3)"),
+    ("rs", "//", "pub fn plus(x: i32) -> i32 { x + 1 }", "x + 2",
+     "mod helpers;\nuse helpers::plus;\nfn main() { let _ = plus(3); }"),
+    ("ts", "//", "export function plus(x: number) { return x + 1; }", "return x + 2;",
+     'import { plus } from "./helpers";\nconst result = plus(3);'),
+])
+def test_agent_symbol_edits_follow_references_across_line_endings(
+    tmp_path, monkeypatch, extension, comment, definition, body, client,
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    tools = _agent_tools()
+    helper = Path(f"helpers.{extension}")
+    caller = Path(f"client.{extension}")
+    # Byte offsets must still address the disk version after a CRLF and a
+    # non-ASCII comment. A lone CR must end that comment in both files.
+    prefix = f"{comment} note\r\n{comment} plus café\r".encode()
+    helper.write_bytes(prefix + definition.replace("\n", "\r").encode() + b"\r")
+    caller.write_bytes(prefix + client.replace("\n", "\r").encode() + b"\r")
+    selector = f"{helper}::plus"
+    assert selector == tools["search"]("plus")
+    assert caller.name in tools["references"](selector, kind="calls")
+    tools["set_component"](selector + "[body]", body, apply=True)
+    updated = definition.replace("x + 1", "x + 2").replace("\n", "\r").encode() + b"\r"
+    original = client.replace("\n", "\r").encode() + b"\r"
+    preview = tools["rename"](selector, "increment")
+    assert "increment(3)" in preview and "No newline" not in preview
+    assert helper.read_bytes() == prefix + updated
+    assert caller.read_bytes() == prefix + original
+    tools["rename"](selector, "increment", apply=True)
+    assert helper.read_bytes() == prefix + updated.replace(b"plus", b"increment")
+    assert caller.read_bytes() == prefix + original.replace(b"plus", b"increment")
+    assert caller.name in tools["references"](f"{helper}::increment", kind="calls")
+
+
 def test_project_agent_reads_whole_pages_and_rejects_ambiguous_or_invalid_edits(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     tools = _agent_tools()

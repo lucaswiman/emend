@@ -656,7 +656,6 @@ def _rename_module_references(
 
     sep = get_module_separator(language)
 
-    # hint for structural filter
     name_hint = old_module.rsplit(sep, 1)[-1]
 
     for py_file, content, resolver in visit_project_ts(

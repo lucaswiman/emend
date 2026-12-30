@@ -1,6 +1,7 @@
 """A request-local source snapshot for composing edits before publication."""
 from contextvars import ContextVar
 import difflib
+from io import StringIO
 from pathlib import Path
 
 
@@ -8,8 +9,10 @@ _active: ContextVar["EditSession | None"] = ContextVar("edit_session", default=N
 
 
 def _generate_diff(file_path: str, old_code: str, new_code: str) -> str:
+    # Show the same lines as read, including for CR-only files. splitlines()
+    # also treats form feeds and Unicode separators inside literals as EOL.
     lines = difflib.unified_diff(
-        old_code.splitlines(keepends=True), new_code.splitlines(keepends=True),
+        StringIO(old_code, newline=None).readlines(), StringIO(new_code, newline=None).readlines(),
         fromfile=file_path, tofile=file_path,
     )
     # difflib leaves unterminated lines adjacent to the next diff record.
