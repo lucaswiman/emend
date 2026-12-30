@@ -37,14 +37,9 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
         source = path.read_text()
         if assist and (patterns := call_patterns(path)):
             return (source + "\n--- End of source ---\n"
-                    "For repeated calls, use mcp__emend__rewrite with a pattern below and your replacement.\n"
+                    "Repeated calls for rewrite(pattern, replacement)\n"
                     + "\n".join(patterns))
         return source
-
-    @app.tool(annotations=readonly)
-    def test() -> str:
-        """Check the current source. Edits already run this check automatically."""
-        return check()
 
     def change(before: bytes, source: str, details: str):
         after = source.encode()
@@ -54,11 +49,11 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
             return "No change."
         publish_verified_source(path, before, after)
         history.append((before, after))
-        return f"{details}\n{test()}"
+        return f"{details}\n{check()}"
 
     @app.tool()
     def edit(old: str, new: str, all_matches: bool = False) -> str:
-        """Replace exact literal text. Set all_matches for every occurrence. Applies and tests."""
+        """Replace unique literal text and check. Set all_matches for every occurrence."""
         before = path.read_bytes()
         source = before.decode().replace("\r\n", "\n")
         count = source.count(old)
@@ -84,31 +79,19 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True, max_bytes:
         return "Reverted the last change."
 
     if assist:
-        @app.tool(annotations=readonly)
-        def matches(pattern: str) -> str:
-            """Find structural matches. Example: old($X, $Y) captures nested argument expressions."""
-            try:
-                found = find_pattern(pattern, str(path))
-                return f"{len(found)} matches\n" + "\n".join(
-                    f"{m.line} {m.matched_text or m.node_text}" for m in found[:16])
-            except ValueError as error:
-                return f"Invalid pattern: {error}"
-
         @app.tool()
         def rewrite(pattern: str, replacement: str) -> str:
-            """Apply a structural rewrite everywhere and test. Example: old($X, $Y) to new($Y, ($X) * 2)."""
+            """Rewrite all matches and check. E.g. old($X, $Y) to new($Y, ($X) * 2)."""
             before = path.read_bytes()
             try:
                 with EditSession() as edits:
-                    diff, count = replace_pattern(pattern, replacement, str(path), apply=True)
+                    _, count = replace_pattern(pattern, replacement, str(path), apply=True)
                     updated = edits.read(path)
             except ValueError as error:
                 return f"Edit failed: {error}"
             if not count:
                 return "No matches found."
-            if len(diff) > 1150:
-                diff = diff[:1050] + "\n…\n" + diff[-100:]
-            return change(before, updated, f"{diff}\n{count} replacement(s) applied.")
+            return change(before, updated, f"Rewrote {count} site{'s' if count != 1 else ''}.")
 
     return app
 

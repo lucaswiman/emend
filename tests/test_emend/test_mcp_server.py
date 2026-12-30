@@ -271,12 +271,16 @@ def test_focused_structural_edits_and_undo(tmp_path, filename, source):
     checks = []
     app = file_server(target, lambda: checks.append(1) or "ok")
     tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    assert set(tools) == {"read", "edit", "write", "undo", "rewrite"}
     assert "2 × old($A, $B)" in tools["read"]()
     assert source in tools["read"]()
     plain = file_server(target, lambda: "", assist=False)
-    assert {t.name: t.fn for t in plain._tool_manager.list_tools()}["read"]() == source
-    assert "2" in tools["matches"]("old($X, $Y)")
-    assert "2" in tools["rewrite"]("old($X, $Y)", "new_api($Y, $X)")
+    raw = {t.name: t.fn for t in plain._tool_manager.list_tools()}
+    assert set(raw) == set(tools) - {"rewrite"}
+    assert raw["read"]() == source
+    assert "No matches" in tools["rewrite"]("missing($X)", "other($X)")
+    assert not checks
+    assert tools["rewrite"]("old($X, $Y)", "new_api($Y, $X)") == "Rewrote 2 sites.\nok"
     assert "new_api(n, 1) + new_api(2, n + 1)" in target.read_text()
     assert checks == [1]
     tools["undo"]()
@@ -286,7 +290,6 @@ def test_focused_structural_edits_and_undo(tmp_path, filename, source):
     updated = source.replace("old", "newer")
     assert "ok" in tools["write"](updated) and target.read_text() == updated
     assert checks == [1, 1]
-    assert "rewrite" not in {t.name for t in file_server(target, lambda: "", assist=False)._tool_manager.list_tools()}
 
 
 def test_focused_edits_respect_the_workspace_limit_before_publication(tmp_path):
@@ -334,10 +337,96 @@ def test_paired_goal_retrieval_uses_lean_and_shares_common_premises(monkeypatch)
                     transfer={"needs": [[1], [2]], "target": 0}),
                dict(name="Lib.finish", head="C", needs=["B"], type="demo", unary=True)]
     text = proof.recommendations(split, catalog)
+    assert text.count("p : A Y") == 1
+    assert "⊢ B X" in text and "⊢ C X" in text
+    split["goals"][1]["values"] = {"p": "different"}
+    assert proof.recommendations(split, catalog).count("p : A Y") == 2
     assert text.count("Lib.trans") == 1 and "Lib.finish" in text
     assert "B X using f" in text and "C X via" in text
     monkeypatch.setattr(proof, "verify_component_edit", lambda *args: SimpleNamespace(details={}))
     assert proof.opening_state(None) == original
+
+
+def test_rejected_proof_keeps_full_context_on_demand(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from emend.mcp import proof
+
+    path = tmp_path / "Test.lean"
+    path.write_text("theorem trial : True := by sorry\n")
+    state = dict(phase="after", goals=[dict(goal="B X", hypotheses={"p": "A X"})])
+    catalog = [dict(name="Lib.finish", head="B", needs=["A"], type="A X → B X", unary=True)]
+    error = dict(severity="error", line=3, column=2, message="wrong term")
+    report = SimpleNamespace(verified=False, details={"proof_state": state}, diagnostics=[error, error])
+    monkeypatch.setattr(proof, "verify_component_edit", lambda *a, **kw: report)
+    monkeypatch.setattr(proof, "opening_state", lambda *a: pytest.fail("lost live proof state"))
+    app = proof.proof_server(f"{path}::trial[proof]", catalog, attempts=3)
+    tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
+    result = tools["prove"]("by skip")
+    assert "2 attempts left" in result and result.count("3:2 wrong term") == 1
+    assert "⊢ B X" in result and "p : A X" not in result and "Lib.finish" not in result
+    assert "Lib.finish" in tools["goals"]() and "p : A X" in tools["goals"]()
+    error["message"] = "unsolved goals\n⊢ B X"
+    assert tools["prove"]("by skip").count("⊢ B X") == 1
+    assert "Possible premises" not in proof.recommendations(state, [])
+    report.verified = True
+    report.details = {"axioms": ["sorryAx"]}
+    assert "Rejected" in tools["prove"]("by sorry")
+    assert "No submissions" in tools["prove"]("by trivial")
+
+
+def test_proof_feedback_caps_diagnostics_and_preserves_the_live_goal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from emend.mcp import proof
+
+    state = dict(phase="before", goals=[dict(goal="False", hypotheses={})])
+    error = dict(severity="error", line=4, column=2, message="term has type False" + "x" * 2400)
+    report = SimpleNamespace(verified=False, details={"proof_state": state}, diagnostics=[error])
+    monkeypatch.setattr(proof, "verify_component_edit", lambda *a, **kw: report)
+    app = proof.proof_server(f"{tmp_path}/Test.lean::trial[proof]", [], attempts=1)
+    prove = app._tool_manager.get_tool("prove").fn
+    assert "nonempty" in prove(" ")
+    result = prove("by exact h")
+    assert len(result) < 1300 and result.endswith("…\n⊢ False")
+    assert "0 attempts left" in result
+
+
+def test_lean_proof_timeout_charges_one_attempt_but_infrastructure_errors_propagate(tmp_path, monkeypatch):
+    from emend.language_plugins import VerificationError
+    from emend.mcp import proof
+
+    app = proof.proof_server(f"{tmp_path}/Test.lean::trial[proof]", [], attempts=2)
+    prove = app._tool_manager.get_tool("prove").fn
+    def timeout(*a, **kw):
+        raise VerificationError("timed out") from subprocess.TimeoutExpired("lean", 45)
+    monkeypatch.setattr(proof, "verify_component_edit", timeout)
+    result = prove("by exact?")
+    assert "timed out" in result and "1 attempt" in result and "VERIFIED" not in result
+    monkeypatch.setattr(proof, "verify_component_edit", Mock(side_effect=VerificationError("missing Lean")))
+    with pytest.raises(VerificationError, match="missing Lean"):
+        prove("by trivial")
+
+
+def test_proof_signature_budget_and_exact_lookup(tmp_path, monkeypatch):
+    from emend.mcp import proof
+
+    path = tmp_path / "Test.lean"
+    path.write_text("theorem trial : True := by sorry\n")
+    catalog = [{"name": f"Lib.name{i}", "type": "True"} for i in range(20)]
+    app = proof.proof_server(f"{path}::trial[proof]", catalog, inspect=True)
+    inspect = app._tool_manager.get_tool("signatures")
+    schema = inspect.parameters["properties"]["names"]
+    assert schema["minItems"] == 1 and schema["maxItems"] == 8
+    monkeypatch.setattr(proof, "library_index", lambda p: pytest.fail("exact hit needs no library scan"))
+    assert app._tool_manager.get_tool("lookup").fn("Lib.name1") == "Lib.name1 : True"
+    monkeypatch.setattr(subprocess, "run", Mock(side_effect=AssertionError("unvalidated command")))
+    assert "without expressions" in inspect.fn(["Nat.zero\n#eval 42"])
+    output = json.dumps({"severity": "information", "pos": {"line": 2}, "data": "Nat.zero : Nat"})
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=output))
+    monkeypatch.setattr(subprocess, "run", run)
+    assert inspect.fn(["Nat.zero"] * 7) == "Nat.zero : Nat"
+    assert run.call_count == 1
+    plain = proof.proof_server(f"{path}::trial[proof]", catalog, assist=False)
+    assert plain._tool_manager.get_tool("lookup").fn("Lib.name").count(" : True") == 6
 
 
 def test_proof_inspection_only_returns_requested_identifiers(tmp_path, monkeypatch):

@@ -24,7 +24,6 @@ def examples(language):
 
     yield language + "/migration/tag_8", "emend", [
         ("read", {}),
-        ("matches", {"pattern": "tag($A)"}),
         ("edit", {"old": "tag(", "new": "missing(", "all_matches": True}),
         ("undo", {}),
         ("rewrite", {"pattern": "tag($A)", "replacement": "tag_with($A, 3)"}),
