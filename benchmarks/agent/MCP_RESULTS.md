@@ -24,7 +24,7 @@ In [`final-off`](results/mcp/final-off.jsonl.gz), **Luna lost 14 solves**. It ga
 
 The 111 SDK migrations account for all 13 revised programming misses. They went from 109 to 98 verified. The other 63 file edits went from 62 to 63. Both sides solved all 360 complete programs. Across the 32 original test theorems each side solved 12, including zero and two hard project checkpoints respectively.
 
-Two Rust tasks reached the 40-call cap. On `descending` Luna swapped the size and index, then kept wrapping earlier edits in new arithmetic. On `retries` it missed the initial attempt and cycled through several versions. The two runs used 403,080 tokens in total. The Pi protocol already counted these as failures. We also ran both final submissions through the grader separately. Both compiled and failed the first public case. The [migration control](#a-deterministic-check-of-the-migration-failures) succeeded on both.
+Two Rust tasks reached the 40-call cap. On `descending` Luna swapped the size and index, then kept wrapping earlier edits in new arithmetic. On `retries` it missed the initial attempt and cycled through several versions. The two runs used 403,080 tokens in total. The Pi protocol already counted these as failures. We also ran both final submissions through the grader separately. Both compiled and failed the first public case. In a separate offline check we replayed the first four calls of each, used `undo` to recover the original file and supplied the [reference template](#a-deterministic-check-of-the-migration-failures). Both recovered episodes passed and replayed exactly. These assisted recoveries earned no study credit.
 
 ## First complete comparison
 

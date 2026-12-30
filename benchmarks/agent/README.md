@@ -69,7 +69,9 @@ Read the advertised schemas on each reset. `finish` submits the current work. Th
 | Standard input and output | The starter is in the prompt. Submit a complete program with `write(source)`. Send the full corrected program if the public tests fail. |
 | Lean theorem | Use `prove(proof)` for one complete term beginning with `by`. `goals` shows the context and candidate premises, `lookup(query)` searches names and types, and `signatures(names)` checks up to eight exact names when available. |
 
-Program changes run two public tests automatically. A file remains editable after a failed check. The final reward comes from a separate grader. A proof may use local facts inside the term. Extra declarations are rejected. For a conjunction, the initial goal display can preview the two branches of `constructor`. A preview leaves the theorem untouched. After a failed proposal, `goals` requests the full available proof state, including hypotheses omitted from the shorter error response.
+Program changes run two public tests automatically. A failed check leaves the changed file in place. For a migration, map each old argument to a capture and check the new argument order. If a rewrite was wrong, call `undo` once per applied change and `read` to confirm the file before trying another template. A rejected edit with no change adds nothing to undo. The final reward comes from a separate grader.
+
+A proof may use local facts inside the term. Extra declarations are rejected. For a conjunction, the initial goal display can preview the two branches of `constructor`. A preview leaves the theorem untouched. After a failed proposal, `goals` requests the full available proof state, including hypotheses omitted from the shorter error response.
 
 The `raw` arm keeps the compiler, literal editing and public checks. It omits structural rewriting, repeated-call hints, goal retrieval and expanded search of imported theorem types. Both arms have the same actions on standalone input/output problems.
 
