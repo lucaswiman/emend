@@ -22,6 +22,69 @@ def _head(text):
     return text.partition(" ")[0].rsplit(".", 1)[-1]
 
 
+def _atom(text):
+    """An inexpensive key for simple pretty-printed propositions in a goal."""
+    negative = text.startswith("¬")
+    words = text.removeprefix("¬").split()
+    if len(words) != 2 or not words[1].isidentifier():
+        return None
+    return (_head(words[0]), words[1], negative)
+
+
+def plan(items: list[dict], goal: dict) -> list[dict]:
+    """Find a short chain of single-carrier implications or a contradiction.
+
+    The Lean index marks rules that apply to one arbitrary type. Compute
+    reachable predicates for each local type separately. Share common steps
+    across prerequisites. This is a retrieval heuristic, not a proof search
+    tactic. It does not know about all typeclass instances or definitional
+    equalities.
+    """
+    available = defaultdict(set)
+    forbidden = set()
+    for ty in goal["hypotheses"].values():
+        if atom := _atom(ty):
+            head, carrier, negative = atom
+            if negative:
+                forbidden.add((head, carrier))
+            else:
+                available[carrier].add(head)
+    targets = forbidden
+    if target := _atom(goal["goal"]):
+        head, carrier, negative = target
+        if negative:
+            available[carrier].add(head)
+        else:
+            targets = {(head, carrier)}
+    elif goal["goal"] != "False":
+        return []
+
+    rules = [r for r in items if r.get("unary") and r["needs"]]
+
+    def score(path):
+        return len(path), sum(r.get("explicit", 0) for r in path), sum(len(r["type"]) for r in path)
+
+    choices = []
+    for target_head, carrier in sorted(targets):
+        paths = {head: [] for head in available[carrier]}
+        for _ in range(10):
+            changed = False
+            for rule in rules:
+                head = rule["head"]
+                if not all(need in paths for need in rule["needs"]):
+                    continue
+                via = {r["name"]: r for need in rule["needs"] for r in paths[need]}
+                path = [*via.values(), rule]
+                if len(path) <= 10 and (head not in paths or score(path) < score(paths[head])):
+                    paths[head] = path
+                    changed = True
+            if not changed:
+                break
+        if paths.get(target_head):
+            choices.append(paths[target_head])
+    return min(choices, key=score, default=[])
+
+
 def relevant(items: list[dict], goals: list[dict], limit=8) -> list[dict]:
     """Rank premises by short paths from hypothesis heads to goal heads.
 

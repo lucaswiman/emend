@@ -9,22 +9,41 @@ private def headName (e : Expr) : String :=
   | .const (.str _ s) _ => s
   | _ => ""
 
+-- Restrict chaining to propositions on a single type variable. For example
+-- a result about X × Y or a concrete example must not become a rule for X.
+-- Instances such as a topology can occur as implicit arguments.
+private def onCarrier (e carrier : Expr) (instances : Array Expr) : Bool :=
+  let args := e.getAppArgs
+  e.getAppFn.isConst && args[0]? == some carrier &&
+    (args.extract 1 args.size).all (instances.contains ·)
+
 private def signature (c : ConstantInfo) : MetaM Json := do
   let type ← ppExpr c.type
   forallTelescope c.type fun xs result => do
     let mut needs := #[]
     let mut explicit := 0
-    for x in xs do
+    let mut instances := #[]
+    let carrier := xs[0]?.getD (mkSort .zero)
+    let mut unary := !xs.isEmpty
+    for x in xs, i in [:xs.size] do
       let ty ← inferType x
       if (← x.fvarId!.getDecl).binderInfo == .default then
         explicit := explicit + 1
-      if ← isProp ty then
+      if i == 0 then
+        unary := ty.isSort
+      else if ← isProp ty then
+        unary := unary && onCarrier ty carrier instances
         let n ← forallTelescope ty fun _ conclusion => pure (headName conclusion)
         unless n.isEmpty do needs := needs.push n
+      else
+        unary := unary && onCarrier ty carrier instances &&
+          (← x.fvarId!.getDecl).binderInfo == .instImplicit
+        instances := instances.push x
     return Json.mkObj [
       ("name", toJson c.name.toString),
       ("type", toJson type.pretty),
       ("explicit", toJson explicit),
+      ("unary", toJson (unary && onCarrier result carrier instances)),
       ("needs", toJson needs),
       ("head", toJson (headName result))]
 

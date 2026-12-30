@@ -8,7 +8,15 @@ MODULES = ["TopologyByExample.Theorems." + name for name in (
     "Connectedness", "ConnectednessExtremes", "Separation", "SeparationVariants",
     "CountableChainCondition", "Compactness", "CompactnessVariants", "Paracompactness",
     "UniqueSequentialLimits", "SmallClasses", "ArcConnectedness", "CofiniteTopology")]
-HEADER = "".join(f"import {m}\n" for m in MODULES) + """
+ROUTE_MODULES = MODULES + ["TopologyByExample.Theorems." + name for name in (
+    "CollectionwiseNormal", "Disconnectedness", "CompactParacompactTransfers", "FullNormality",
+    "FullNormalityTransfers", "HasClosedPoint", "Indiscrete", "Metacompactness",
+    "NormalParacompactScattered", "ParacompactScattered", "Submetrizable", "UltraconnectedMetacompact",
+    "ZeroSetCompactness", "NormalCountablyMetacompact", "SelectionImages", "SigmaDiscreteBase")]
+
+
+def header(modules):
+    return "".join(f"import {m}\n" for m in modules) + """
 open Set Topology TopologicalSpace TopologyByExample
 set_option autoImplicit false
 universe u v
@@ -25,12 +33,15 @@ class Task:
     files: dict[str, str]
     prompt: str
     tests: str = ""
+    suite: str = "topology"
 
 
-def topology(name, statement, argument, *, split="test", family=None):
-    source = HEADER + "theorem trial " + statement + " := by sorry\n"
+def topology(name, statement, argument, *, split="test", family=None, suite="topology"):
+    source = header(ROUTE_MODULES if suite == "routes" else MODULES)
+    source += "theorem trial " + statement + " := by sorry\n"
+    question = "Formalize this argument. " + argument if argument else "Prove this Lean theorem."
     return Task(name, family or name, split, "lean", {"Task.lean": source},
-                "Formalize this argument. " + argument + "\n\n" + source)
+                question + "\n\n" + source, suite=suite)
 
 
 DEV = [
@@ -46,9 +57,11 @@ DEV = [
              "Every nonempty basic clopen set is the whole space, so the topology is "
              "indiscrete. Its points can be joined by paths.", split="dev"),
 ]
-def workbook():
+
+
+def workbook(book="Topology"):
     """Expose only the statement and prose between declarations. Fail closed on unexpected input."""
-    raw = Path(__file__).with_name("Topology.lean").read_bytes()
+    raw = Path(__file__).with_name(book + ".lean").read_bytes()
     start = raw.index(b"namespace EmendExamples") + len(b"namespace EmendExamples")
     for item in core.declaration_ranges(raw.decode(), "proof", "lean"):
         left, right = item["declaration"]
@@ -61,7 +74,9 @@ def workbook():
         if not declaration.startswith("theorem " + name + " ") or not declaration.endswith(":="):
             raise ValueError(f"Missing exercise signature: {name}")
         yield topology(name, declaration.removeprefix("theorem " + name + " ").removesuffix(":=").strip(),
-                       comment[3:-2].strip(), family=name.split("_")[0])
+                       comment[3:-2].strip() if book == "Topology" else "",
+                       family=name.split("_")[0], split="dev" if name.startswith("dev_") else "test",
+                       suite=book.lower())
         start = right
 
 

@@ -14,7 +14,7 @@ from emend.pi import agent_args, run_agent
 from emend.pi_sandbox import connection, python_command
 from .isolate import offline, read_sources, write_sources
 from .programs import programs, SUFFIX
-from .tasks import TASKS
+from .tasks import TASKS, workbook
 
 
 DIR = Path(__file__).resolve().parent
@@ -29,6 +29,12 @@ Find public signatures with the available search tools. Prefer goal-based retrie
 Use intermediate facts as local instances with have : Class X := lemmaName.
 Do not pass implicit {{arguments}} positionally. Use (X := X) if needed.
 Use prove with the entire proof beginning with by. Stop on VERIFIED."""
+ROUTES = """
+Start with goals if available. Otherwise look up fragments of the desired conclusion
+and work backwards, checking each missing hypothesis. Prefer a short chain of existing
+theorems to unfolding definitions. Use each step in order. Write have, not haveI or letI.
+For a negation use intro, then derive a contradiction with the negative hypothesis.
+If a search misses, try one short fragment of a different name."""
 CODE = """Use read to inspect your file. For repeated calls, if rewrite is available, try it FIRST.
 It works for Python, Rust and TypeScript. One rewrite changes every occurrence.
 Example: pattern="old($A, $B)", replacement="new(($A) + 1, $B)". Nested arguments work.
@@ -77,7 +83,10 @@ def grade(task, arm, files, proof, index, budget=LONG):
 
 
 def system(task, budget):
-    return (BASE + "\n" + (LEAN if task.language == "lean" else CODE)).format(**budget)
+    language = LEAN if task.language == "lean" else CODE
+    if task.suite == "routes":
+        language += ROUTES
+    return (BASE + "\n" + language).format(**budget)
 
 
 def episode(task, arm, out, index, model, thinking, budget):
@@ -130,6 +139,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--split", default="dev", choices=["dev", "test"])
     parser.add_argument("--language", default="lean", choices=["lean", *SUFFIX])
+    parser.add_argument("--suite", choices=["topology", "routes"], default="topology")
     parser.add_argument("--long", action="store_true", help="40 calls, 16 proofs, 12k tokens, 15 min")
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--index", type=Path)
@@ -140,7 +150,10 @@ def main():
     parser.add_argument("--arms", nargs="+", default=["raw", "emend"], choices=["raw", "emend"])
     args = parser.parse_args()
     budget = LONG if args.long else SHORT
-    tasks = TASKS if args.language == "lean" else programs(args.language)
+    if args.language == "lean":
+        tasks = TASKS if args.suite == "topology" else workbook("Routes")
+    else:
+        tasks = programs(args.language)
     selected = [t for t in tasks if t.split == args.split and t.language == args.language
                 and (not args.tasks or t.name in args.tasks)]
     if not selected or (args.tasks and len(selected) != len(set(args.tasks))):

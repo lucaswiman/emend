@@ -10,13 +10,16 @@ from mcp.types import ToolAnnotations
 
 from emend.cli_output import format_proof_state
 from emend.component_selector import parse_extended_selector
-from emend.languages.lean.premises import format_signatures, relevant
+from emend.languages.lean.premises import format_signatures, plan, relevant
 from emend.transform import initial_proof_state, verify_component_edit
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 
 def recommendations(state, catalog):
+    if state["goals"] and (path := plan(catalog, state["goals"][0])):
+        return (format_proof_state(state) + "\nCandidate chain for the first goal in premise order. "
+                "Check all arguments with Lean.\n" + format_signatures(path))
     return (format_proof_state(state) + "\nPossible premises (check all arguments):\n"
             + format_signatures(relevant(catalog, state["goals"])))
 
@@ -41,7 +44,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=4):
     if assist:
         @app.tool(annotations=ToolAnnotations(readOnlyHint=True))
         def goals() -> str:
-            """Show live goals and imported lemmas ranked by paths from the available hypotheses."""
+            """Show live goals and an ordered chain of imported lemmas or ranked alternatives."""
             nonlocal state
             if state is None:
                 state = initial_proof_state(selector)

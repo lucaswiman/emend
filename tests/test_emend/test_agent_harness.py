@@ -25,6 +25,38 @@ def test_goal_path_and_duplicate_namespaces():
     assert {r["name"] for r in choices[:2]} == {"A.toZ", "A.toQ"}
 
 
+@pytest.mark.parametrize("goal,extra", [
+    ("Z X", {"p": "P X"}),
+    ("¬ P X", {"n": "¬ Z X"}),
+    ("¬P X", {"n": "¬Z X"}),
+    ("False", {"p": "P X", "n": "¬ Z X"}),
+])
+def test_compiler_paths_for_implications_and_obstructions(goal, extra):
+    from emend.languages.lean.premises import plan
+
+    def rule(head, *needs):
+        return dict(name="demo." + head, head=head, type="public", needs=needs, unary=True)
+
+    data = [dict(rule("Z", "P"), name="concrete", unary=False), rule("L", "Z"),
+            rule("Z", "L"), rule("Z", "F", "G"), rule("G", "Q"), rule("F", "Q"), rule("Q", "P")]
+    g = {"goal": goal, "hypotheses": dict(extra, h="L Y")}
+    steps = plan(data, g)
+    assert [r["head"] for r in steps] == ["Q", "F", "G", "Z"]
+    assert not plan(data, dict(g, hypotheses={"h": "P Y"}))
+
+
+def test_script_baseline_has_only_one_attempt_and_no_answer_input():
+    from benchmarks.agent.lean_controls import script
+
+    steps = [{"head": "Reachable", "name": "Pkg.next", "explicit": 0},
+             {"head": "Done", "name": "Pkg.finish", "explicit": 1}]
+    assert script("¬Start α", steps) == (
+        "by\n  intro step\n  have : Reachable α := Pkg.next\n"
+        "  exact ‹¬ Done α› (Pkg.finish (by assumption))")
+    assert script("Done α", steps[:1]) == "by\n  exact Pkg.next"
+    assert script("Done α", []) is None
+
+
 def test_no_reusing_workspace_or_traversal(tmp_path):
     from benchmarks.agent.isolate import write_sources
     folder = tmp_path / "case"
@@ -69,6 +101,20 @@ def test_workbook_only_exposes_masked_statement():
         assert t.files["Task.lean"].endswith(":= by sorry\n")
         assert t.prompt.count(":= by") == 1
         assert "exact " not in t.prompt and t.prompt.count("import ") == 12
+
+
+def test_statement_only_tasks_hide_solution_and_hints():
+    from benchmarks.agent.tasks import workbook
+    cases = list(workbook("Routes"))
+    assert len([t for t in cases if t.split == "dev"]) == 4
+    assert len([t for t in cases if t.split == "test"]) == 40
+    assert len({t.family for t in cases if t.split == "test"}) == 20
+    for t in cases:
+        assert t.prompt == "Prove this Lean theorem.\n\n" + t.files["Task.lean"]
+        assert t.prompt.count("theorem trial ") == 1
+        assert t.prompt.endswith(" := by sorry\n")
+        assert "/--" not in t.prompt and "exact " not in t.prompt
+        assert t.prompt.count("import ") == 28
 
 
 @pytest.mark.parametrize("lang", ["python", "rust", "typescript"])

@@ -37,6 +37,10 @@ if __name__ == "__main__":
         target = "Task.lean::trial[proof]"
         if mode == "serve":
             serve(target, "/signatures", arm == "emend", int(attempts))
+        elif mode == "state":
+            from emend.component_selector import parse_extended_selector
+            from emend.transform import initial_proof_state
+            print(json.dumps(initial_proof_state(parse_extended_selector(target))))
         elif mode == "grade":
             print(json.dumps(check_proof(sys.stdin.read())))
     else:
