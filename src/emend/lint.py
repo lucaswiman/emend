@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 from emend.transform import find_pattern, extract_pattern_literals
 from emend.transform.patterns import rewrite_matches
-from emend.edit_session import EditSession, normalize_newlines, write_source
+from emend.edit_session import EditSession, read_pattern_sources, write_source
 from emend.checks.rules_config import (
     DeadCodeConfig,
     compiled_duplicate_to_config,
@@ -136,7 +136,7 @@ def run_lint(
 
     # Batch-read all candidate files in parallel via Rust
     from emend import emend_core
-    all_file_contents: dict[str, str] = dict(emend_core.read_and_filter_files(paths, [], strict=strict_files))
+    all_file_contents = dict(read_pattern_sources(paths, [], strict=strict_files))
 
     # Update file_languages for files resolved by the Rust reader (may
     # differ from the input paths when symlinks or canonical paths are
@@ -510,7 +510,7 @@ def run_lint(
                 if file_path not in all_file_contents:
                     continue
                 file_lang = file_languages[file_path]
-                source = normalize_newlines(all_file_contents[file_path])
+                source = all_file_contents[file_path]
                 noqa_ranges = noqa_ranges_cache.get(file_path)
                 for rule, replacement in fix_rules:
                     if not _path_matches_rule_globs(file_path, rule.files, project_root=project_path):

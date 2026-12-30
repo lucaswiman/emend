@@ -9,7 +9,7 @@ import logging
 import time
 
 from emend import emend_core as _rust
-from emend.edit_session import current_edit_session, read_source, write_source
+from emend.edit_session import current_edit_session, read_pattern_sources, read_source, write_source
 
 if TYPE_CHECKING:
     from ..type_oracle import TypeOracle
@@ -98,7 +98,7 @@ def find_pattern_in_project(
         if len(paths) == 1 or current_edit_session() is not None:
             contents = [(p, read_source(p)) for p in paths]
         else:
-            contents = _rust.read_and_filter_files(paths, _required_names(pattern), strict=strict_files)
+            contents = read_pattern_sources(paths, _required_names(pattern), strict=strict_files)
         if not contents:
             continue
         if scope is not None or imported_from is not None or scope_local or type_oracle is not None:

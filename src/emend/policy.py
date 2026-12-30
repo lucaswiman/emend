@@ -255,7 +255,7 @@ def run_policy_checks(
     strict_files: bool = False,
 ) -> list[PolicyViolation]:
     """Run all policy checks against the given file paths."""
-    from emend import emend_core
+    from emend.edit_session import read_pattern_sources
     from emend.language_registry import detect_language
 
     violations: list[PolicyViolation] = []
@@ -340,10 +340,7 @@ def run_policy_checks(
         ) for row in evaluated)
 
     if file_policies:
-        file_contents: dict[str, str] = dict(
-            emend_core.read_and_filter_files(paths, [], strict=strict_files)
-        )
-
+        file_contents = dict(read_pattern_sources(paths, [], strict=strict_files))
         for file_path, source in file_contents.items():
             file_language = language or detect_language(file_path) or "python"
             for policy, check in file_policies:

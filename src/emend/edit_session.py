@@ -31,6 +31,19 @@ def read_source(path: str | Path) -> str:
     return session.read(path) if session else Path(path).read_text()
 
 
+def read_pattern_sources(paths: list[str], hints: list[str], *, strict: bool) -> list[tuple[str, str]]:
+    """Use the same line boundaries for batch matching as for a single-file edit."""
+    from emend import emend_core
+
+    # The native reader also serves byte-based indexes and rename operations.
+    # Normalize only the text view used for pattern matching and checking.
+    files = emend_core.read_and_filter_files(paths, hints, strict=strict)
+    for i, (path, text) in enumerate(files):
+        if "\r" in text:
+            files[i] = (path, normalize_newlines(text))
+    return files
+
+
 def write_source(
     path: str | Path, source: str, *, extension: str | None = None, validated: bool = False,
     original: str | None = None,

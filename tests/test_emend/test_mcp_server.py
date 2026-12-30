@@ -1861,6 +1861,28 @@ def test_scoped_check_uses_rules_in_the_target_project(tmp_path, monkeypatch):
     assert "inner" in check("repo/src/a.py")
 
 
+def test_directory_patterns_and_rules_use_the_same_lines_as_read(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tools = _agent_tools()
+    (tmp_path / ".emend").mkdir()
+    (tmp_path / ".emend/rules.yaml").write_text(json.dumps({
+        "rules": {"upgrade": {"find": "old($X)", "message": "migrate"}},
+        "policies": [{"name": "legacy", "checks": [{"type": "structural", "pattern": "old($X)"}]}],
+    }))
+    sources = {"a.rs": b"// old(0)\rfn f() { old(1) }\r", "b.rs": b"// note\r\nfn g() { old(2) }\n"}
+    for name, content in sources.items():
+        (tmp_path / name).write_bytes(content)
+    hits = tools["search"]("old($X)").splitlines()
+    report = tools["check"]()
+    for name in sources:
+        assert tools["search"]("old($X)", path=name) in hits
+        assert report.count(name + ":2:") == 2
+    tools["rewrite"](".", "old($X)", "modern($X)", apply=True)
+    for name, content in sources.items():
+        assert (tmp_path / name).read_bytes() == content.replace(b"{ old", b"{ modern")
+    assert tools["check"]() == "No violations."
+
+
 @pytest.mark.parametrize("endings", [
     (b"\r\n", b"\r\n", b"\r\n"),
     (b"\n", b"\r\n", b"\n"),
