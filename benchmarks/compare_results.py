@@ -311,6 +311,21 @@ def audit_directory(directory):
     return dict(unique_sessions=_unique(sessions), archives=archives)
 
 
+def verified_by_call(trials):
+    """Count observed prefixes of long Lean sessions, including failed calls."""
+    success = digest("VERIFIED")
+    first = []
+    for row in trials:
+        accepted = ((i, a["arguments"]["proof"]) for i, a in enumerate(row["actions"], 1)
+                    if a["name"] == "prove" and a["error"] is False and a["feedback"] == success)
+        call, proof = next(accepted, (None, None))
+        if (call is not None) != row["verified"] or proof != row["submission"]:
+            raise ValueError("Lean proof does not match the first verified submission")
+        if call is not None:
+            first.append(call)
+    return {str(k): sum(i <= k for i in first) for k in (1, 4, 8, 16, 32, LONG["max_calls"])}
+
+
 def report(header, tasks, rows, excluded):
     groups = defaultdict(list)
     families = {}
@@ -326,6 +341,9 @@ def report(header, tasks, rows, excluded):
             whole_program = json.loads(task.files["public.json"]).get("kind") == "stdio"
             groups["stdio" if whole_program else "file"].append(pair)
     summaries = {k: summarize(v) for k, v in sorted(groups.items())}
+    if "lean" in groups:
+        for arm in ARMS:
+            summaries["lean"][arm]["verified_by_call"] = verified_by_call(p[arm] for p in groups["lean"])
     for name, pairs in groups.items():
         if "/" not in name:
             summaries[name]["ci95"] = intervals(pairs, families)

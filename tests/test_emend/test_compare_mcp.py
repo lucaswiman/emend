@@ -130,6 +130,31 @@ def test_savings_include_failed_episodes_and_distinguish_common_successes():
     assert intervals(rows[1:], families, draws=100)["common_savings_pct"] is None
 
 
+def test_lean_progress_counts_all_calls_up_to_the_first_verified_submission():
+    from types import SimpleNamespace
+    from benchmarks.agent.curriculum import digest
+    from benchmarks.compare_results import report
+
+    query = dict(name="lookup", error=False, feedback=digest("No matches"))
+    accepted = dict(name="prove", error=False, arguments={"proof": "by rfl"}, feedback=digest("VERIFIED"))
+    failed = dict(accepted, error=True)
+    early = dict(_observed("a", 40, True), submission="by rfl", actions=[query] * 3 + [accepted, query])
+    late = dict(_observed("b", 50, True), submission="by rfl", actions=[query] * 3 + [failed, accepted])
+    miss = dict(_observed("c", 30, False), submission=None, actions=[failed])
+    pairs = [dict(id="i", before=early, after=late), dict(id="j", before=miss, after=miss)]
+    tasks = {i: SimpleNamespace(id=i, language="lean", suite="routes", family=i, split="test")
+             for i in ("i", "j")}
+    header = dict(model="m", thinking="low", release="r")
+    lean = report(header, tasks, pairs, [])["groups"]["lean"]
+    assert lean["before"]["verified_by_call"]["4"] == 1
+    assert lean["after"]["verified_by_call"]["4"] == 0
+    for side in ("before", "after"):
+        assert lean[side]["verified_by_call"]["8"] == lean[side]["verified_by_call"]["40"] == 1
+    late["submission"] = "by simp"
+    with pytest.raises(ValueError, match="proof"):
+        report(header, tasks, pairs, [])
+
+
 def test_reports_keep_retry_costs_and_check_session_isolation_across_studies():
     from types import SimpleNamespace
     from benchmarks.compare_results import report, session_count
