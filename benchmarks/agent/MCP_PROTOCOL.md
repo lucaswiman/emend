@@ -154,6 +154,36 @@ python -m benchmarks.compare_results benchmarks/agent/results/mcp
 
 The archive loader reconstructs each paired schedule, checks its digest, validates every pair including exclusions, and rejects duplicate sessions or mismatched provider levels and counts. It recalculates exact edits on the extension checks. For multi-file probes it verifies the recorded digest, session status and usage. The directory check does not run candidate programs or a compiler. Regrading one paired archive runs the independent grader on the recorded submissions and checks that rejected proof candidates still fail. Use the full RL examples for strict comparisons of all recorded observations, including the initial state and budgets.
 
+### Where the savings come from
+
+We noticed the large contribution of routes, transfers and migrations after `control-off`. This descriptive check separates these two groups from all other tasks, including unsuccessful sessions. It prints the task count, verified counts, net token saving, percentage saving and number of assisted sessions using `rewrite`. The report groups `lean/standalone` and `lean/checkpoints` together in prose when discussing the 32 original test theorems.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+from benchmarks.compare_results import load, summarize
+
+def group(task):
+    if task.suite in {"routes", "transfers"}:
+        return "routes and transfers"
+    if task.language != "lean" and json.loads(task.tests).get("old_api"):
+        return "SDK migration"
+    return "remainder"
+
+for study in ("control-off", "release-control"):
+    path = Path("benchmarks/agent/results/mcp") / (study + ".jsonl.gz")
+    header, tasks, rows, excluded = load(path)
+    for name in ("routes and transfers", "SDK migration", "remainder"):
+        subset = [p for p in rows if group(tasks[p["id"]]) == name]
+        result = summarize(subset)
+        used = sum(any(c["name"] == "rewrite" for c in p["after"]["actions"]) for p in subset)
+        a, b = result["before"], result["after"]
+        print(study, name, len(subset), a["solved"], b["solved"], a["total_tokens"] - b["total_tokens"],
+              result["savings_pct"], used)
+PY
+```
+
 ## Rebuild and replay both sides
 
 Use Bash, a new output directory, the locked Python dependencies, and the compiler versions in [REPRODUCE.md](REPRODUCE.md). The editable build puts the native extension in each snapshot. Leave the comparison controller in the current checkout. The script below assumes these commits are present in your Git history.

@@ -67,6 +67,30 @@ The independent grader confirmed all 1,710 retained outcomes and 1,369 rejected 
 
 At `3b1552f` and `0905cb3` a [control with the correct rewrite templates](MCP_PROTOCOL.md#check-whether-the-tools-can-express-the-migrations) produced the exact reference file and earned the hidden-test reward on all 111 SDK migrations. Each episode used a single `rewrite` followed by `finish`. Each language contributed 24 training tasks and 13 development or test tasks. This establishes that the tools can express the required changes, including reordered and repeated captures under arithmetic operators. Luna had to infer the templates itself.
 
+## What the specialized tools add
+
+The active controls keep the harness revision, prompts, grading and reasoning setting fixed. Both agents have working tools. The assisted one also has goal-directed Lean retrieval, expanded imported search where available, structural rewriting and repeated-call hints. The 360 complete programs have identical inputs on both sides. See the [protocol](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning).
+
+### Reasoning off
+
+In [`control-off`](results/mcp/control-off.jsonl.gz) at `06766bf`, assistance saved **44.13%** of tokens (95% family interval 30.47% to 56.79%) and gained 18 verified tasks (+2.11 percentage points, +0.89 to +3.82). Luna gained 24 and lost six. On the 789 common successes it saved 59.10% (44.05% to 71.06%). The median paired saving was only one token. A small set of expensive task families accounts for much of the aggregate effect.
+
+| Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
+|---|---:|---:|---:|---:|---:|
+| All | 855 | 795 → 813 | 13,077,836 → 7,307,205 | 44.13% | 59.10% |
+| Lean | 321 | 275 → 291 | 10,563,503 → 6,070,311 | 42.54% | 64.99% |
+| Python | 174 | 169 → 171 | 622,427 → 341,842 | 45.08% | 41.77% |
+| Rust | 180 | 176 → 175 | 867,804 → 469,515 | 45.90% | 40.99% |
+| TypeScript | 180 | 175 → 176 | 1,024,102 → 425,537 | 58.45% | 43.42% |
+| Test split | 194 | 147 → 160 | 9,866,649 → 4,699,640 | 52.37% | 81.45% |
+| Programming | 534 | 520 → 522 | 2,514,333 → 1,236,894 | 50.81% | 42.11% |
+| File edits | 174 | 160 → 162 | 1,961,557 → 685,701 | 65.04% | 66.51% |
+| Complete programs | 360 | 360 → 360 | 552,776 → 551,193 | 0.29% | 0.29% |
+
+The 92 routes and transfers went from 82 to 91 verified and saved 4,752,139 tokens. The 111 SDK migrations went from 98 to 100 and saved 1,272,917. Luna used `rewrite` on 109 of those migrations. On the remaining 652 tasks the assisted agent solved 622 versus 615 and used **4.47% more** tokens. This [breakdown](MCP_PROTOCOL.md#where-the-savings-come-from) is exploratory.
+
+On the 32 original test theorems from Topology by Example, solves rose from nine to ten and tokens rose 21.86%. Each side solved just one of the 12 hard checkpoints, and they solved different ones. On the identical complete programs the token interval ran from −1.63% to +2.07%, with 360 verified in each arm.
+
 ## Offline controls on the selected build
 
 The starting states were identical on all 855 tasks between `3b1552f` and `0905cb3`. The [reset check](MCP_PROTOCOL.md#isolate-the-reasoning-setting) produced the same `initial.jsonl` SHA-256 on each build, `c97284810068652cdf6832f97b11f49980645a9e75b3ec6dda70b4fed04a71f5`.
