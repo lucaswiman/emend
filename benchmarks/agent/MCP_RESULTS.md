@@ -79,6 +79,20 @@ still gives 134 → 132. Independent grading agreed on all 288 outcomes
 and 553 rejected proofs. Replay matched 285 sessions directly and three
 more after checking Pi's four argument validation errors.
 
+The [predicate pilot](results/mcp/predicate-train.jsonl.gz) added concepts from
+local definitions and advice on contradictions and coercions. On all 164
+training proofs, Luna solved 152 → 149. Practice stayed at 18/24 and bridges
+at 20/20. Workbook fell from 114 to 111 of 120. Five wins and eight losses
+gave a change of −1.83 points (95% interval −3.37 to 5.71 across nine
+families). This missed the required gain on both practice and the full set.
+We kept the original Lean prompt.
+
+Calls fell from 675 to 623 and total tokens from 1,724,217 to 1,324,166,
+saving 23.20% (3.04% to 62.41%). On the 144 shared successes the saving
+was 14.76%. There were no retries. Independent grading confirmed all
+328 outcomes and 667 rejections. Replay matched 326 sessions directly
+and the remaining two with Pi argument checks.
+
 ## Eight complete comparisons
 
 Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The last five use the earlier assisted harness at low as the baseline.
