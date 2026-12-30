@@ -249,6 +249,10 @@ The final prompt candidate missed the low selective threshold. We restored the o
 
 Run the selective checks on `0905cb3` and on the build with feedback at both settings. Run the basic checks on the new build as well. Track how many calls actually return this message. Keep it if the new build passes every basic case, meets or exceeds the original `3b1552f` selective scores at each setting, and uses at most 10% more tokens across all four checks than `3b1552f`. Report both matched checks regardless of outcome. Do not infer that a difference came from a message on tasks where it never appeared. No further selection on these examples.
 
+### Release checks
+
+After selecting `0905cb3`, run the basic suite at low and off on that exact build to fill in its coverage. Keep all outcomes. Neither these checks nor discovery will be used to tune the prompts or select another build.
+
 ### Project discovery
 
 For a separate search check, run `--suite discovery --thinking off` once on `3b1552f` and once on the selected release. Each of the 19 prompts omits the filename. The project has no local declaration of the target name. Each task asks for two changes while preserving a comment or string containing that name. Keep all outcomes and report successes, calls and tokens without further selection on this set.
