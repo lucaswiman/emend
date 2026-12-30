@@ -28,7 +28,8 @@ from the old roles in order. Check units and a boundary example. Preserve argume
 verbatim and parenthesize captures under new operators. If a rewrite fails a check,
 undo it before retrying with a corrected rule on the original calls."""
 FILE_PROMPT = REWRITE_GUIDE + """
-Use read if the source is missing or has changed. For local edits replace unique text.
+Use read if the source is missing or has changed. Prefer edit with unique text for
+small changes. Preserve formatting including whether the file has a final newline.
 Check feedback and correct errors. Report what changed."""
 
 

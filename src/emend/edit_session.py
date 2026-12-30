@@ -132,12 +132,14 @@ def literal_edit(original: bytes, old: str, new: str, *, all_matches: bool,
     count = source.count(old)
     if count == 0:
         raise ValueError("No change. Text not found. Copy the exact text from read, including whitespace.")
-    if count > 1 and not all_matches:
-        raise ValueError(f"No change. Found {count} occurrences. Use a unique fragment or all_matches.")
     # str.count and replace skip overlapping matches. A unique edit must
     # identify one possible start, even for e.g. "aba" in "ababa".
-    if not all_matches and source.find(old) != source.rfind(old):
-        raise ValueError("No change. Found overlapping occurrences. Use a unique fragment or all_matches.")
+    if not all_matches and (count > 1 or source.find(old) != source.rfind(old)):
+        matches = str(count) if count > 1 else "overlapping"
+        raise ValueError(
+            f"No change. Found {matches} occurrences. Include surrounding text to select one. "
+            "all_matches replaces literal text even in comments, strings and longer names."
+        )
     # Reject huge expansions before allocating them.
     if max_bytes is not None and len(source.encode()) + count * (len(new.encode()) - len(old.encode())) > max_bytes:
         raise ValueError(f"Edit exceeds the {max_bytes} byte limit.")

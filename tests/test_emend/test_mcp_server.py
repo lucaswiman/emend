@@ -1249,6 +1249,29 @@ def test_literal_edits_need_a_unique_start_even_when_matches_overlap(tmp_path, m
     assert target.read_text() == 'message = "xba"\n'
 
 
+def test_ambiguous_edit_explains_scope_before_overwriting_unrelated_text(tmp_path, monkeypatch):
+    from emend.mcp.file import file_server
+    from emend.pi import FILE_PROMPT
+
+    monkeypatch.chdir(tmp_path)
+    source = "SELECT part(x), part(y), 'part' FROM parts; -- part(z)\n"
+    target = tmp_path / "sample.sql"
+    target.write_text(source)
+    project = _agent_tools()
+    focused = file_server(target, lambda: "checked")
+    tools = {t.name: t.fn for t in focused._tool_manager.list_tools()}
+    with pytest.raises(ToolError) as err:
+        project["edit"](target.name, "part", "piece", apply=True)
+    message = tools["edit"]("part", "piece")
+    assert str(err.value) == message
+    for term in ("5 occurrences", "all_matches", "comments", "strings", "longer names"):
+        assert term in message
+    assert target.read_text() == project["read"](target.name) == source
+    assert "final newline" in FILE_PROMPT
+    project["rewrite"](target.name, "part", "piece", apply=True)
+    assert target.read_text() == source.replace("part", "piece", 2)
+
+
 @pytest.mark.parametrize("before,old,new", [
     (b"a = 1\rb = 2\n", "a = 1", "a = 1\n\n"),
     (b"a = 1\rskip = 0\n\nb = 2\n", "skip = 0\n", ""),

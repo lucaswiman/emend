@@ -177,13 +177,13 @@ def check(path: Nonempty = ".", rule: str = "") -> str:
 
 
 def rewrite(path: Nonempty, pattern: Nonempty, replacement: str, apply: StrictBool = False) -> str:
-    """Preview all structural replacements, e.g. old($A, $B) to new($B, $A). Set apply to write."""
+    """Preview structural replacements. Use bare names for identifiers or old($A, $B) to new($B, $A) for calls. Set apply to write."""
     return replace(pattern, replacement, path, apply=apply, include_diff=not apply)
 
 
 def edit(path: Nonempty, old: Nonempty, new: str, all_matches: StrictBool = False,
          apply: StrictBool = False) -> str:
-    """Replace exact text from read. Require one occurrence unless all_matches. Preview unless apply."""
+    """Preview exact text from read. Use unique text or all_matches including comments and strings. Set apply to write."""
     file = source_file(path)
     before = file.read_bytes()
     source, count = literal_edit(before, old, new, all_matches=all_matches)
