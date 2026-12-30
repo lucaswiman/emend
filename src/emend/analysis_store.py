@@ -155,7 +155,15 @@ class AnalysisStore:
 
     def __init__(self, project_root: str | Path) -> None:
         self.project_root = find_project_root(project_root)
-        self.cache_dir = self.project_root / ".emend" / "cache"
+        # A sandbox may mount the checkout read-only. Keep all of a store's
+        # databases together and isolate nested projects even in one session.
+        external = os.environ.get("EMEND_ANALYSIS_CACHE_DIR")
+        self._external_cache = bool(external)
+        if external:
+            identity = hashlib.sha256(os.fsencode(self.project_root)).hexdigest()
+            self.cache_dir = Path(external).resolve() / identity
+        else:
+            self.cache_dir = self.project_root / ".emend" / "cache"
         self.db_path = self.cache_dir / "parse.db"
         self.facts_path = self.cache_dir / "facts.db"
         self._connection: sqlite3.Connection | None = None
@@ -663,6 +671,9 @@ class AnalysisStore:
 
     def _shared_artifact_path(self) -> Path:
         """Return the checkout-family cache shared by linked worktrees."""
+        if self._external_cache:
+            self.ensure_cache_directory()
+            return self.cache_dir / "analysis-artifacts.db"
         root = self.project_root
         git_path = next(
             (candidate / ".git" for candidate in (root, *root.parents)

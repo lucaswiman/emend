@@ -5,12 +5,12 @@ from __future__ import annotations
 import io
 import json
 from contextlib import redirect_stdout
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import Field
 
 from emend.component_selector import parse_extended_selector, parse_selector
-from emend.transform import find_pattern, cmd_lookup
+from emend.transform import find_pattern_in_project, cmd_lookup
 from emend import ast_commands
 
 from emend.mcp.dispatch import mcp_app
@@ -184,26 +184,13 @@ def search(
                 files = [str(_shape.path)] if _shape.path else None
         target_paths = files or ["."]
 
-        resolved_files, is_multi_file = resolve_file_scopes(target_paths)
-        all_matches: list[tuple[str, Any]] = []
-        for file_path in resolved_files:
-            file_path_str = str(file_path)
-            try:
-                file_matches = find_pattern(
-                    query,
-                    file_path_str,
-                    scope=where_scope,
-                    inside=where_inside,
-                    not_inside=where_not_inside,
-                    imported_from=imported_from,
-                    scope_local=scope_local,
-                )
-                for match in file_matches:
-                    all_matches.append((file_path_str, match))
-            except (FileNotFoundError, UnicodeDecodeError):
-                if not is_multi_file:
-                    raise
-                continue
+        resolved_files, _ = resolve_file_scopes(target_paths, language=None)
+        results = find_pattern_in_project(
+            query, [str(f) for f in resolved_files], language=None,
+            scope=where_scope, inside=where_inside, not_inside=where_not_inside,
+            imported_from=imported_from, scope_local=scope_local,
+        )
+        all_matches = [(r.file_path, r.match) for r in results]
 
         if count_output:
             return str(len(all_matches))
@@ -240,6 +227,8 @@ def search(
             if m:
                 file_or_pattern = m.group(1)
     elif query:
+        if not files:
+            file_or_pattern = "."
         if name is None:
             name = query
 

@@ -15,7 +15,7 @@ from emend.mcp.dispatch import mcp_app
 @mcp_app.tool()
 def check(
     paths: Annotated[list[str] | None, Field(description="File or directory scope(s) to check.")] = None,
-    config: Annotated[str | None, Field(description="Rules config path. Defaults to .emend/rules.yaml with legacy fallback.")] = None,
+    config: Annotated[str | None, Field(description="Rules config path. Defaults to .emend/rules.yaml.")] = None,
     rule: Annotated[str | None, Field(description="Run only one named rule.")] = None,
     kind: Annotated[str | None, Field(description="Restrict to one rule kind: match, flow, deadcode, type.")] = None,
     mode: Annotated[str | None, Field(description="Engine mode: 'lint' (pattern/flow/deadcode), 'policy' (structural/type/datalog/custom/sequence), or None for all.")] = None,

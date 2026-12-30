@@ -22,6 +22,26 @@ from emend.type_oracle import (
 )
 
 
+def test_external_analysis_cache_separates_projects_and_covers_artifacts(tmp_path, monkeypatch):
+    cache = tmp_path / "scratch"
+    monkeypatch.setenv("EMEND_ANALYSIS_CACHE_DIR", str(cache))
+    databases = set()
+    for name in ("left", "right"):
+        project = tmp_path / name
+        project.mkdir()
+        (project / "pyproject.toml").touch()
+        (project / "client.py").write_text(f"def {name}(): pass\n")
+        store = AnalysisStore.open(project)
+        assert store.cache_dir.is_relative_to(cache)
+        assert store.artifact_path.parent == store.cache_dir
+        assert store.db_path.parent == store.facts_path.parent == store.cache_dir
+        assert name in _names(store.query_facts().symbols())
+        assert store.facts_path.is_file()
+        assert not (project / ".emend").exists()
+        databases.add(store.facts_path)
+    assert len(databases) == 2
+
+
 def _symbol_paths(db_path: Path, name: str) -> set[str]:
     with sqlite3.connect(db_path) as conn:
         return {

@@ -16,13 +16,12 @@ import time
 
 
 DEFAULT_MODEL = "gpt-6-luna"
-DEFAULT_PROMPT = """Work through emend. Read source with search(mode="symbol",
-query="file.py::name", output="code"). Bare names only locate symbols.
-Check scope. Use transform(operation="replace", path=..., pattern=..., replacement=...)
-for expressions. For edit use a component like file.py::name[body] and only its
-contents. Preview, then repeat with apply=true if authorized. A dry run changes
-nothing. On an error correct the arguments and retry. Report what you verified."""
-DEFAULT_TOOLS = "search,references,transform,check"
+DEFAULT_PROMPT = """Locate a name with search. Use the full file.py::name from the result
+for search, references and rename. Use rewrite for repeated expressions or edit for
+a component like file.py::name[body]. Limit path to the requested scope. Preview,
+then repeat with apply=true if authorized. Report what you verified."""
+CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope before editing.
+Preview changes and apply only if authorized. Report what you verified."""
 FILE_PROMPT = """Read the file first. For repeated calls, try rewrite with a suggested pattern.
 Use parentheses around captured expressions in arithmetic. For local edits, replace
 unique literal text. Check feedback and correct errors. Report what you changed."""
@@ -47,7 +46,7 @@ def runtime() -> tuple[Path, list[Path]]:
     ]))
 
 
-def command(project: Path, tools: list[str], flags: list[str], *, apply: bool) -> list[str]:
+def command(project: Path, tools: list[str] | None, flags: list[str], *, apply: bool) -> list[str]:
     python, packages = runtime()
     project = project.resolve(strict=True)
     if not project.is_dir():
@@ -63,11 +62,14 @@ def command(project: Path, tools: list[str], flags: list[str], *, apply: bool) -
             args.extend(["--ro", str(path)])
     # Start isolated, then add only known package roots. Editable installations
     # and uv symlinks are both common and aren't resolved by pi-sandbox itself.
+    # pi-sandbox gives each run a private /tmp, including on read-only projects.
     bootstrap = (
-        "import sys; sys.path[:0] = " + repr(list(map(str, packages))) +
+        "import os, sys, tempfile; sys.path[:0] = " + repr(list(map(str, packages))) +
+        "; os.environ['EMEND_ANALYSIS_CACHE_DIR'] = tempfile.mkdtemp(prefix='emend-')" +
         "; from emend.cli import main; main()"
     )
-    server = [str(python), "-I", "-B", "-c", bootstrap, "tool", "mcp", "--tools", ",".join(tools)]
+    selection = ["--profile", "agent"] if tools is None else ["--tools", ",".join(tools)]
+    server = [str(python), "-I", "-B", "-c", bootstrap, "tool", "mcp", *selection]
     return [*args, "--mcp", "emend=" + shlex.join(server), "--", *flags]
 
 
@@ -86,8 +88,8 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
     """
     started = time.monotonic()
     calls = {}
-    row = dict(status="error", text="", session="", input=0, cache_read=0, output=0,
-               turns=0, calls=[], estimated_usd=0.0)
+    row: dict = dict(status="error", text="", session="", input=0, cache_read=0, output=0,
+                     turns=0, calls=[], estimated_usd=0.0)
     stop = ""
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
         args, stdout=subprocess.PIPE, stderr=errors, cwd=cwd, start_new_session=True,
@@ -240,7 +242,7 @@ def main():
     group.add_argument("--system-prompt")
     group.add_argument("--system-file", type=Path)
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--tools", help="Comma-separated emend MCP tools (default " + DEFAULT_TOOLS + ")")
+    scope.add_argument("--tools", help="Select standard MCP tools by name instead of the compact agent profile")
     scope.add_argument("--proof", metavar="SELECTOR", help="Focus on file.lean::theorem[proof]")
     scope.add_argument("--file", type=Path, help="Stage a single-file Python, Rust or TypeScript edit")
     parser.add_argument("--attempts", type=int, default=16, help="Proof submissions in --proof mode")
@@ -253,10 +255,10 @@ def main():
     if importlib.util.find_spec("mcp") is None:
         parser.error("Install emend[mcp] or run make test-mcp and use .venv-mcp/bin/emend-pi")
     from emend.mcp.dispatch import _ALL_TOOLS
-    tools = [name.strip() for name in (args.tools or DEFAULT_TOOLS).split(",")]
+    tools = [name.strip() for name in args.tools.split(",")] if args.tools is not None else None
     if min(args.timeout, args.max_calls, args.max_output, args.attempts) <= 0:
         parser.error("Session limits must be positive")
-    if not set(tools).issubset(_ALL_TOOLS):
+    if tools is not None and not set(tools).issubset(_ALL_TOOLS):
         parser.error(f"Choose tools from {', '.join(sorted(_ALL_TOOLS))}")
     try:
         prompt = args.system_file.read_text() if args.system_file else args.system_prompt
@@ -267,7 +269,8 @@ def main():
         elif args.file:
             result = edit_file(args, task, prompt)
         else:
-            system = (prompt or DEFAULT_PROMPT) + (
+            default = DEFAULT_PROMPT if tools is None else CUSTOM_TOOLS_PROMPT
+            system = (prompt or default) + (
                 "\nApply the requested changes." if args.apply else
                 "\nThe project is read-only. Use dry runs only.")
             flags = agent_args(args.model, args.thinking, system, task)

@@ -11,6 +11,7 @@ from pydantic import Field
 
 from emend.component_selector import parse_extended_selector
 from emend.transform import (
+    find_pattern_in_project,
     replace_pattern,
     rename_symbol,
     move_symbol,
@@ -27,51 +28,56 @@ from emend.mcp.dispatch import mcp_app
 def replace(
     pattern: Annotated[str, Field(description="Pattern to find (e.g. 'print($X)').")],
     replacement: Annotated[str, Field(description="Replacement pattern using same $X captures (e.g. 'logger.info($X)').")],
-    path: Annotated[str, Field(description="Python file, glob, or directory to modify.")],
+    path: Annotated[str, Field(description="File, glob, or single-language directory to modify.")],
     apply: Annotated[bool, Field(description="Write changes to disk. Default is dry-run.")] = False,
     where: Annotated[str | None, Field(description="Scope constraint: 'def test_*', 'not class', 'MyClass.method'.")] = None,
+    *,
+    include_diff: bool = True,
 ) -> str:
-    """Replace pattern matches in Python file(s).
+    """Replace pattern matches in one language at a time.
 
     Supports $X metavariables in both pattern and replacement.
     By default shows a diff (dry-run). Set apply=True to write changes.
     """
+    from mcp.server.mcpserver.exceptions import ToolError
     from emend.cli_base import resolve_files, parse_where_clause
+    from emend.edit_session import EditSession
+    from emend.language_registry import detect_language
 
     where_params = parse_where_clause([where] if where else [])
     scope = where_params.get("scope")
     inside = where_params.get("inside")
     not_inside = where_params.get("not_inside")
 
-    files, is_multi_file = resolve_files(path)
-    all_diffs: list[str] = []
-    total_count = 0
-    for file_path in files:
-        file_path_str = str(file_path)
-        try:
-            diff, cnt = replace_pattern(
-                pattern,
-                replacement,
-                file_path_str,
-                scope=scope,
-                apply=apply,
-                inside=inside,
-                not_inside=not_inside,
-            )
-            if diff:
-                all_diffs.append(diff)
-            total_count += cnt
-        except FileNotFoundError:
-            if not is_multi_file:
-                raise
-            continue
+    files, is_multi_file = resolve_files(path, language=None)
+    if is_multi_file and len({detect_language(f) for f in files}) > 1:
+        raise ToolError("Mixed languages. Set path to one file or a single-language glob like src/**/*.ts.")
 
-    result = "".join(all_diffs)
-    if total_count > 0:
-        result += f"\n{total_count} replacement(s) {'applied' if apply else 'found (dry-run)'}."
-    else:
-        result = "No matches found."
-    return result
+    paths = [str(f) for f in files]
+    if len(paths) > 1:
+        # Match in a single native batch before allocating per-file edit buffers.
+        candidates = {hit.file_path for hit in find_pattern_in_project(
+            pattern, paths, language=None, scope=scope, inside=inside, not_inside=not_inside,
+        )}
+        paths = [p for p in paths if p in candidates]
+    total_count = 0
+    # Stage every match so the preview and write validate the same set of
+    # files. A bad replacement in a later file must not publish earlier edits.
+    with EditSession() as edits:
+        for file_path in paths:
+            _, count = replace_pattern(
+                pattern, replacement, file_path, scope=scope, apply=True,
+                inside=inside, not_inside=not_inside,
+            )
+            total_count += count
+        diff = edits.publish(apply)
+
+    if not total_count:
+        return "No matches found."
+    if not diff:
+        return "No change."
+    status = f"{total_count} replacement(s) {'applied' if apply else 'found (dry-run)'}."
+    return diff + "\n" + status if include_diff else status
 
 
 def modify(
@@ -180,7 +186,7 @@ def transform(
     at: Annotated[int | None, Field(description="Insert at index (add operation).")] = None,
     pattern: Annotated[str | None, Field(description="Code pattern for replace operation.")] = None,
     replacement: Annotated[str | None, Field(description="Replacement code pattern for replace operation.")] = None,
-    path: Annotated[str | None, Field(description="File path/glob/dir for replace operation.")] = None,
+    path: Annotated[str | None, Field(description="File or single-language glob/directory for replace.")] = None,
     destination: Annotated[str | None, Field(description="Destination for move operation.")] = None,
     to: Annotated[str | None, Field(description="Target name for rename operation.")] = None,
     where: Annotated[str | None, Field(description="Compatibility scope constraint for replace.")] = None,

@@ -22,6 +22,9 @@ def test_isolated_invocation(tmp_path):
     assert cmd[cmd.index("--tools")+1] == "mcp__emend__*"
     assert cmd[-2:] == ["--", "fix this"]
     assert "search,transform" in cmd[cmd.index("--mcp")+1]
+    compact = command(project, None, flags, apply=False)
+    assert "--profile agent" in compact[compact.index("--mcp")+1]
+    assert "EMEND_ANALYSIS_CACHE_DIR" in compact[compact.index("--mcp")+1]
     assert command(project, ["search"], flags, apply=True)[1] == "--rw"
 
 

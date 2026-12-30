@@ -6,30 +6,28 @@ import json
 from typing import Any
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
-mcp_app = MCPServer(
+
+class _ProjectServer(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        # The SDK normally drops extra fields. In the agent profile that could
+        # silently turn a request with an unsupported filter into a broad edit.
+        tool = self._tool_manager.get_tool(name)
+        if tool and tool.parameters.get("additionalProperties") is False:
+            extra = arguments.keys() - tool.parameters["properties"].keys()
+            if extra:
+                raise ToolError(f"Unsupported arguments for {name}: {', '.join(sorted(extra))}")
+        return await super().call_tool(name, arguments, context)
+
+
+mcp_app = _ProjectServer(
     "emend",
-    instructions="""\
-emend is a Python refactoring tool. All write operations default to dry-run
-(showing diffs). Set apply=True to write changes.
-
-Call the grammar_and_cookbook tool for full syntax reference.
-
-## Quick reference
-
-Prefer the discriminated tools:
-- search(mode=code|symbol|summary)
-- transform(operation=replace|edit|add|remove|rename|move)
-- references(mode=refs|callers|callees)
-- analyze(mode=graph|deadcode|impact|semantic_context|trace|duplicates)
-- check(mode=lint|policy)
-- facts_query(fact_type=symbols|calls|references|trace_flows|types|imports)
-- mappings(operation=read|write)
-""",
+    instructions="Use project-relative paths. Refactorings preview changes unless apply=true.",
 )
 
 
-def _compress_schema(obj: object) -> object:
+def _compress_schema(obj: object) -> Any:
     """Recursively compress a JSON-Schema dict."""
     if isinstance(obj, list):
         return [_compress_schema(item) for item in obj]
@@ -73,34 +71,42 @@ PROFILES: dict[str, set[str]] = {
 }
 
 _ALL_TOOLS: dict[str, Any] = {}
+_AGENT_TOOLS: dict[str, Any] = {}
 
 
 def _snapshot_all_tools() -> None:
     """Capture all registered tools after all buckets have been imported."""
+    from emend.mcp.agent import project_tools
+
     _ALL_TOOLS.clear()
     _ALL_TOOLS.update({t.name: t for t in mcp_app._tool_manager.list_tools()})
+    _AGENT_TOOLS.clear()
+    for tool in project_tools():
+        tool.parameters = _compress_schema(tool.parameters)
+        tool.parameters["additionalProperties"] = False
+        _AGENT_TOOLS[tool.name] = tool
+    PROFILES["agent"] = set(_AGENT_TOOLS)
 
 
 def _restore_all_tools() -> None:
-    mcp_app._tool_manager._tools.clear()
-    mcp_app._tool_manager._tools.update(_ALL_TOOLS)
+    configure_profile("full")
 
 
 def _resolve_profile_tools(
     profile: str | None = None,
     tools: list[str] | None = None,
-) -> set[str] | None:
-    if tools is not None:
-        return set(tools)
-    if profile == "full":
-        return None
+) -> dict[str, Any]:
     if profile is None:
-        return set(_CORE_TOOLS)
-    keep = PROFILES.get(profile)
-    if keep is None:
+        profile = "core"
+    if profile != "full" and profile not in PROFILES:
         valid = ", ".join(sorted(PROFILES.keys()) + ["full"])
         raise ValueError(f"Unknown profile {profile!r}. Available: {valid}")
-    return set(keep)
+    registry = _AGENT_TOOLS if profile == "agent" else _ALL_TOOLS
+    keep = set(tools) if tools is not None else PROFILES.get(profile, set(registry))
+    if not keep or not keep <= registry.keys():
+        invalid = ", ".join(sorted(keep - registry.keys())) or "(empty)"
+        raise ValueError(f"Unknown MCP tool selection {invalid}. Available: {', '.join(registry)}")
+    return {name: tool for name, tool in registry.items() if name in keep}
 
 
 def dump_schema(
@@ -109,15 +115,13 @@ def dump_schema(
 ) -> str:
     """Return the MCP tool schema as a JSON string."""
     selected = _resolve_profile_tools(profile=profile, tools=tools)
-    all_tools = mcp_app._tool_manager.list_tools()
     result = [
         {
             "name": t.name,
             "description": t.description or "",
             "inputSchema": _compress_schema(t.parameters),
         }
-        for t in all_tools
-        if selected is None or t.name in selected
+        for t in selected.values()
     ]
     return json.dumps({"tools": result}, indent=2)
 
@@ -127,16 +131,8 @@ def configure_profile(
     tools: list[str] | None = None,
 ) -> None:
     """Prune the tool registry to match *profile* or an explicit *tools* list."""
-    _restore_all_tools()
-
-    keep = _resolve_profile_tools(profile=profile, tools=tools)
-    if keep is None:
-        return
-
-    all_tools = mcp_app._tool_manager.list_tools()
-    for t in all_tools:
-        if t.name not in keep:
-            mcp_app._tool_manager._tools.pop(t.name, None)
+    selected = _resolve_profile_tools(profile=profile, tools=tools)
+    mcp_app._tool_manager._tools = selected
 
 
 def run_server(

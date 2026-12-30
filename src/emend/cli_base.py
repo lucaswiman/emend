@@ -126,7 +126,7 @@ def resolve_files(path: str, language: str | None = "python") -> tuple[list[Path
 
 def resolve_file_scopes(
     paths: list[str] | tuple[str, ...] | None,
-    language: str = "python",
+    language: str | None = "python",
 ) -> tuple[list[Path], bool]:
     """Resolve multiple file/path arguments into a deduplicated file list."""
     raw_paths = list(paths or [])
