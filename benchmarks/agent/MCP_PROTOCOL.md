@@ -168,3 +168,14 @@ At `fd68ba1` the off selective count improved to 35. Two whole-file submissions 
 At `919bf12` all selective edits passed but a basic Datalog edit renamed a declaration as well as the requested facts. A final prompt check clarifies that a bare name includes declarations and asks the policy to check the reported count. Apply the original criteria against `3b1552f`. Retain the original guidance if this last candidate fails. The search corrections are independent of prompt selection.
 
 For a separate search check, run `--suite discovery --thinking off` once on `3b1552f` and once on the selected release. Each of the 19 prompts omits the filename. The project has no local declaration of the target name. Each task asks for two changes while preserving a comment or string containing that name. Keep all outcomes and report successes, calls and tokens without further selection on this set.
+
+The discovery controller came after the first snapshot. Use the current controller with the selected checkout's Python, tools and prompts. For example, from the repository root after building the snapshots above, run
+
+```bash
+controller="$PWD/benchmarks/mcp_examples.py"
+(
+    cd "$base/3b1552f"
+    PYTHONPATH="$PWD" .venv-rl/bin/python "$controller" "$base/discovery-3b1552f.jsonl" \
+        --run --suite discovery --thinking off
+)
+```

@@ -108,8 +108,12 @@ The `selective` cases add nested expressions, comments, strings and similar name
 | `3b1552f` | Off | 38/38 | 76 | 93,289 | 34/38 | 78 | 97,823 |
 | `fd68ba1` | Low | 35/38 | 75 | 99,918 | 33/38 | 65 | 90,186 |
 | `fd68ba1` | Off | 36/38 | 76 | 102,342 | 35/38 | 70 | 97,068 |
+| `919bf12` | Low | 37/38 | 69 | 92,596 | 38/38 | 68 | 94,729 |
+| `919bf12` | Off | 37/38 | 75 | 99,476 | 38/38 | 63 | 88,498 |
 
 At `3b1552f` all five missed edits involved a Jinja comment or a SQL string. A single structural rewrite can solve each of the selective tasks. We tried shared instructions on bare names, captures and exact text. They worked in all 76 project sessions. We rejected this version because of the focused editor. Ten of its thirteen missed edits were whole-file writes that dropped the final newline. The other three changed the wrong occurrences.
+
+At `919bf12` we directed the single-file agent to begin with a local change, gave an example of a bare name and reminded it about the final newline. All 76 selective edits succeeded. In both basic runs, one Datalog edit matched the declaration as well as the two requested facts. That failed the basic-edit requirement at each setting. The project tools also gained a fallback from a bare name to structural uses when no declaration is in scope.
 
 ## Multi-file and proof probes
 
