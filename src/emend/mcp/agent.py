@@ -13,7 +13,7 @@ from emend.edit_session import _generate_diff, encode_like, literal_edit, publis
 from emend.language_registry import is_source_file
 from emend.mcp.analyze import reference_rows
 from emend.mcp.checks import collect_checks
-from emend.mcp.dispatch import EmendServer
+from emend.mcp.dispatch import EmendServer, source_files
 from emend.mcp.edit import modify, replace
 from emend.mcp.find import code_matches, display_path, search as find
 from emend.transform import get_symbol_source, rename_symbol
@@ -57,11 +57,22 @@ def read(path: Nonempty, offset: Annotated[StrictInt, Field(ge=0)] = 0) -> str:
 
 
 def _check_scope(target, path):
-    if path == ".":
+    if path == "." or target == path:
         return
     file, scope = Path(target).resolve(), Path(path).resolve()
-    if file != scope and not (scope.is_dir() and file.is_relative_to(scope)):
-        raise ToolError(f"Query selects {target!r} outside path {path!r}. Give the path once.")
+    if file == scope or (scope.is_dir() and file.is_relative_to(scope)):
+        return
+    if "*" in path or "?" in path:
+        allowed = {p.resolve() for p in source_files([path])}
+        if all(f.resolve() in allowed for f in source_files([target])):
+            return
+    raise ToolError(f"Query selects {target!r} outside path {path!r}. Give the path once.")
+
+
+def _lookup_scope(target, path="."):
+    _check_scope(target, path)
+    if not Path(target).is_dir():
+        source_files([target])
 
 
 def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] = "auto",
@@ -69,27 +80,33 @@ def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] =
     """Find a name, inspect file.py::name, outline a path or match old($X). Use mode=code for literal code."""
     from emend.cli_base import detect_query_shape
 
-    if mode == "auto" and Path(query).exists():
+    if mode == "auto" and (Path(query).exists() or is_source_file(query) and "::" not in query):
         mode = "summary"
     if mode == "summary":
-        _check_scope(query, path)
+        _lookup_scope(query, path)
         return find(mode="summary", query=query).strip() or "No matches."
 
-    if mode != "code":
-        shape = detect_query_shape(query, path if is_source_file(path) else None)
-        if mode == "auto" and shape.is_pattern_mode:
-            if shape.query != query and is_source_file(query.partition("::")[0]):
-                target, _, query = query.partition("::")
-                _check_scope(target, path)
-                path = target
-        elif shape.has_selector or shape.is_line_selector:
-            _check_scope(parse_extended_selector(query).file_path, path)
+    if mode != "code" and query.startswith("::"):
+        query = query[2:]
+        if not query:
+            raise ToolError("Give a name or a pattern after ::.")
+    shape = detect_query_shape(query, path if is_source_file(path) else None)
+    if mode == "symbol" and shape.is_pattern_mode:
+        raise ToolError("Use mode=code for a pattern or give one symbol name.")
+    if mode == "code" or (mode == "auto" and shape.is_pattern_mode):
+        target, sep, expr = query.partition("::")
+        if sep and (is_source_file(target) or Path(target).is_file()):
+            _check_scope(target, path)
+            path, query = target, expr
+    else:
+        if shape.has_selector or shape.is_line_selector:
+            _lookup_scope(parse_extended_selector(query).file_path, path)
             return find(mode="symbol", query=query).rstrip("\n") or "No matches."
-        else:
-            selectors = find(mode="symbol", query=query, files=[path], output="selector")
-            return "\n".join(map(display_path, selectors.splitlines())) or "No matches."
+        _lookup_scope(path)
+        selectors = find(mode="symbol", query=query, files=[path], output="selector")
+        return "\n".join(map(display_path, selectors.splitlines())) or "No matches."
 
-    rows = code_matches(query, [path])
+    rows = code_matches(query, [path], strict=True)
     return "\n".join(f"{display_path(hit.file_path)}:{hit.match.line} "
                      f"{hit.match.matched_text or hit.match.node_text or ''}" for hit in rows) or "No matches."
 
@@ -101,6 +118,7 @@ def _require_symbol(selector: str, *, component=False):
             or parsed.type_filter or parsed.line_start is not None):
         example = "file.py::name[body]" if component else "file.py::name"
         raise ToolError(f"Give one exact selector such as {example}.")
+    _source(parsed.file_path)
     if not component:
         get_symbol_source(parsed)
     return parsed

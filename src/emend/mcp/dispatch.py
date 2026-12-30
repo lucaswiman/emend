@@ -10,6 +10,17 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 
+def source_files(paths, *, language=None, strict=True):
+    """Resolve supported paths consistently across project actions."""
+    from emend.cli_base import resolve_file_scopes
+    from emend.language_registry import is_source_file
+
+    files, _ = resolve_file_scopes(paths or ["."], language=language)
+    if strict and (not files or any(not f.is_file() or not is_source_file(f) for f in files)):
+        raise ToolError("Choose an existing source file or a scope containing supported source files.")
+    return files
+
+
 class EmendServer(MCPServer):
     def action(self, *, read_only: bool = False):
         """Register a text-only action with a closed argument schema."""

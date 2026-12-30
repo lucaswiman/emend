@@ -9,7 +9,7 @@ from typing import Annotated
 
 from pydantic import Field
 
-from emend.mcp.dispatch import mcp_app
+from emend.mcp.dispatch import mcp_app, source_files
 
 
 def collect_checks(paths, *, config=None, rule=None, kind=None, mode=None, fix=False,
@@ -17,14 +17,9 @@ def collect_checks(paths, *, config=None, rule=None, kind=None, mode=None, fix=F
     """Resolve the source scope once and return typed violations to both frontends."""
     from emend.checks import run_checks
     from emend.checks.rules_config import DEFAULT_RULES_PATH
-    from emend.cli_base import resolve_file_scopes
-    from emend.language_registry import is_source_file
     from emend.project_config import find_project_root
 
-    paths = paths or ["."]
-    resolved, _ = resolve_file_scopes(paths, language=language)
-    if strict and (not resolved or any(not f.is_file() or not is_source_file(f) for f in resolved)):
-        raise ValueError("Choose an existing source file or a scope containing supported source files.")
+    resolved = source_files(paths, language=language, strict=strict)
     # Rule globs are relative to the checkout, independent of how narrowly
     # this invocation selects files within it.
     base = os.path.commonpath([f.resolve().parent for f in resolved]) if resolved else Path.cwd()

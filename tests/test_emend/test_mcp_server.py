@@ -233,9 +233,18 @@ def test_project_agent_does_not_claim_to_have_checked_an_empty_scope(tmp_path, m
     (tmp_path / ".emend/rules.yaml").write_text(
         "rules:\n  old-api:\n    find: old($X)\n    message: Upgrade old calls\n")
     (tmp_path / "client.py").write_text("def greet(x):\n    return x\n")
-    for path in ("missing.py", "*.rs"):
+    (tmp_path / "data.txt").write_text("old(1)\n")
+    for path in ("missing.py", "*.rs", "data.txt"):
         with pytest.raises(ToolError, match="source"):
             tools["check"](path)
+        with pytest.raises(ToolError, match="source"):
+            tools["search"]("old($X)", path=path)
+        with pytest.raises(ToolError, match="source"):
+            tools["rewrite"](path, "old($X)", "new_api($X)", apply=True)
+    for query in ("data.txt", "data.txt::old", "data.txt::old($X)"):
+        with pytest.raises(ToolError, match="source"):
+            tools["search"](query)
+    assert (tmp_path / "data.txt").read_text() == "old(1)\n"
     with pytest.raises(ToolError, match="old-api"):
         tools["check"]("client.py", "old_api")
     assert tools["check"]("client.py", "old-api") == "No violations."
@@ -1339,6 +1348,18 @@ def test_agent_search_returns_usable_relative_paths_and_infers_structural_patter
     assert 'old("hi")' in search("old($X)")
     assert "b.py" not in search("old($X)", path="lib")
     assert "b.py" not in search("lib/a.py::old($X)")
+    assert search("::old") == symbol
+    assert search("::old($X)") == search("old($X)")
+    for mode in ("auto", "code"):
+        assert search("lib/a.py::old($X)", mode=mode) == search("old($X)", path="lib/a.py")
+        assert search("lib/*.py::old($X)", mode=mode) == search("old($X)", path="lib/*.py")
+        with pytest.raises(ToolError, match="outside"):
+            search("lib/a.py::old($X)", mode=mode, path="b.py")
+    assert "return x" in search("lib/a.py::old", path="lib/*.py")
+    with pytest.raises(ToolError, match="outside"):
+        search("b.py::old", path="lib/*.py")
+    (tmp_path / "use.rs").write_text("fn f() { crate::old(1); old(2); }\n")
+    assert search("crate::old($X)", path="use.rs").endswith("crate::old(1)")
     assert "old" in search("lib/a.py")
     assert "return x" in search("lib/a.py::old", path="lib")
     assert "return x" in search("lib/a.py:2")

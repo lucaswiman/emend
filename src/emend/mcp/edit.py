@@ -22,7 +22,7 @@ from emend.transform import (
 )
 from emend import ast_commands
 
-from emend.mcp.dispatch import mcp_app
+from emend.mcp.dispatch import mcp_app, source_files
 
 
 def replace(
@@ -40,7 +40,7 @@ def replace(
     By default shows a diff (dry-run). Set apply=True to write changes.
     """
     from mcp.server.mcpserver.exceptions import ToolError
-    from emend.cli_base import resolve_files, parse_where_clause
+    from emend.cli_base import parse_where_clause
     from emend.edit_session import EditSession
     from emend.language_registry import detect_language
 
@@ -51,8 +51,8 @@ def replace(
     inside = where_params.get("inside")
     not_inside = where_params.get("not_inside")
 
-    files, is_multi_file = resolve_files(path, language=None)
-    if is_multi_file and len({detect_language(f) for f in files}) > 1:
+    files = source_files([path])
+    if len({detect_language(f) for f in files}) > 1:
         raise ToolError("Mixed languages. Set path to one file or a single-language glob like src/**/*.ts.")
 
     paths = [str(f) for f in files]

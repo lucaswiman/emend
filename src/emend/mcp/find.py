@@ -14,7 +14,7 @@ from emend.component_selector import parse_extended_selector, parse_selector
 from emend.transform import find_pattern_in_project, cmd_lookup
 from emend import ast_commands
 
-from emend.mcp.dispatch import mcp_app
+from emend.mcp.dispatch import mcp_app, source_files
 
 
 def display_path(path) -> str:
@@ -22,10 +22,8 @@ def display_path(path) -> str:
     return str(path).removeprefix(os.path.join(os.getcwd(), ""))
 
 
-def code_matches(query, paths, **filters):
-    from emend.cli_base import resolve_file_scopes
-
-    files, _ = resolve_file_scopes(paths or ["."], language=None)
+def code_matches(query, paths, *, strict=False, **filters):
+    files = source_files(paths, strict=strict)
     return find_pattern_in_project(query, [str(f) for f in files], language=None, **filters)
 
 

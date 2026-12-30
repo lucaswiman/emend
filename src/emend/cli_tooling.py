@@ -304,7 +304,7 @@ def mcp_cmd(
         core (default) and refactor include search, transform, references,
         analyze, check, facts_query and grammar_and_cookbook.
         expert and full also include mappings.
-        agent offers compact search, references, check, rewrite, edit and rename.
+        agent offers read, search, references, check, edit, rewrite, set_component and rename.
 
     Examples:
         emend mcp
