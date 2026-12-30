@@ -2,6 +2,65 @@
 
 See the [comparison protocol](MCP_PROTOCOL.md) for the frozen revisions, reasoning levels, sampling, budgets, checks and commands. The [original gym study](RESULTS.md) covers the individual topology curricula and deterministic controls.
 
+## Choosing a configuration
+
+Start with [`emend-pi --thinking low`](README.md#one-agent-with-pi). For an RL episode, use the [focused tools](README.md#first-episode) for the task. Three comparisons answer different questions.
+
+* **Does specialized help improve verification?** At low, enabling goal-directed Lean retrieval, broader import search, structural editing and repeated-call hints saved 50.87% of tokens and verified 29 more tasks than the raw tools. The raw side still had compiler feedback, literal editing and checks. This measures the value of those additions. A shell-only agent was outside the comparison.
+* **Is the revised harness cheaper than the previous one?** At low, two full comparisons saved 24.14% and 33.49%. The first gained two solves. The replication with automatic proof stopping lost eight. The savings extended beyond the exercises designed around these tools. We have no guarantee of equal accuracy.
+* **Can Luna run with reasoning off?** Yes. With the same tools on both sides, off verified six more tasks but used 13.65% more tokens. Both estimates are uncertain. A lower reasoning level alone is a poor proxy for total context use.
+
+For a new project, check the [results by language](#results-by-language). For experiments on hard mathematics, report the [original Topology by Example tests](#low-reasoning) separately. Constructed routes and transfers account for 86% of the token saving in the low specialized-tools comparison. A deterministic planner can already solve all the test routes and transfers.
+
+## Eight complete comparisons
+
+Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The last five use the earlier assisted harness at low as the baseline.
+
+| Study | Comparison | Verified | Solve change in points (95% interval) | Total tokens saved (95% interval) |
+|---|---|---:|---:|---:|
+| [`release-control`](results/mcp/release-control.jsonl.gz) | Add specialized help · low | 786 → 815 | 3.39 (1.80 to 5.78) | 50.87% (37.16% to 63.10%) |
+| [`control-off`](results/mcp/control-off.jsonl.gz) | Add specialized help · off | 795 → 813 | 2.11 (0.89 to 3.82) | 44.13% (30.47% to 56.79%) |
+| [`release-effort`](results/mcp/release-effort.jsonl.gz) | Same tools · low → off | 807 → 813 | 0.70 (−0.33 to 1.72) | −13.65% (−37.77% to 2.42%) |
+| [`final-low`](results/mcp/final-low.jsonl.gz) | Repeat with proof stop · low | 823 → 815 | −0.94 (−1.85 to 0.00) | 33.49% (24.62% to 41.23%) |
+| [`final-off`](results/mcp/final-off.jsonl.gz) | Repeat with proof stop · low → off | 822 → 808 | −1.64 (−3.73 to −0.21) | 10.50% (−8.87% to 25.17%) |
+| [`direct-low`](results/mcp/direct-low.jsonl.gz) | Revise prompts and tools · low | 815 → 817 | 0.23 (−0.96 to 1.52) | 24.14% (13.17% to 34.04%) |
+| [`direct-off`](results/mcp/direct-off.jsonl.gz) | Revise prompts and tools · low → off | 816 → 815 | −0.12 (−1.64 to 1.07) | 18.25% (5.22% to 29.41%) |
+| [`low`](results/mcp/low.jsonl.gz) | Prune tools, fixed prompts · low | 820 → 817 | −0.35 (−1.38 to 0.62) | 12.27% (−3.78% to 26.19%) |
+
+The intervals use 10,000 paired bootstrap draws of the 149 task families. Translations of a task stay together. Some families are large, including a single family of 120 workbook proofs. The intervals describe sensitivity to task mix. They do not measure model drift, establish equivalence, or adjust for multiple comparisons. We reused a known curriculum across iterations, so these are replications on familiar tasks. Luna is a proxy for a smaller model. A new policy needs its own evaluation.
+
+### Time to a verified proof
+
+Counting only four calls would change the conclusion about the size of the effect. In `release-control`, the assisted agent led by 89 proofs after four calls and by 21 at the end. The raw agent verified 111 additional proofs after call four. Even with specialized tools, 43 more successes came later.
+
+| Study | By call 4 | By call 8 | By call 16 | Full budget | After call 4 |
+|---|---:|---:|---:|---:|---:|
+| `release-control` | 155 → 244 | 209 → 268 | 243 → 285 | 266 → 287 | 111 → 43 |
+| `control-off` | 150 → 238 | 210 → 269 | 255 → 285 | 275 → 291 | 125 → 53 |
+| `release-effort` | 230 → 236 | 263 → 263 | 279 → 284 | 284 → 291 | 54 → 55 |
+| `final-low` | 243 → 243 | 269 → 273 | 286 → 286 | 292 → 288 | 49 → 45 |
+| `final-off` | 237 → 237 | 268 → 261 | 287 → 283 | 291 → 287 | 54 → 50 |
+| `direct-low` | 238 → 243 | 262 → 267 | 282 → 284 | 286 → 290 | 48 → 47 |
+| `direct-off` | 244 → 248 | 272 → 272 | 282 → 287 | 287 → 291 | 43 → 43 |
+| `low` | 235 → 241 | 269 → 264 | 288 → 280 | 292 → 288 | 57 → 47 |
+
+Each cell is before → after out of 321 Lean tasks. Every search, failed tool call and proof proposal counts. These are [checkpoints in the observed sessions](MCP_PROTOCOL.md#interpreting-tool-activity). We did not ask the model to optimize for a four-call budget.
+
+### Sensitivity to retries
+
+Each infrastructure error superseded the entire pair. Normal failures and budget stops stayed in the study. The [sensitivity check](MCP_PROTOCOL.md#interpreting-tool-activity) counts each task's first attempt, giving no credit on an interrupted side. The two rightmost columns charge all recorded attempts. An interrupted response can have incomplete usage.
+
+| Study | Pairs superseded | Tasks retried | Verified on first attempt | Tokens in superseded pairs | All recorded tokens | Saved |
+|---|---:|---:|---:|---:|---:|---:|
+| release-control | 1 | 1 | 787 → 815 | 60,213 | 10,607,303 → 5,257,466 | 50.44% |
+| control-off | 7 | 5 | 795 → 812 | 1,319,514 | 13,774,432 → 7,930,123 | 42.43% |
+| release-effort | 3 | 3 | 806 → 813 | 594,563 | 6,358,169 → 6,999,628 | −10.09% |
+| final-low | 5 | 5 | 823 → 814 | 720,643 | 7,766,285 → 5,361,868 | 30.96% |
+| final-off | 3 | 3 | 821 → 808 | 418,502 | 8,389,119 → 7,215,082 | 13.99% |
+| direct-low | 1 | 1 | 815 → 816 | 147,820 | 8,078,811 → 6,231,432 | 22.87% |
+| direct-off | 4 | 3 | 814 → 815 | 450,577 | 8,556,865 → 6,933,741 | 18.97% |
+| low | 2 | 2 | 820 → 817 | 455,013 | 8,683,432 → 7,399,885 | 14.78% |
+
 ## Replication with the proof stop hook
 
 These comparisons use a fresh baseline on `3211595` and the revised harness on `3b1552f`. The latter stops Pi when the verifier accepts the proof or rejects the last proposal. File tasks still allow further edits. Only project search changed between these gym runs and the selected `0905cb3` runtime. The two replication runs reuse the curriculum, with independent sessions for each arm of each run.
