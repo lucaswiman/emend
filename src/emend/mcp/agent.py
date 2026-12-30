@@ -9,7 +9,7 @@ from pydantic import Field, StrictBool
 
 from emend.component_selector import parse_extended_selector
 from emend.edit_session import _generate_diff, encode_like, literal_edit, normalize_newlines, publish_verified_source
-from emend.file_context import PAGE_SIZE, read_page, syntax_issue
+from emend.file_context import PAGE_SIZE, mixed_match_note, read_page, syntax_issue
 from emend.language_registry import is_source_file
 from emend.mcp.analyze import reference_rows
 from emend.mcp.checks import CheckScope
@@ -209,10 +209,12 @@ def edit(path: Nonempty, old: Nonempty, new: str, all_matches: StrictBool = Fals
         return "No change."
     if issue := syntax_issue(file, source):
         raise ToolError(f"Edit would produce invalid syntax near {issue}. No change.")
+    note = mixed_match_note(file, before, old, count)
     if not apply:
-        return preview(_generate_diff(path, before.decode(), after.decode()))
+        diff = _generate_diff(path, before.decode(), after.decode())
+        return preview(f"{note}\n{diff}" if note else diff)
     publish_verified_source(file, before, after)
-    return f"{count} replacement(s) applied."
+    return f"{count} replacement(s) applied. {note}".rstrip()
 
 
 def set_component(selector: Nonempty, value: str, apply: StrictBool = False) -> str:

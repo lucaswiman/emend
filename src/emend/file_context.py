@@ -17,6 +17,21 @@ def syntax_issue(path: Path, source: str) -> str | None:
     return None
 
 
+def mixed_match_note(path: Path, original: bytes, old: str, count: int) -> str:
+    """Distinguish broad text edits that also reached comments or literals."""
+    if count < 2:
+        return ""
+    from emend.edit_session import normalize_newlines
+    from emend.emend_core import literal_match_contexts
+
+    comments, literals = literal_match_contexts(
+        normalize_newlines(original.decode()), normalize_newlines(old), grammar_extension(path)
+    )
+    counts = [(comments, "in comments"), (literals, "in literals"), (count - comments - literals, "elsewhere")]
+    parts = [f"{n} {kind}" for n, kind in counts if n]
+    return "Mixed matches (" + ", ".join(parts) + ")." if len(parts) > 1 else ""
+
+
 def read_page(path: Path, offset: int, *, assist=False) -> str:
     """Page by decoded character, using the same newline normalization as edit."""
     if offset < 0 or offset > path.stat().st_size:

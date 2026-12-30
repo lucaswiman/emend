@@ -514,6 +514,7 @@ fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(collect_identifier_positions, m)?)?;
     m.add_function(wrap_pyfunction!(collect_string_literals, m)?)?;
     m.add_function(wrap_pyfunction!(collect_comments, m)?)?;
+    m.add_function(wrap_pyfunction!(pattern::literal_match_contexts, m)?)?;
     m.add_function(wrap_pyfunction!(parse_string_literal, m)?)?;
     m.add_function(wrap_pyfunction!(validate_syntax, m)?)?;
     m.add_function(wrap_pyfunction!(first_syntax_error, m)?)?;

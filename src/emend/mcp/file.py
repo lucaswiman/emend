@@ -7,14 +7,14 @@ from typing import Callable
 from pydantic import StrictBool
 
 from emend.edit_session import EditSession, encode_like, literal_edit, publish_verified_source
-from emend.file_context import read_page
+from emend.file_context import mixed_match_note, read_page, syntax_issue
 from emend.mcp.dispatch import EmendServer, PageOffset
 from emend.transform import replace_pattern
 
 
-def file_server(path: Path, check: Callable[[], str], *, assist=True,
+def file_server(path: Path, check: Callable[[], str] | None = None, *, assist=True,
                 max_bytes: int | None = None, whole_program: bool = False):
-    """Bind a checked editor, or just write for tasks accepting complete programs."""
+    """Use a task checker when provided. Standalone editing reports syntax and mixed matches."""
     app = EmendServer("emend")
     history: list[tuple[bytes, bytes]] = []
 
@@ -27,7 +27,11 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True,
         publish_verified_source(path, before, after)
         if not whole_program:
             history.append((before, after))
-        return f"{details}\n{check()}"
+        if check is not None:
+            return f"{details}\n{check()}"
+        if issue := syntax_issue(path, path.read_text()):
+            return f"{details}\nSyntax error near {issue}. Correct the edit or undo."
+        return f"{details}\nTree-sitter syntax check passed. No tests run."
 
     @app.action()
     def write(source: str) -> str:
@@ -50,7 +54,11 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True,
             source, count = literal_edit(before, old, new, all_matches=all_matches, max_bytes=max_bytes)
         except ValueError as error:
             return str(error)
-        return change(before, source, f"Edited {count} site{'s' if count != 1 else ''}.")
+        details = f"Edited {count} site{'s' if count != 1 else ''}."
+        if check is None and (note := mixed_match_note(path, before, old, count)):
+            action = "use rewrite to match code only" if assist else "edit a unique fragment"
+            details += f" {note} If unintended, undo and {action}."
+        return change(before, source, details)
 
     @app.action()
     def undo() -> str:
@@ -82,13 +90,5 @@ def file_server(path: Path, check: Callable[[], str], *, assist=True,
 
 if __name__ == "__main__":
     import sys
-    from emend.file_context import syntax_issue
 
-    target = Path(sys.argv[1])
-
-    def syntax_check():
-        if issue := syntax_issue(target, target.read_text()):
-            return f"Syntax error near {issue}. Correct the edit or undo."
-        return "Tree-sitter syntax check passed. No tests run."
-
-    file_server(target, syntax_check).run()
+    file_server(Path(sys.argv[1])).run()
