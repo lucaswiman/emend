@@ -8,7 +8,7 @@ import tempfile
 
 from emend import emend_core
 from emend.languages.lean.premises import joint_plan
-from .curriculum import index_for
+from .curriculum import index_for, release, select
 from .isolate import write_sources
 from .public_data import read_rows
 from .run import grade, worker, LONG
@@ -105,9 +105,15 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--book", choices=["Topology", "Routes", "Transfers", "Bridges"], default="Routes")
     source.add_argument("--suite", choices=["checkpoints", "practice", "standalone"])
+    source.add_argument("--challenge", action="store_true", help="Run the separate challenge proofs")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
-    if args.suite:
+    if args.challenge:
+        from .challenge import THEOREMS
+        release("challenge")
+        tasks = select(split="challenge", language="lean")
+        proofs = {r["id"]: r["proof"] for r in map(json.loads, THEOREMS.read_bytes().splitlines())}
+    elif args.suite:
         rows = read_rows("tbe" if args.suite == "checkpoints" else args.suite)
         tasks = [public_lean(r, args.suite) for r in rows]
         proofs = {r["id"]: r["proof"] for r in rows}

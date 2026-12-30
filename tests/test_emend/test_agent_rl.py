@@ -234,6 +234,25 @@ def test_challenge_has_an_independent_lock_and_preserves_every_original_task():
             assert hidden["solution"] not in task.prompt
 
 
+def test_challenge_controls_only_use_the_locked_lean_selection(tmp_path, monkeypatch):
+    import sys
+    from benchmarks.agent import lean_controls
+    from benchmarks.agent.curriculum import index_for, select
+
+    tasks = select(split="challenge", language="lean")
+    out = tmp_path / "controls.jsonl"
+    monkeypatch.setattr(sys, "argv", ["lean_controls", "--challenge", "--out", str(out)])
+
+    def validate(task, index, catalog, reference):
+        assert index == index_for(task)
+        assert task.split == "challenge" and reference.strip()
+        return {"id": task.id}
+
+    monkeypatch.setattr(lean_controls, "validate", validate)
+    lean_controls.main()
+    assert [json.loads(line)["id"] for line in out.read_text().splitlines()] == [t.id for t in tasks]
+
+
 def test_challenge_trace_cannot_be_replayed_as_a_regular_episode(simulated):
     from benchmarks.agent.curriculum import release
     from benchmarks.agent.rl import EmendEnv, replay

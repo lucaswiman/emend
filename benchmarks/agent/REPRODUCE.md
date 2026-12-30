@@ -133,9 +133,16 @@ Git revision and compares every byte. Supply the repository root.
 ```bash
 python -m benchmarks.agent.rl manifest --split challenge
 python -m benchmarks.agent.challenge.verify --tbe "$TBE/.." --jobs 3
+out=$(mktemp -d)
+python -m benchmarks.agent.lean_controls --challenge --jobs 2 --out "$out/controls.jsonl"
+cmp "$out/controls.jsonl" benchmarks/agent/challenge/controls.jsonl
 ```
 
 Each Lean control must pass the component checker and plain Lean axiom audit.
+The `lean_controls` command grades `by exact?` and `by grind` separately on each
+statement, in fresh workers with the same restrictions as an agent submission.
+On the [recorded run](challenge/controls.jsonl) every reference passed. Neither
+tactic alone solved any of the 37 problems.
 Every program must pass with its original SDK, fail unchanged with the new
 SDK and pass after the reference migration. An off-by-one variant has valid
 signatures and call counts and must fail on a numeric result. The controller

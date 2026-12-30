@@ -33,6 +33,7 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `stop-train` | `817af2a` | `e11b48f` | off → off | 999107 | 2 | 4 per Lean training suite |
 | `rewrite-pilot` | `f410a29` | `4b32b26` | low → low | 916773 | 5 | All editing and migration |
 | `proof-pilot` | `f410a29` | `8a76464` | low → low | 916981 | 5 | 24 each from practice and workbook |
+| `feedback-train` | `f410a29` | `f5b81a4` | low → low | 922021 | 5 | All practice and workbook |
 
 The first comparison holds the prompts fixed while pruning the file tools and changing proof feedback. The two direct comparisons include the revised MCP, prompts, starter presentation, and automatic checks. Each control comparison keeps the revision and system prompt fixed. `--before-env raw` removes goal-directed retrieval, expanded imported search, structural rewriting and repeated-call hints. The raw policy retains literal edits, checks and compiler feedback. Input/output tasks present the same `write` action to both sides and serve as a negative control.
 
@@ -67,20 +68,45 @@ Completion takes priority here. Keep the same verification, limits and token acc
   an extra tactic. For `feedback-train`, add a repair hint for these naming
   and extra-tactic errors and vary suggestions across the goal and hypotheses,
   including inherited properties. Compare with `f410a29` again, on all 144
-  eligible training tasks with `--split train --suites practice workbook --seed 922021`.
+  tasks in these two training suites with `--split train --suites practice workbook --seed 922021`.
   Require at least as many verified submissions overall and on practice,
   with at most one lost workbook solve, before promoting this variant.
+* At 82 complete pairs in `feedback-train`, both sides had 11/15 practice
+  and 64/67 workbook solves. Some hints were about a carrier type alone,
+  and a theorem connecting a hypothesis to the definition of the goal was
+  missing from the suggestions. In `predicate-train`, include concepts
+  from safe predicate definitions, omit matches on bare types and encourage
+  checking for contradictions and coercions before starting a long proof.
+  Use `--split train --languages lean --seed 923137` against `f410a29`.
+  Include the 20 bridges for a total of 164. To replace the previous choice,
+  require a strict gain overall and in practice, with no more than one
+  lost solve in each other suite. If both variants qualify, compare their
+  gains over their own controls on practice and workbook combined, then on
+  practice alone. Prefer the earlier variant in a tie. If neither qualifies,
+  keep the original proof policy with the new file guidance. These are tuning
+  rules on reused training tasks. Only the challenge uses previously
+  unseen tasks in this round of development.
 * Run `completion-low` with `--split all --seed 921437` once on the selected
   configuration. Count verified tasks across all 855 pairs, then compare tokens
   and the outcomes on editing, practice, standalone, checkpoints and workbook.
   Report even a null or negative result. This tests reproducibility on a
   previously studied distribution. Independent sessions do not make these
   exercises unseen.
-* Separately, evaluate the selected policy on the new [challenge split](README.md#harder-challenges)
+* For `challenge-low`, evaluate the selected policy on the new [challenge split](README.md#harder-challenges)
   with `--split challenge --seed 931409`. Freeze the selected version before
   the first model run on those 73 tasks. Report Lean and programming results
   separately and keep all failures. Do not use challenge results to choose
   a policy for these comparisons.
+* For `challenge-control`, hold the selected revision and prompt fixed. Compare
+  the raw tools against the specialized ones with `--split challenge --before-env raw --seed 932641`.
+  Use the same limits and reporting as `challenge-low`. These are fresh sessions
+  on the same tasks. The two runs answer different questions. Keep them separate.
+
+The file prompt also reaches 36 Exercism and 12 Multi-SWE tasks outside the
+pilot. The standard I/O tasks still have their original prompt. The guided
+proof prompt applies to all Mathlib-only tasks, including 20 training
+bridges outside the two tuning suites, checkpoints and standalone proofs.
+Constructed topology chains, routes and transfers keep their own instructions.
 
 Use the [snapshot builder](#rebuild-and-replay-both-sides) and run the paired controller
 from the corresponding after revision. For example, after building both snapshots,
@@ -92,7 +118,36 @@ python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/4b32b26
 python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/8a76464" \
   --split train --suites practice workbook --per-suite 24 --thinking low --seed 916981 \
   --jobs 5 --retries 2 --out "$base/proof-pilot"
+python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/f5b81a4" \
+  --split train --suites practice workbook --thinking low --seed 922021 \
+  --jobs 5 --retries 2 --out "$base/feedback-train"
 ```
+
+### Building the challenge control
+
+The old runner predates the new split. To build the **before** side of
+`challenge-low`, add only the data and split support to a fresh copy of
+`f410a29`. Its MCP, agent prompts, compiler and grader stay at that revision.
+Run this from the repository root in Bash after `build_mcp_snapshot f410a29`.
+The one-line diff context keeps the patch independent of nearby prompt changes.
+
+```bash
+mkdir "$base/challenge-base"
+git archive f410a29 | tar -x -C "$base/challenge-base"
+git diff -U1 3c3d165 ba4e39d -- benchmarks/agent/{curriculum.py,rl.py,run.py,challenge} \
+  | (cd "$base/challenge-base" && git apply -)
+cp "$base/f410a29"/src/emend/emend_core*.so "$base/challenge-base/src/emend/"
+python - "$base/challenge-base" <<'PY'
+from pathlib import Path
+import sys
+from benchmarks.compare_mcp import identity
+assert identity(Path(sys.argv[1]), "challenge") == "c07d3b60e06e3b358937226c281e734d4c8bf41336f732047b817d40b62105eb"
+PY
+```
+
+For replay use `--checkout "$base/challenge-base"` for that side. For
+`challenge-control` use the selected snapshot for both sides. Both series
+check the challenge lock independently of the original 855 tasks.
 
 ### Final replication
 
