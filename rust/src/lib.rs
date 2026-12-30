@@ -144,6 +144,12 @@ fn find_name_in_files(files: Vec<String>, name: &str) -> PyResult<Vec<Match>> {
     Ok(results.into_iter().flatten().collect())
 }
 
+#[cfg(feature = "python")]
+fn read_source_file(path: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
+        .map_err(|error| std::io::Error::new(error.kind(), format!("Cannot read {path}: {error}")))
+}
+
 /// Read files in parallel and return (path, content) for files matching all hints.
 ///
 /// If hints is empty, reads all files (parallel I/O only).
@@ -154,11 +160,9 @@ fn read_and_filter_files(files: Vec<String>, hints: Vec<String>, strict: bool) -
     let results: std::io::Result<Vec<(String, String)>> = files
         .into_par_iter()
         .filter_map(|path| {
-            let content = match std::fs::read_to_string(&path) {
+            let content = match read_source_file(&path) {
                 Ok(content) => content,
-                Err(error) if strict => return Some(Err(std::io::Error::new(
-                    error.kind(), format!("Cannot read {path}: {error}"),
-                ))),
+                Err(error) if strict => return Some(Err(error)),
                 Err(_) => return None,
             };
             for hint in &hints {
@@ -213,31 +217,25 @@ fn files_importing_module(
     let project = PathBuf::from(project_root.unwrap_or("."));
     let modules = PathBuf::from(module_root.unwrap_or_else(|| project_root.unwrap_or(".")));
     let root_file = root_module_file.map(PathBuf::from);
-    let result: Vec<String> = files
+    let result: std::io::Result<Vec<String>> = files
         .into_par_iter()
-        .filter(|path| {
-            let file = PathBuf::from(path);
-            let Some(ext) = file.extension().and_then(|value| value.to_str()) else {
-                return false;
-            };
-            let Ok(content) = std::fs::read_to_string(&file) else {
-                return false;
-            };
-            let Ok(config) = scope::LanguageConfig::load_for_extension(ext, &project) else {
-                return false;
-            };
+        .map(|path| {
+            let file = Path::new(&path);
+            let ext = file.extension().and_then(|value| value.to_str()).unwrap_or_default();
+            let content = read_source_file(&path)?;
+            let config = scope::LanguageConfig::load_for_extension(ext, &project)
+                .map_err(std::io::Error::other)?;
             let separator = config.qualified_names.module_separator.clone();
-            let Some(tree) = pattern::parse_by_extension(&content, ext) else {
-                return false;
-            };
+            let tree = pattern::parse_by_extension(&content, ext)
+                .ok_or_else(|| std::io::Error::other(format!("Cannot parse {path}")))?;
             let mut resolver = scope::ScopeResolver::new_with_module_root(
                 config,
                 project.clone(),
                 modules.clone(),
                 root_file.clone(),
             );
-            resolver.index_file(&file, &content, &tree);
-            resolver.file_scopes.get(&file).is_some_and(|scope| {
+            resolver.index_file(file, &content, &tree);
+            let matches = resolver.file_scopes.get(file).is_some_and(|scope| {
                 scope
                     .scoped_imports
                     .iter()
@@ -249,10 +247,12 @@ fn files_importing_module(
                                 .name
                                 .starts_with(&format!("{target}{separator}"))
                     })
-            })
+            });
+            Ok(matches.then_some(path))
         })
+        .filter_map(Result::transpose)
         .collect();
-    Ok(result)
+    Ok(result?)
 }
 
 /// Collect identifier and attribute positions with the configured grammar.

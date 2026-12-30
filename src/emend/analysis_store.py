@@ -145,6 +145,13 @@ class OverlayUpdate:
 class _DiskScan:
     snapshot: AnalysisSnapshot
     contents: dict[str, str]
+    # The ordinary index tolerates omitted files. Reference consumers and
+    # refactorings need to distinguish "no uses" from an incomplete scan.
+    read_errors: dict[str, str]
+
+    def require_sources(self, language: str | None) -> None:
+        if language is not None and language in self.read_errors:
+            raise ValueError(self.read_errors[language])
 
 
 class AnalysisStore:
@@ -627,16 +634,18 @@ class AnalysisStore:
 
         module_namers: dict[str, Callable[[str], str]] = {}
         contents: dict[str, str] = {}
+        read_errors: dict[str, str] = {}
         revisions: list[FileRevision] = []
         observed: dict[str, tuple[int, int, int, int, int, str, str, str]] = {}
         for file_path in files:
             content: str | None = None
+            language = detect_language(file_path, registry=registry) or "python"
             try:
                 stat = os.stat(file_path)
-            except OSError:
+            except OSError as error:
+                read_errors.setdefault(language, f"Cannot read {file_path}: {error}")
                 continue
             old = previous.get(file_path)
-            language = detect_language(file_path, registry=registry) or "python"
             module_name_of = module_namers.get(language)
             if module_name_of is None:
                 module_name_of = module_namers[language] = module_names_under_root(
@@ -655,10 +664,11 @@ class AnalysisStore:
                         before = os.stat(file_path)
                         content = Path(file_path).read_text(encoding="utf-8")
                         after = os.stat(file_path)
-                    except (OSError, UnicodeDecodeError):
+                    except (OSError, UnicodeDecodeError) as error:
                         # The file may disappear between inventory and the
                         # snapshot boundary.  Do not publish bytes read from
                         # a revision whose verification failed.
+                        read_errors.setdefault(language, f"Cannot read {file_path}: {error}")
                         content = None
                         break
                     before_id = self._stat_identity(before)
@@ -685,6 +695,7 @@ class AnalysisStore:
         return _DiskScan(
             snapshot=self._make_snapshot(revisions),
             contents=contents,
+            read_errors=read_errors,
         )
 
     def _shared_artifact_path(self) -> Path:
@@ -1784,11 +1795,13 @@ class AnalysisStore:
                 writer.result()
 
     def query_facts(
-        self, *, include_types: bool = False, type_engine: str = "auto"
+        self, *, include_types: bool = False, type_engine: str = "auto",
+        require_sources: str | None = None,
     ):
         """Return the current facts, optionally with an owner-managed type view."""
         with self._graph_lock:
             scan = self._scan_disk()
+            scan.require_sources(require_sources)
             # A reader of an up-to-date index neither waits for writers nor
             # scans again: it adopts the generation that is already published.
             disk_graph = self._adopt_published_facts()
@@ -1800,6 +1813,7 @@ class AnalysisStore:
                     # A waiting process may have observed an older revision;
                     # rescan while publication is serialized.
                     prior_scan, scan = scan, self._scan_disk()
+                    scan.require_sources(require_sources)
                     prior_revisions = {
                         revision.file_path: revision
                         for revision in prior_scan.snapshot.files
@@ -1809,7 +1823,7 @@ class AnalysisStore:
                         for revision in scan.snapshot.files
                         if revision == prior_revisions.get(revision.file_path)
                         and revision.file_path in prior_scan.contents
-                    })
+                    }, scan.read_errors)
                     disk_graph = self._ensure_disk_facts(scan)
             graph = self._ensure_overlay_facts(disk_graph)
             if not include_types:

@@ -186,7 +186,7 @@ def _files_importing_module(project_root: str, module_dotted: str, language: str
     from .index import query_import_graph
     # The legacy graph stores dotted module names, which are lossy for TS/Rust.
     # Their native scan below retains exact identities; QN caching stays enabled.
-    cached = query_import_graph(project_root, module_dotted) if language == "python" else None
+    cached = query_import_graph(project_root, module_dotted, require_sources=language) if language == "python" else None
     if cached is not None:
         return set(cached)
 
@@ -200,6 +200,8 @@ def _files_importing_module(project_root: str, module_dotted: str, language: str
             str(root_module) if root_module else None,
         )
         return set(matching)
+    except OSError:
+        raise
     except Exception:
         logger.debug("Rust files_importing_module failed", exc_info=True)
         return None
@@ -237,7 +239,7 @@ def visit_project_ts(
     if target_file and target_file not in source_files:
         source_files.append(target_file)
     file_contents = ([(path, read_source(path)) for path in source_files] if session
-                     else _rust.read_and_filter_files(source_files, [name_hint] if name_hint else []))
+                     else _rust.read_and_filter_files(source_files, [name_hint] if name_hint else [], strict=True))
     if session and name_hint:
         file_contents = [(path, content) for path, content in file_contents if name_hint in content]
 
@@ -274,9 +276,8 @@ def visit_project_ts(
                 str(root_module) if root_module else None,
             )
             resolver.index_file(py_file, content)
-        except Exception:
-            logger.debug("scope resolver failed for %s, skipping", py_file, exc_info=True)
-            continue
+        except (ValueError, RuntimeError) as error:
+            raise ValueError(f"Cannot resolve symbols in {py_file}: {error}") from error
         yield py_file, content, resolver
 
     logger.info("visit_project_ts: finished in %.3fs", time.monotonic() - t_start)

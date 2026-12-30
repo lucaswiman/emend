@@ -442,7 +442,10 @@ Work with the agent profile
   strings and mixed HTML in templates. It reports one excerpt per matching
   line. Read the file for more context and use ``edit`` for literal changes.
 * ``references(selector)`` lists resolved uses of one symbol. Dynamic calls
-  can be missed. Lean references need current compiler indexes.
+  can be missed. Lean references need current compiler indexes. References
+  and symbol renames require readable UTF-8 sources for the selected language.
+  If a source cannot be read, the error identifies the file. A rename stops
+  before writing any changes.
 * ``check(path=".", rule="")`` reports violations of project rules.
   An empty rule selection checks all enabled rules. Pattern matches use
   one-based lines and zero-based byte columns. Repeated findings on the

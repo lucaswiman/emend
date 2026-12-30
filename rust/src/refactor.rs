@@ -1398,16 +1398,11 @@ pub fn rename_symbol_in_project_rs(
     // Phase 1: plan every file. Nothing is written until all of them succeed.
     let mut planned = Vec::new();
     for f in all_files {
-        let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-        if memchr::memmem::find(&bytes, old_leaf.as_bytes()).is_none() {
+        let content = std::fs::read_to_string(&f)
+            .map_err(|e| format!("Cannot read {}: {e}; rename aborted, nothing written", f.display()))?;
+        if !content.contains(old_leaf) {
             continue;
         }
-        let content = String::from_utf8(bytes).map_err(|_| {
-            format!(
-                "{}: mentions {old_leaf:?} but is not valid UTF-8; rename aborted, nothing written",
-                f.display()
-            )
-        })?;
         let f_ext = f.extension().and_then(|e| e.to_str()).unwrap_or(ext);
         let ftree = parse_by_extension(&content, f_ext).ok_or_else(|| {
             format!("{}: cannot be parsed; rename aborted, nothing written", f.display())

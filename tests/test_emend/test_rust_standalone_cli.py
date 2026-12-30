@@ -720,6 +720,23 @@ def test_contextual_typescript_names_are_valid_bindings(tmp_path, replacement):
         assert (root / "a.ts").read_text() == source.replace("greet", replacement)
 
 
+def test_references_and_rename_fail_on_a_skipped_client(tmp_path):
+    source = "def lookup(): pass\n"
+    broken = b"from lib import lookup\nlookup()\n# \xff\n"
+    for run, dest in ((_py, ["--to", "fetch"]), (_run, ["fetch"])):
+        project = _project(tmp_path / run.__name__, {"lib.py": source})
+        client = project / "client.py"
+        client.write_bytes(broken)
+        selector = "lib.py::lookup"
+        for args in (["analyze", "refs", selector], ["edit", "rename", selector, *dest, "--apply"]):
+            result = run(args, project)
+            assert result.returncode != 0 and "client.py" in result.stderr, (result.stdout, result.stderr)
+        assert (project / "lib.py").read_text() == source
+        assert client.read_bytes() == broken
+        client.write_text("from lib import lookup\nlookup()\n")
+        assert run(["analyze", "refs", selector], project).returncode == 0
+
+
 def test_rename_unknown_symbol_is_an_error(tmp_path: Path) -> None:
     root = _project(tmp_path, RENAME_FILES)
     res = _run(["edit", "rename", "pkg/a.py::nosuch", "x", "--apply"], root)

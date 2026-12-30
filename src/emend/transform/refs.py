@@ -30,11 +30,11 @@ def _rename_in_docstrings(content: str, old_name: str, new_name: str, language: 
     return load_plugin(language).comment_handler.rename_in_docstrings(content, old_name, new_name)
 
 
-def _get_or_build_fact_graph(project_path: str) -> "FactGraph":
+def _get_or_build_fact_graph(project_path: str, *, require_sources: str | None = None) -> "FactGraph":
     """Compatibility delegate to the project-scoped analysis owner."""
     from emend.analysis_store import AnalysisStore
 
-    return AnalysisStore.open(project_path).query_facts()
+    return AnalysisStore.open(project_path).query_facts(require_sources=require_sources)
 
 
 def find_references(
@@ -66,7 +66,7 @@ def find_references(
     symbol_qn = ".".join(selector.symbol_path)
     target_qn = f"{target_module}.{symbol_qn}" if target_module else symbol_qn
 
-    graph = _get_or_build_fact_graph(scan_root)
+    graph = _get_or_build_fact_graph(scan_root, require_sources=selector.language)
 
     graph.warn_incomplete_references(selector.language, warn=warn)
     filters = dict(
@@ -129,7 +129,7 @@ def find_callers(
     symbol_qn = ".".join(selector.symbol_path)
     target_qn = f"{target_module}.{symbol_qn}" if target_module else symbol_qn
 
-    graph = _get_or_build_fact_graph(scan_root)
+    graph = _get_or_build_fact_graph(scan_root, require_sources=selector.language)
 
     call_facts = graph.callers_datalog(target_qn, namespace=graph.namespace_for_file(selector.file_path))
 
@@ -174,7 +174,7 @@ def find_callees(
     symbol_qn = ".".join(selector.symbol_path)
     target_qn = f"{target_module}.{symbol_qn}" if target_module else symbol_qn
 
-    graph = _get_or_build_fact_graph(scan_root)
+    graph = _get_or_build_fact_graph(scan_root, require_sources=selector.language)
 
     call_facts = graph.callees_datalog(target_qn, namespace=graph.namespace_for_file(selector.file_path))
 
@@ -217,7 +217,8 @@ def generate_graph(
     except ValueError:
         rel_path = file_path
 
-    graph = _get_or_build_fact_graph(scan_root)
+    from emend.language_registry import detect_language
+    graph = _get_or_build_fact_graph(scan_root, require_sources=detect_language(file_path))
     edge_pairs = graph.graph_datalog(file_path=rel_path)
 
     # Keep identities until presentation so same-named methods cannot merge.

@@ -424,6 +424,48 @@ def test_project_rewrite_only_stages_matching_files(tmp_path, monkeypatch):
     assert (tmp_path / "near.py").read_text() == "old(2, 3)\n"
 
 
+@pytest.mark.parametrize("ext,definition,use", [
+    ("py", "def old(): pass", "from helpers import old\nold()"),
+    ("rs", "pub fn old() {}", "mod helpers;\nfn main() { helpers::old(); }"),
+    ("ts", "export function old() {}", 'import {old} from "./helpers";\nold();'),
+])
+def test_agent_will_not_rename_with_an_unreadable_caller(tmp_path, monkeypatch, ext, definition, use):
+    from emend.analysis_store import AnalysisStore
+    from emend.mcp.analyze import graph
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".emend").mkdir()
+    tools = _agent_tools()
+    helper, caller = Path(f"helpers.{ext}"), Path(f"client.{ext}")
+    selector = f"{helper}::old"
+    helper.write_text(definition)
+    caller.write_text(use)
+    assert caller.name in tools["references"](selector)
+    broken = use.encode() + b"\n\xff"
+    caller.write_bytes(broken)
+    # A tolerant scan may already have published a partial index.
+    AnalysisStore.open(tmp_path).query_facts()
+    with pytest.raises(ToolError, match=caller.name):
+        tools["references"](selector)
+    with pytest.raises(ValueError, match=caller.name):
+        references(selector)
+    with pytest.raises(ValueError, match=caller.name):
+        graph(symbol=selector)
+    with pytest.raises(ValueError, match=caller.name):
+        graph(file_path=str(helper))
+    for apply in (False, True):
+        with pytest.raises(ToolError, match=caller.name):
+            tools["rename"](selector, "modern", apply=apply)
+    assert helper.read_text() == definition and caller.read_bytes() == broken
+
+    caller.write_text(use)
+    Path("unrelated.css").write_bytes(b"\xff")
+    assert caller.name in tools["references"](selector)
+    tools["rename"](selector, "modern", apply=True)
+    assert helper.read_text() == definition.replace("old", "modern")
+    assert caller.read_text() == use.replace("old", "modern")
+
+
 def test_agent_cannot_report_a_partial_directory_rewrite_or_check_as_complete(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".emend").mkdir()

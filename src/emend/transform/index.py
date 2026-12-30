@@ -846,6 +846,8 @@ def query_reference_index(
 def query_import_graph(
     project_path: str,
     imported_module: str,
+    *,
+    require_sources: str | None = None,
 ) -> list[str] | None:
     """Query for files importing a module via the native SQLite fact store.
 
@@ -854,7 +856,7 @@ def query_import_graph(
     from .project_iter import _find_project_root
     project_root = _find_project_root(project_path)
     from emend.analysis_store import AnalysisStore
-    graph = AnalysisStore.open(project_root).query_facts()
+    graph = AnalysisStore.open(project_root).query_facts(require_sources=require_sources)
 
     try:
         rows = graph.files_importing_module(imported_module)
