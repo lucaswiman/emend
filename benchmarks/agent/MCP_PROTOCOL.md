@@ -180,6 +180,11 @@ Use the same session, worker, history and cumulative limits throughout.
 Keep every failure. Report paired completion and total tokens over all 56
 tasks. Also report how many treatment sessions continued, how many of those
 verified, and the incremental provider tokens from the first stop onward.
+Count an observed continuation when a metered assistant turn follows a
+voluntary stop. Only the treatment has an extension that requests another
+turn. This measure records what the agent did after stopping. It cannot
+independently attest to delivery of the reminder text. Check for an open,
+rejected proof before that stop and verify each recovery after it.
 This last comparison uses the actual prefix of each continued session.
 It describes the effect on those attempts independently of variation between
 the two fresh samples. The archive retains prefix turns, calls and usage.

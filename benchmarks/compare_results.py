@@ -19,15 +19,25 @@ STATUSES = {"ok", "call_limit", "output_limit", "timeout"}
 
 
 def _check_reminder(row):
+    proofs = [(i, a) for i, a in enumerate(row["actions"]) if a["name"] == "prove" and a["error"] is False]
+    rejected = [i for i, a in proofs if a.get("rejected") is True]
+    if "reminder" not in row:
+        # A normal Lean completion without proof-stop metering was voluntary.
+        if rejected and row["status"] == "ok" and "proof_stop_requests" not in row:
+            raise ValueError("Missing proof reminder")
+        return
     prefix = row["reminder"]
     bounds = dict(calls=len(row["actions"]) + 1, turns=row["turns"], total_tokens=row["total_tokens"])
     if (not isinstance(prefix, dict) or prefix.keys() != bounds.keys()
-            or any(type(prefix[k]) is not int or not 0 < prefix[k] < n for k, n in bounds.items())):
+            or any(type(prefix[k]) is not int or not 0 < prefix[k] < n for k, n in bounds.items())
+            or prefix["turns"] < 2):
         raise ValueError("Invalid reminder prefix")
-    proofs = [a for a in row["actions"][:prefix["calls"]] if a["name"] == "prove" and a["error"] is False]
-    rejected = sum(a.get("rejected") is True for a in proofs)
-    if not 0 < rejected < LONG["attempts"] or any(a["feedback"] == digest("VERIFIED") for a in proofs):
+    before = sum(i < prefix["calls"] for i in rejected)
+    accepted = [i for i, a in proofs if a["feedback"] == digest("VERIFIED")]
+    if not 0 < before < LONG["attempts"] or any(i < prefix["calls"] for i in accepted):
         raise ValueError("Proof reminder without an open, rejected proof")
+    if bool(accepted) != row["verified"]:
+        raise ValueError("Proof reminder outcome disagrees with verification")
 
 
 def validate(records, plan, thinking, retries=None, *, reminder=False):
@@ -57,10 +67,10 @@ def validate(records, plan, thinking, retries=None, *, reminder=False):
                 if not session or row["status"] not in STATUSES or type(row["verified"]) is not bool:
                     raise ValueError(f"Invalid outcome for {spec['id']}")
                 validate_meter(row, effort(thinking, arm))
-                if "reminder" in row:
-                    if not reminder or arm != "after" or not spec["id"].startswith("lean/"):
-                        raise ValueError("Unexpected proof reminder")
+                if reminder and arm == "after" and spec["id"].startswith("lean/"):
                     _check_reminder(row)
+                elif "reminder" in row:
+                    raise ValueError("Unexpected proof reminder")
                 if "proof_stop_requests" in row:
                     if (not spec["id"].startswith("lean/") or row["status"] != "ok"
                             or not any(a["name"] == "prove" and a["error"] is False for a in row["actions"])):
@@ -207,9 +217,6 @@ def read_trial(path, task, arm, header):
         if len(row["continuations"]) != 1:
             raise ValueError(f"Multiple continuations for {task.id}")
         saved["reminder"] = row["continuations"][0]
-    elif ("after_reminder" in header and arm == "after" and row["status"] == "ok"
-          and row["finish"] == "stop" and any(a.get("rejected") and not a["error"] for a in actions)):
-        raise ValueError(f"Missing proof reminder for {task.id}")
     if "proof_stop_requests" in row:
         if not any(c.get("error") is False and c["tool"] == "mcp__emend__prove"
                    and (c["result"] == "VERIFIED" or c["result"].startswith("Rejected. 0 attempts left."))

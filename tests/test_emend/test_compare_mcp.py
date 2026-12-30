@@ -196,6 +196,17 @@ def test_reminder_is_metered_only_after_a_rejected_proof():
     for action in [accepted, dict(rejected, error=True), dict(rejected, name="search")]:
         with pytest.raises(ValueError, match="reminder"):
             validate([dict(pair, after=dict(after, actions=[action]))], plan, "low", reminder=True)
+    stopped = dict(after, actions=[rejected], verified=False)
+    assert validate([dict(pair, after=stopped)], plan, "low", reminder=True)[1] == []
+    missing = stopped.copy()
+    del missing["reminder"]
+    for invalid in (missing, dict(after, reminder=dict(prefix, turns=1)),
+                    dict(after, actions=[rejected, rejected]), dict(after, verified=False)):
+        with pytest.raises(ValueError, match="reminder"):
+            validate([dict(pair, after=invalid)], plan, "low", reminder=True)
+    # A budget interruption can occur before a voluntary stop.
+    interrupted = dict(missing, status="timeout")
+    assert validate([dict(pair, after=interrupted)], plan, "low", reminder=True)[1] == []
 
 
 def test_savings_include_failed_episodes_and_distinguish_common_successes():
