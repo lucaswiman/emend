@@ -899,52 +899,6 @@ def test_file_edits_preserve_line_endings_and_reject_blank_matches(tmp_path):
     assert target.read_bytes() == source
 
 
-@pytest.mark.parametrize("filename,source,context", [
-    ("main.py", '# λ legacy\r\nlegacy("legacy")\r\n', "1 in comments, 1 in literals"),
-    ("main.tsx", 'const example = "legacy"; legacy(example);\n', "1 in literals"),
-    ("main.rs", 'fn f() { legacy(r#"legacy"#); }\n', "1 in literals"),
-    ("main.lean", 'def x := legacy 1 -- legacy\n', "1 in comments"),
-    ("main.j2", '{# {{ legacy(x) }} #}{{ legacy(x) }}\n', "1 in comments"),
-    ("main.html", '<!-- legacy --><p>legacy</p>\n', "1 in comments"),
-    ("main.css", '.legacy { content: "legacy"; }\n', "1 in literals"),
-    ("main.sql", "SELECT legacy(x), 'legacy' FROM t;\n", "1 in literals"),
-    ("main.dl", 'legacy("legacy").\n', "1 in literals"),
-])
-def test_literal_edits_explain_matches_inside_and_outside_text(tmp_path, filename, source, context):
-    from emend.mcp.file import file_server
-
-    target = tmp_path / filename
-    original = source.encode()
-    target.write_bytes(original)
-    expected = original.replace(b"legacy", b"modern")
-    project = _agent_tools()["edit"]
-    options = dict(path=str(target), old="legacy", new="modern", all_matches=True)
-    assert context in project(**options)
-    assert target.read_bytes() == original
-    staged = {t.name: t.fn for t in file_server(target)._tool_manager.list_tools()}
-    result = staged["edit"]("legacy", "modern", True)
-    assert context in result and "undo" in result and "rewrite" in result
-    assert target.read_bytes() == expected
-    staged["undo"]()
-    assert target.read_bytes() == original
-    assert context in project(**options, apply=True)
-    assert target.read_bytes() == expected
-
-
-def test_editor_keeps_ordinary_and_test_runner_feedback_short(tmp_path):
-    from emend.mcp.file import file_server
-
-    target = tmp_path / "file.py"
-    target.write_text("old(1)\nold(2)\n# note\n")
-    tools = {t.name: t.fn for t in file_server(target)._tool_manager.list_tools()}
-    assert tools["edit"]("old", "note", True) == "Edited 2 sites.\nTree-sitter syntax check passed. No tests run."
-    gym = file_server(target, lambda: "checked")
-    assert gym._tool_manager.get_tool("edit").fn("note", "new", True) == "Edited 3 sites.\nchecked"
-    plain = file_server(target, assist=False)
-    result = plain._tool_manager.get_tool("edit").fn("new", "local", True)
-    assert "1 in comments" in result and "rewrite" not in result
-
-
 def test_focused_edits_respect_the_workspace_limit_before_publication(tmp_path):
     from emend.mcp.file import file_server
     target = tmp_path / "file.py"

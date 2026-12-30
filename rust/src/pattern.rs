@@ -354,48 +354,6 @@ fn extract_string_content(node: Node, source: &[u8]) -> String {
 }
 
 
-fn is_string_kind(kind: &str) -> bool {
-    matches!(kind, "string" | "string_literal" | "raw_string_literal" | "interpreted_string_literal")
-}
-
-fn is_comment_kind(kind: &str) -> bool {
-    matches!(kind, "comment" | "line_comment" | "block_comment")
-}
-
-/// Count non-overlapping exact matches wholly inside a comment or a literal.
-/// The caller edits text, so these are the same spans as str.replace, not a
-/// second structural search that might resolve a different set of matches.
-#[cfg(feature = "python")]
-#[pyo3::pyfunction]
-pub fn literal_match_contexts(source: &str, text: &str, ext: &str) -> (usize, usize) {
-    let mut comments = 0;
-    let mut literals = 0;
-    if text.is_empty() {
-        return (0, 0);
-    }
-    let Some(tree) = parse_raw(source, ext) else {
-        return (0, 0);
-    };
-    let cfg = config_for_ext(ext);
-    let root = tree.root_node();
-    for (start, _) in source.match_indices(text) {
-        let mut cursor = root.named_descendant_for_byte_range(start, start + text.len());
-        while let Some(node) = cursor {
-            let kind = node.kind();
-            if is_comment_kind(kind) || cfg.duplicates.comment_nodes.iter().any(|c| c == kind) {
-                comments += 1;
-                break;
-            }
-            if is_string_kind(kind) || kind == cfg.pattern_matching.string {
-                literals += 1;
-                break;
-            }
-            cursor = node.parent();
-        }
-    }
-    (comments, literals)
-}
-
 /// Collect all string literal nodes from source code.
 ///
 /// Returns a list of `(start_byte, end_byte, start_line, start_col, end_line, end_col, content)`
@@ -417,7 +375,9 @@ pub fn collect_string_literals(source: &str, ext: &str) -> Vec<(u32, u32, u32, u
 
     fn collect_strings(node: Node, source: &[u8], results: &mut Vec<(u32, u32, u32, u32, u32, u32, String)>) {
         let kind = node.kind();
-        if is_string_kind(kind) {
+        if kind == "string" || kind == "string_literal" || kind == "raw_string_literal"
+            || kind == "interpreted_string_literal"
+        {
             let content = extract_string_content(node, source);
             results.push((
                 node.start_byte() as u32,
@@ -489,7 +449,7 @@ pub fn collect_comments(source: &str, ext: &str) -> Vec<(u32, u32, String)> {
 
     fn collect_comment_nodes(node: Node, source: &[u8], results: &mut Vec<(u32, u32, String)>) {
         let kind = node.kind();
-        if is_comment_kind(kind) {
+        if kind == "comment" || kind == "line_comment" || kind == "block_comment" {
             let text = std::str::from_utf8(&source[node.start_byte()..node.end_byte()]).unwrap_or("");
             results.push((
                 node.start_position().row as u32 + 1,
@@ -532,7 +492,10 @@ pub(crate) fn collect_strings_and_comments_from_tree(
         comments: &mut Vec<(u32, u32, String)>,
     ) {
         let kind = node.kind();
-        if is_string_kind(kind) {
+        if matches!(
+            kind,
+            "string" | "string_literal" | "raw_string_literal" | "interpreted_string_literal"
+        ) {
             let content = extract_string_content(node, source);
             strings.push((
                 node.start_byte() as u32,
@@ -545,7 +508,7 @@ pub(crate) fn collect_strings_and_comments_from_tree(
             ));
             return;
         }
-        if is_comment_kind(kind) {
+        if matches!(kind, "comment" | "line_comment" | "block_comment") {
             let text =
                 std::str::from_utf8(&source[node.start_byte()..node.end_byte()]).unwrap_or("");
             comments.push((
