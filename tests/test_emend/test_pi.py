@@ -53,6 +53,7 @@ def test_capture_observable_messages_only():
     assert r["input"] == 8 and r["cache_read"] == 7
     assert r["cache_write"] == 2 and r["reasoning"] == 1
     assert r["total_tokens"] == 20 and r["reported_turns"] == 1
+    assert "continuations" not in r
     assert r["provider_levels"] == {"low": 1}
     assert r["calls"][0]["args"] == lines[1]["args"]
     assert r["calls"][0]["result"] == "done"
@@ -73,6 +74,7 @@ def test_meter_preserves_provider_totals_and_handles_partial_usage():
     assert row["status"] == "ok"
     assert row["reported_turns"] == 1 and row["turns"] == 2
     assert row["total_tokens"] == 9 + 7 + 3 + 4
+    assert row["continuations"] == [dict(turns=1, calls=0, total_tokens=9)]
     assert row["provider_levels"] == {"none": 2}
 
 

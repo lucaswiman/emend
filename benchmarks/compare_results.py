@@ -11,14 +11,26 @@ from statistics import median
 
 from benchmarks.agent.curriculum import digest, index_for, release
 from benchmarks.agent.run import LONG, sha, system, task_prompt
-from benchmarks.compare_mcp import ARMS, TOKENS, choose, effort, schedule, validate_meter
+from benchmarks.compare_mcp import ARMS, REMINDER, TOKENS, choose, effort, schedule, validate_meter
 
 METRICS = (*TOKENS, "reasoning", "total_tokens", "turns", "reported_turns", "provider_levels",
            "seconds", "status", "verified")
 STATUSES = {"ok", "call_limit", "output_limit", "timeout"}
 
 
-def validate(records, plan, thinking, retries=None):
+def _check_reminder(row):
+    prefix = row["reminder"]
+    bounds = dict(calls=len(row["actions"]) + 1, turns=row["turns"], total_tokens=row["total_tokens"])
+    if (not isinstance(prefix, dict) or prefix.keys() != bounds.keys()
+            or any(type(prefix[k]) is not int or not 0 < prefix[k] < n for k, n in bounds.items())):
+        raise ValueError("Invalid reminder prefix")
+    proofs = [a for a in row["actions"][:prefix["calls"]] if a["name"] == "prove" and a["error"] is False]
+    rejected = sum(a.get("rejected") is True for a in proofs)
+    if not 0 < rejected < LONG["attempts"] or any(a["feedback"] == digest("VERIFIED") for a in proofs):
+        raise ValueError("Proof reminder without an open, rejected proof")
+
+
+def validate(records, plan, thinking, retries=None, *, reminder=False):
     """Match against the original order, including discarded sessions and every retry."""
     records = iter(records)
     seen = set()
@@ -45,6 +57,10 @@ def validate(records, plan, thinking, retries=None):
                 if not session or row["status"] not in STATUSES or type(row["verified"]) is not bool:
                     raise ValueError(f"Invalid outcome for {spec['id']}")
                 validate_meter(row, effort(thinking, arm))
+                if "reminder" in row:
+                    if not reminder or arm != "after" or not spec["id"].startswith("lean/"):
+                        raise ValueError("Unexpected proof reminder")
+                    _check_reminder(row)
                 if "proof_stop_requests" in row:
                     if (not spec["id"].startswith("lean/") or row["status"] != "ok"
                             or not any(a["name"] == "prove" and a["error"] is False for a in row["actions"])):
@@ -186,6 +202,13 @@ def read_trial(path, task, arm, header):
             action["rejected"] = True
         actions.append(action)
     saved["actions"] = actions
+    if row.get("continuations"):
+        if len(row["continuations"]) != 1:
+            raise ValueError(f"Multiple continuations for {task.id}")
+        saved["reminder"] = row["continuations"][0]
+    elif ("after_reminder" in header and arm == "after" and row["status"] == "ok"
+          and row["finish"] == "stop" and any(a.get("rejected") and not a["error"] for a in actions)):
+        raise ValueError(f"Missing proof reminder for {task.id}")
     if "proof_stop_requests" in row:
         if not any(c.get("error") is False and c["tool"] == "mcp__emend__prove"
                    and (c["result"] == "VERIFIED" or c["result"].startswith("Rejected. 0 attempts left."))
@@ -217,6 +240,9 @@ def _inputs(header):
         raise ValueError("Unknown environment assignment")
     tasks = {t.id: t for t in choose(header["splits"], header["seed"], **header.get("selection", {}))}
     plan = schedule(tasks.values(), header["seed"])
+    if "after_reminder" in header and (any(t.language != "lean" for t in tasks.values())
+            or header["after_reminder"] != sha256(REMINDER.read_bytes()).hexdigest()):
+        raise ValueError("Different reminder policy or non-Lean task")
     if digest(plan) != header["schedule_hash"]:
         raise ValueError("Different task assignment")
     return tasks, plan
@@ -247,7 +273,7 @@ def export(root, destination):
                     raise ValueError(f"Changed outcome in {folder}")
                 pair[arm] = row
             records.append(pair)
-    validate(records, plan, header["thinking"], header.get("retries"))
+    validate(records, plan, header["thinking"], header.get("retries"), reminder="after_reminder" in header)
     header["records_hash"] = digest(records)
     # Pi echoes arguments in the model's field order on validation errors.
     # Sorting their keys would change that feedback during offline replay.
@@ -262,7 +288,8 @@ def load(path):
     if header["records_hash"] != digest(records):
         raise ValueError("Changed results archive")
     tasks, plan = _inputs(header)
-    rows, excluded = validate(records, plan, header["thinking"], header.get("retries"))
+    rows, excluded = validate(records, plan, header["thinking"], header.get("retries"),
+                              reminder="after_reminder" in header)
     return header, tasks, rows, excluded
 
 
@@ -358,6 +385,13 @@ def retry_sensitivity(rows, excluded):
                 all_recorded_savings_pct=_savings(tokens["before"], tokens["after"]))
 
 
+def reminder_summary(rows):
+    """Count proofs recovered in the original session and tokens spent past the first stop."""
+    trials = [p["after"] for p in rows if "reminder" in p["after"]]
+    return dict(continued=len(trials), recovered=sum(t["verified"] for t in trials),
+                extra_tokens=sum(t["total_tokens"] - t["reminder"]["total_tokens"] for t in trials))
+
+
 def report(header, tasks, rows, excluded):
     groups = defaultdict(list)
     families = {}
@@ -388,12 +422,15 @@ def report(header, tasks, rows, excluded):
                 summaries[name][arm]["verified_by_call"] = verified_by_call(p[arm] for p in pairs)
         if "/" not in name:
             summaries[name]["ci95"] = intervals(pairs, families)
-    return dict(model=header["model"], thinking=header["thinking"], release=header["release"],
+    result = dict(model=header["model"], thinking=header["thinking"], release=header["release"],
                 environments=header.get("environments", dict.fromkeys(ARMS, "emend")),
                 excluded_pairs=len(excluded), all=summarize(rows), ci95=intervals(rows, families),
                 discarded_tokens={a: sum(p[a]["total_tokens"] or 0 for p in excluded) for a in ARMS},
                 retry_sensitivity=retry_sensitivity(rows, excluded),
                 groups=summaries)
+    if "after_reminder" in header:
+        result["reminder"] = reminder_summary(rows)
+    return result
 
 
 def regrade(tasks, rows, jobs, environments):

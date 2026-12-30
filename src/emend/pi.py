@@ -165,6 +165,11 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
                     if not calls and not cancelled and _proof_cancellation(msg, row):
                         cancelled = True
                         continue
+                    # A turn-end extension can continue a voluntary stop. Meter
+                    # the prefix once we actually see a further provider turn.
+                    if row.get("finish") == "stop":
+                        row.setdefault("continuations", []).append(dict(
+                            turns=row["turns"], calls=len(row["calls"]), total_tokens=row["total_tokens"]))
                     row["turns"] += 1
                     row["text"] = _visible(msg.get("content", []))
                     row["finish"] = msg.get("stopReason")

@@ -23,8 +23,11 @@ _OBSERVER = """
 import runpy, sys
 from benchmarks.agent import run
 run.run_agent = runpy.run_path(sys.argv.pop(1))["run_agent"]
+if policy := sys.argv.pop(1):
+    run.run_agent = runpy.run_path(policy)["attach"](run.run_agent)
 sys.exit(run.main())
 """
+REMINDER = Path(__file__).with_name("proof_reminder.py").resolve()
 
 
 def launcher():
@@ -159,6 +162,8 @@ def main():
     parser.add_argument("--per-suite", type=int, help="Sample this many tasks per split, language and suite")
     parser.add_argument("--thinking", default="low", choices=THINKING)
     parser.add_argument("--after-thinking", choices=THINKING, help="Override reasoning for the after arm only")
+    parser.add_argument("--after-reminder", action="store_true",
+                        help="Lean only. Remind the after arm once if it stops after a rejected proof")
     parser.add_argument("--before-env", choices=["emend", "raw"], default="emend",
                         help="Use raw for an active control without goal retrieval or structural edits")
     parser.add_argument("--model", default="gpt-6-luna")
@@ -184,6 +189,8 @@ def main():
         parser.error(str(exc))
     if not plan:
         parser.error("No tasks match this selection")
+    if args.after_reminder and any(not p["id"].startswith("lean/") for p in plan):
+        parser.error("--after-reminder requires a Lean-only task selection")
     thinking = args.thinking if args.after_thinking is None else dict(before=args.thinking, after=args.after_thinking)
     protocol = dict(schedule=plan, seed=args.seed, model=args.model, thinking=thinking,
                     jobs=args.jobs, release=release(*splits), budget=LONG,
@@ -192,6 +199,8 @@ def main():
                     implementations={a: identity(p, *splits) for a, p in versions.items()})
     if selection:
         protocol["selection"] = selection
+    if args.after_reminder:
+        protocol["after_reminder"] = sha256(REMINDER.read_bytes()).hexdigest()
     environments = dict(before=args.before_env, after="emend")
     if args.before_env != "emend":
         protocol["environments"] = environments
@@ -215,8 +224,9 @@ def main():
         def sample(arm, out):
             level = effort(thinking, arm)
             environment = environments[arm]
+            policy = str(REMINDER) if arm == "after" and args.after_reminder else ""
             result = checkout(
-                versions[arm], _OBSERVER, str(observer), "--long", "--arms", environment, "--jobs", "1",
+                versions[arm], _OBSERVER, str(observer), policy, "--long", "--arms", environment, "--jobs", "1",
                 "--tasks", name, "--suite", suite, "--language", language, "--split", spec["split"],
                 "--thinking", level, "--model", args.model, "--seed", str(args.seed), "--out", str(out),
             )

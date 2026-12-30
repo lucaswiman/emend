@@ -127,6 +127,33 @@ python -m benchmarks.compare_mcp --before "$base/f410a29" --after "$base/751ce73
   --jobs 5 --retries 2 --out "$base/predicate-train"
 ```
 
+### One reminder after a voluntary proof stop
+
+Six of the twelve unverified assisted sessions in `feedback-train` ended
+normally with at least three proof attempts, five calls, 1,200 output tokens
+and 90 seconds left. Test a single reminder in a separate diagnostic on
+all 56 original Mathlib-only Topology by Example exercises. These tasks are
+familiar. The reminder has no role in the selection above or the challenge.
+
+Use the selected revision for both arms. Run `reminder-low` with
+`--split all --languages lean --suites practice standalone checkpoints --seed 943127 --after-reminder`
+and the usual `--thinking low --jobs 5 --retries 2`. Only the second arm
+has the extra Pi extension. The protocol pins its digest. If a proof has
+been rejected and the model voluntarily stops without a terminal result,
+the extension offers one further chance to continue. It suggests isolating
+the first open goal. The model can still stop. The heuristic above motivated
+the experiment and does not filter the sessions.
+
+Use the same session, worker, history and cumulative limits throughout.
+Keep every failure. Report paired completion and total tokens over all 56
+tasks. Also report how many treatment sessions continued, how many of those
+verified, and the incremental provider tokens from the first stop onward.
+This last comparison uses the actual prefix of each continued session.
+It describes the effect on those attempts independently of variation between
+the two fresh samples. The archive retains prefix turns, calls and usage.
+Offline replay checks the tool interactions and proofs. A fresh language
+model run is needed to observe a stop or decision to continue.
+
 ### Building the challenge control
 
 The old runner predates the new split. To build the **before** side of

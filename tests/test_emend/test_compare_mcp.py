@@ -135,6 +135,69 @@ def test_audit_enforces_isolation_metering_and_complete_pairs():
         validate([pair, replaced], plan, "low")
 
 
+def test_proof_reminder_hook_only_continues_one_nonterminal_stop():
+    import json
+    import shutil
+    import subprocess
+    from benchmarks.proof_reminder import HOOK
+
+    if not shutil.which("node"):
+        pytest.skip("Node is required to execute Pi hooks")
+    script = """
+let callback
+const hook = (await import("data:text/javascript," + encodeURIComponent(SOURCE))).default
+function session() {
+  hook({on(name, fn) { if (name === "turn_end") callback = fn }})
+  return callback
+}
+const stop = {message: {stopReason: "stop"}, outcome: "completed", entries: [1], toolResults: []}
+function result(text, isError = false, toolName = "mcp__emend__prove") {
+  return {...stop, toolResults: [{toolName, isError, content: [{type: "text", text}]}]}
+}
+const rejected = result("Rejected. 1 attempt left.")
+for (const event of [result("VERIFIED"), result("Rejected. 0 attempts left.\\nerror"),
+                     result("Rejected.", true), result("Rejected.", false, "search")]) {
+  const turn = session()
+  if (turn(event) || turn(stop)) throw Error("unjustified reminder")
+}
+const turn = session()
+for (const event of [stop, rejected, {...stop, continue: true}, {...stop, outcome: "aborted"},
+                     {...stop, message: {stopReason: "length"}}]) {
+  if (turn(event)) throw Error("premature reminder")
+}
+const next = turn(stop)
+if (!next.continue || next.entries[0] !== 1 || next.entries[1].type !== "custom_message"
+    || turn(rejected) || turn(stop)) throw Error("missing or repeated reminder")
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script.replace("SOURCE", json.dumps(HOOK))],
+                   check=True)
+
+
+def test_reminder_is_metered_only_after_a_rejected_proof():
+    from benchmarks.agent.curriculum import digest
+    from benchmarks.compare_results import reminder_summary, validate
+
+    plan = [{"id": "lean/practice/test", "order": ["after", "before"]}]
+    prefix = dict(turns=2, calls=1, total_tokens=22)
+    rejected = dict(name="prove", error=False, rejected=True, feedback=digest("Rejected. 1 attempt left."))
+    accepted = dict(name="prove", error=False, feedback=digest("VERIFIED"))
+    after = dict(_observed("A", 45, True), turns=3, reported_turns=3, provider_levels={"low": 3},
+                 actions=[rejected, accepted], reminder=prefix)
+    pair = dict(plan[0], attempt=0, before=_observed("B", 20, False), after=after)
+    assert validate([pair], plan, "low", reminder=True) == ([pair], [])
+    assert reminder_summary([pair]) == dict(continued=1, recovered=1, extra_tokens=23)
+    with pytest.raises(ValueError, match="reminder"):
+        validate([pair], plan, "low")
+    with pytest.raises(ValueError, match="reminder"):
+        validate([dict(pair, before=after, after=pair["before"])], plan, "low", reminder=True)
+    for update in (dict(calls=0), dict(calls=2), dict(turns=3), dict(total_tokens=45), dict(calls=True)):
+        with pytest.raises(ValueError, match="reminder"):
+            validate([dict(pair, after=dict(after, reminder=prefix | update))], plan, "low", reminder=True)
+    for action in [accepted, dict(rejected, error=True), dict(rejected, name="search")]:
+        with pytest.raises(ValueError, match="reminder"):
+            validate([dict(pair, after=dict(after, actions=[action]))], plan, "low", reminder=True)
+
+
 def test_savings_include_failed_episodes_and_distinguish_common_successes():
     from benchmarks.compare_results import summarize, intervals
 
@@ -355,7 +418,7 @@ def test_lower_effort_requires_confirmation_on_each_turn_of_the_correct_arm():
             validate([pair], plan, levels)
 
 
-@pytest.mark.parametrize("control", ["emend", "raw"])
+@pytest.mark.parametrize("control", ["emend", "raw", "reminder"])
 @pytest.mark.parametrize("split", ["dev", "challenge"])
 def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, monkeypatch, control, split):
     import json
@@ -378,6 +441,8 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
             "--split", split]
     if control == "raw":
         args.extend(["--before-env", control])
+    if control == "reminder":
+        args.extend(["--after-reminder", "--languages", "lean"])
     monkeypatch.setattr(sys, "argv", args)
     sent = {}
 
@@ -385,7 +450,11 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
         from subprocess import CompletedProcess
         sent[path.name] = flags[flags.index("--thinking") + 1]
         arm = flags[flags.index("--arms") + 1]
-        assert arm == (control if path.name == "before" else "emend")
+        assert arm == ("raw" if path.name == "before" and control == "raw" else "emend")
+        if control == "reminder" and path.name == "after":
+            assert Path(flags[1]).name == "proof_reminder.py"
+        else:
+            assert flags[1] == ""
         directory = Path(flags[flags.index("--out") + 1]) / (flags[flags.index("--tasks") + 1] + "-" + arm)
         directory.mkdir(parents=True)
         result = _observed(path.name, 30, True)
@@ -400,7 +469,8 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
     assert sent == header["thinking"] == {"before": "low", "after": "off"}
     assert header["release"] == release(split)
     assert {p["split"] for p in header["schedule"]} == {split}
-    assert header.get("environments", {}).get("before", "emend") == control
+    assert header.get("environments", {}).get("before", "emend") == ("raw" if control == "raw" else "emend")
+    assert ("after_reminder" in header) == (control == "reminder")
     assert header["launcher"] == compare_mcp.launcher()
     monkeypatch.setattr(sys, "argv", [*args, "--resume"])
     monkeypatch.setattr(compare_mcp, "launcher", lambda: {"pi": "different"})
