@@ -425,7 +425,10 @@ set ``EMEND_ANALYSIS_CACHE_DIR`` to a writable directory for the analysis
 store. It separates different project roots automatically.
 
 In a trusted Linux project, ``emend-pi`` starts a fresh agent with this
-profile and a private analysis cache. The project is mounted read-only
+profile and a private analysis cache. Pass ``--tools read,search,check`` to
+limit the tools. For standard schemas, use ``--profile core`` or a list
+that requires them, such as ``--tools search,transform``. Every tool must
+belong to one vocabulary. The project is mounted read-only
 unless ``--apply`` is given. Use ``--file`` for a staged syntax-checked
 edit or ``--proof`` for compiler verification of a single Lean proof.
 These focused modes supply their own tool sets.

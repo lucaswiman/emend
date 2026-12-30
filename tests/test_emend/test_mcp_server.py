@@ -1710,3 +1710,45 @@ def test_focused_editor_pages_large_unicode_sources_like_project_read(tmp_path, 
     for offset in (-1, False):
         with pytest.raises(ToolError):
             asyncio.run(app.call_tool("read", {"offset": offset}))
+
+
+@pytest.mark.parametrize("options,expected", [
+    ([], ["--profile", "agent"]),
+    (["--tools", "read,edit"], ["--profile", "agent", "--tools", "read,edit"]),
+    (["--tools", "search"], ["--profile", "agent", "--tools", "search"]),
+    (["--profile", "core", "--tools", "search"], ["--profile", "core", "--tools", "search"]),
+    (["--tools", "search,transform"], ["--profile", "core", "--tools", "search,transform"]),
+    (["--profile", "expert"], ["--profile", "expert"]),
+])
+def test_pi_wrapper_uses_one_project_profile(tmp_path, monkeypatch, options, expected):
+    import shlex
+    from emend import pi
+
+    def launch(args, **kwargs):
+        worker = shlex.split(args[args.index("--mcp") + 1])
+        assert worker[worker.index("mcp") + 1:] == expected
+        return {"status": "ok", "text": "done"}
+
+    monkeypatch.setattr(sys, "argv", ["emend-pi", *options, "--project", str(tmp_path), "review"])
+    monkeypatch.setattr(pi, "run_agent", launch)
+    assert pi.main() == 0
+
+
+@pytest.mark.parametrize("options", [
+    ["--profile", "agent", "--tools", "transform"],
+    ["--profile", "core", "--tools", "rewrite"],
+    ["--tools", "read,transform"],
+    ["--tools", "unknown"],
+    ["--proof", ""],
+    ["--profile", ""],
+    ["--profile", "expert", "--proof", "a.lean::f[proof]"],
+    ["--profile", "agent", "--file", "example.py"],
+])
+def test_pi_wrapper_rejects_mixed_profiles_before_starting_a_session(monkeypatch, options):
+    from emend import pi
+
+    monkeypatch.setattr(sys, "argv", ["emend-pi", *options, "review"])
+    monkeypatch.setattr(pi, "run_agent", lambda *a, **kw: pytest.fail("unexpected model call"))
+    with pytest.raises(SystemExit) as exc:
+        pi.main()
+    assert exc.value.code == 2

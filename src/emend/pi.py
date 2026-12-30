@@ -47,7 +47,8 @@ def runtime() -> tuple[Path, list[Path]]:
     ]))
 
 
-def command(project: Path, tools: list[str] | None, flags: list[str], *, apply: bool) -> list[str]:
+def command(project: Path, tools: list[str] | None, flags: list[str], *, apply: bool,
+            profile: str = "agent") -> list[str]:
     python, packages = runtime()
     project = project.resolve(strict=True)
     if not project.is_dir():
@@ -69,7 +70,9 @@ def command(project: Path, tools: list[str] | None, flags: list[str], *, apply: 
         "; os.environ['EMEND_ANALYSIS_CACHE_DIR'] = tempfile.mkdtemp(prefix='emend-')" +
         "; from emend.cli import main; main()"
     )
-    selection = ["--profile", "agent"] if tools is None else ["--tools", ",".join(tools)]
+    selection = ["--profile", profile]
+    if tools is not None:
+        selection.extend(["--tools", ",".join(tools)])
     server = [str(python), "-I", "-B", "-c", bootstrap, "tool", "mcp", *selection]
     return [*args, "--mcp", "emend=" + shlex.join(server), "--", *flags]
 
@@ -261,7 +264,8 @@ def main():
     group.add_argument("--system-prompt")
     group.add_argument("--system-file", type=Path)
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--tools", help="Select standard MCP tools by name instead of the compact agent profile")
+    parser.add_argument("--profile", help="Project MCP profile (default agent). Use core for standard schemas.")
+    scope.add_argument("--tools", help="Comma-separated project tools from one profile, e.g. read,search,edit")
     scope.add_argument("--proof", metavar="SELECTOR", help="Focus on file.lean::theorem[proof]")
     scope.add_argument("--file", type=Path, help="Stage a syntax-checked edit to one supported source file")
     parser.add_argument("--attempts", type=int, default=16, help="Proof submissions in --proof mode")
@@ -273,27 +277,33 @@ def main():
     args = parser.parse_args()
     if importlib.util.find_spec("mcp") is None:
         parser.error("Install emend[mcp] or run make test-mcp and use .venv-mcp/bin/emend-pi")
-    from emend.mcp.dispatch import _ALL_TOOLS
+    from emend.mcp.dispatch import PROFILES, _resolve_profile_tools
     tools = [name.strip() for name in args.tools.split(",")] if args.tools is not None else None
     if min(args.timeout, args.max_calls, args.max_output, args.attempts) <= 0:
         parser.error("Session limits must be positive")
-    if tools is not None and not set(tools).issubset(_ALL_TOOLS):
-        parser.error(f"Choose tools from {', '.join(sorted(_ALL_TOOLS))}")
+    if args.profile is not None and (args.proof is not None or args.file is not None):
+        parser.error("--file and --proof have their own tools. Omit --profile.")
     try:
         prompt = args.system_file.read_text() if args.system_file else args.system_prompt
         task = sys.stdin.read() if args.task == "-" else args.task
-        if args.proof:
+        if args.proof is not None:
             from emend.pi_lean import solve
             result = solve(args, task, prompt)
         elif args.file:
             result = edit_file(args, task, prompt)
         else:
-            default = DEFAULT_PROMPT if tools is None else CUSTOM_TOOLS_PROMPT
+            # A legacy selection such as search,transform still uses standard
+            # schemas. Resolve shared names against the compact profile first.
+            profile = args.profile
+            if profile is None:
+                profile = "agent" if tools is None or set(tools) <= PROFILES["agent"] else "core"
+            _resolve_profile_tools(profile, tools)
+            default = DEFAULT_PROMPT if profile == "agent" and tools is None else CUSTOM_TOOLS_PROMPT
             system = (prompt or default) + (
                 "\nSave each requested change with apply=true. A preview never changes the file." if args.apply else
                 "\nThe project is read-only. Use dry runs only.")
             flags = agent_args(args.model, args.thinking, system, task)
-            cmd = command(args.project, tools, flags, apply=args.apply)
+            cmd = command(args.project, tools, flags, apply=args.apply, profile=profile)
             result = run_agent(cmd, timeout=args.timeout, cwd=args.project,
                                max_calls=args.max_calls, max_output=args.max_output)
         if result.get("model") and result["model"] != args.model:

@@ -11,7 +11,7 @@ def test_isolated_invocation(tmp_path):
     project = tmp_path / "my work"
     project.mkdir()
     flags = agent_args("gpt-6-luna", "low", "special instructions", "fix this")
-    cmd = command(project, ["search", "transform"], flags, apply=False)
+    cmd = command(project, ["search", "transform"], flags, apply=False, profile="core")
     assert cmd[0] == "pi-sandbox"
     assert cmd[1:3] == ["--ro", str(project)]
     assert "--rw" not in cmd
@@ -22,6 +22,7 @@ def test_isolated_invocation(tmp_path):
     assert cmd[cmd.index("--tools")+1] == "mcp__emend__*"
     assert cmd[-2:] == ["--", "fix this"]
     assert "search,transform" in cmd[cmd.index("--mcp")+1]
+    assert "--profile core" in cmd[cmd.index("--mcp")+1]
     compact = command(project, None, flags, apply=False)
     assert "--profile agent" in compact[compact.index("--mcp")+1]
     assert "EMEND_ANALYSIS_CACHE_DIR" in compact[compact.index("--mcp")+1]
