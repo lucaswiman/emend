@@ -51,6 +51,7 @@ def test_selective_migrations_over_stdio(tmp_path, monkeypatch, profile):
         if case.scope != "project":
             continue
         lang = detect_language(case.name)
+        assert lang is not None, case.name
         for i, (source, expected) in enumerate(zip(variants(case.source), variants(case.expected), strict=True)):
             path = root / lang / "папка α" / str(i) / case.name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,7 +62,8 @@ def test_selective_migrations_over_stdio(tmp_path, monkeypatch, profile):
             locations.extend((str(path), m.line, m.col, lang) for m in matches)
 
     def check_tree(expected):
-        assert {path: path.read_bytes() for path in before} == expected
+        files = (p for p in root.rglob("*") if p.is_file() and p != rules)
+        assert {path: path.read_bytes() for path in files} == expected
 
     async def exercise():
         params = StdioServerParameters(
