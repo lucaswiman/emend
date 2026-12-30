@@ -675,6 +675,28 @@ def test_search_summary_empty_glob_returns_empty(tmp_path):
     ) == ""
 
 
+def test_auto_pattern_keeps_all_explicit_file_scopes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for i in range(3):
+        (tmp_path / f"s{i}.py").write_text(f"run({i})\n")
+    result = search(mode="auto", query="run($X)", files=["s0.py", "s1.py"], output="count")
+    assert result == "2"
+    result = search(query="run($X)", files=["s0.py", ".", "*.py"], output="json")
+    assert [m["code"] for m in json.loads(result)["matches"]] == ["run(0)", "run(1)", "run(2)"]
+
+
+def test_summary_shares_cli_depth_and_selector_for_single_and_mixed_scopes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "one.py").write_text("class Client:\n    def send(self): pass\nclass Ignored: pass\n")
+    (tmp_path / "two.lean").write_text("namespace Foo\ntheorem wins : True := trivial\nend Foo\n")
+    shallow = search(mode="summary", query="Client", files=["one.py"], depth="1")
+    assert "Client" in shallow and "send" not in shallow and "Ignored" not in shallow
+    outline = search(mode="summary", files=["one.py", "two.lean", "*.py"], output="summary::flat")
+    assert outline.count("def Client.send(") == 1 and "Foo.wins" in outline
+    agent = _agent_tools()["search"]
+    assert "Foo.wins" in agent(".") and "send" in agent("one.py")
+
+
 @pytest.mark.parametrize("tool,options", [
     ("transform", {"within": "f"}),
     ("transform", {"selector": "sample.py::f"}),

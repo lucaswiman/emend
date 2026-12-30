@@ -15,11 +15,9 @@ PageOffset = Annotated[StrictInt, Field(ge=0)]
 
 def source_files(paths, *, language=None, strict=True):
     """Resolve supported paths consistently across project actions."""
-    from emend.cli_base import resolve_files, resolve_file_scopes
+    from emend.cli_base import resolve_files
     from emend.language_registry import is_source_file, matches_language
 
-    if not strict:
-        return resolve_file_scopes(paths or ["."], language=language)[0]
     if paths is None:
         paths = ["."]
     if not paths or any(not str(path).strip() for path in paths):
@@ -29,13 +27,13 @@ def source_files(paths, *, language=None, strict=True):
     selected = {}
     for path in paths:
         files, _ = resolve_files(str(path), language=language)
-        if not files or any(not f.is_file() or not is_source_file(f) for f in files):
+        if strict and (not files or any(not f.is_file() or not is_source_file(f) for f in files)):
             raise ToolError(f"Expected an existing source file or scope containing source files: {path!r}.")
         for file in files:
             if language is not None and not matches_language(file, language):
                 raise ToolError(f"{file} does not match language {language!r}.")
             selected.setdefault(file.resolve(), file)
-    return list(selected.values())
+    return [selected[key] for key in sorted(selected)]
 
 
 class EmendServer(MCPServer):

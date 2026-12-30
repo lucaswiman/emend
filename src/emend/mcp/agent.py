@@ -82,7 +82,7 @@ def _text_search(query: str, path: str) -> str:
     needle = normalize_newlines(query)
     rows = []
     size = 0
-    for file in sorted(source_files([path])):
+    for file in source_files([path]):
         text = file.read_text(encoding="utf-8")
         line, start = 1, 0
         while (pos := text.find(needle, start)) >= 0:
