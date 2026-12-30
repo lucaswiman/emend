@@ -135,6 +135,32 @@ def test_schedule_is_indexable_and_keeps_training_separate():
     with pytest.raises(ValueError):
         select(suite="checkpoints")
     assert sum(manifest()["counts"].values()) == len(ids)
+    train[0].files.clear()
+    assert select()[0].files
+
+
+def test_live_runner_uses_same_train_tasks_limits_and_bundled_index(tmp_path, monkeypatch):
+    import sys
+    from benchmarks.agent import run
+    from benchmarks.agent.curriculum import select, index_for, release
+    calls = []
+
+    def fake(task, arm, out, index, model, thinking, budget):
+        calls.append((task, index, budget))
+        return {"status": "ok"}
+
+    task = select(suite="workbook")[0]
+    out = tmp_path / "fresh"
+    monkeypatch.setattr(run, "episode", fake)
+    monkeypatch.setattr(run, "runtime", lambda t: {"pinned": 1})
+    monkeypatch.setattr(sys, "argv", ["run", "--split", "train", "--suite", task.suite,
+                                      "--tasks", task.name, "--out", str(out)])
+    assert run.main() == 0
+    assert calls == [(task, index_for(task), run.LONG)] * 2
+    manifest = json.loads((out / "manifest.json").read_bytes())
+    assert manifest["runtime"] == {"pinned": 1} and manifest["release"] == release()
+    with pytest.raises(FileExistsError):
+        run.main()
 
 
 def test_bridges_to_topology_are_unhinted_mathlib_training_tasks():

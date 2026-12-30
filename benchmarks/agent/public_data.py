@@ -38,10 +38,6 @@ def canonical(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
-def write_rows(path, rows):
-    path.write_bytes("".join(canonical(r) + "\n" for r in rows).encode())
-
-
 def read_rows(name):
     return [json.loads(line) for line in (DATA / (name + ".jsonl")).read_bytes().split(b"\n") if line]
 
@@ -203,7 +199,7 @@ def validate_lean(row, index):
     from .run import LONG, worker
     from .tasks import public_lean
 
-    task = public_lean(row, "workbook")
+    task = public_lean(row, index.stem)
     with tempfile.TemporaryDirectory(prefix="emend-validate-") as tmp:
         path = Path(tmp) / "task"
         write_sources(path, task.files)
@@ -243,6 +239,9 @@ def build_indices(output):
             # These catalogs were frozen before directional metadata.
             for row in rows:
                 row.pop("transfer", None)
+                if name == "topology":
+                    # The initial guided runs also predated single-space chains.
+                    row.pop("unary", None)
         compare_snapshot("signatures/" + name, rows, output)
 
 

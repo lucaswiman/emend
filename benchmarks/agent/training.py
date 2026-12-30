@@ -43,17 +43,13 @@ def _steps(n):
 
 
 def _prime(n):
-    primes = []
+    from math import isqrt
+
     x = 1
-    while len(primes) < n:
+    while n:
         x += 1
-        for p in primes:
-            if p*p > x:
-                break
-            if x % p == 0:
-                break
-        if not primes or p*p > x:
-            primes.append(x)
+        if all(x % p for p in range(2, isqrt(x) + 1)):
+            n -= 1
     return x
 
 

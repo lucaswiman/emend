@@ -188,10 +188,14 @@ def test_infrastructure_replacements_are_whole_pairs(tmp_path):
         load_block([trial, write("leak", 1)])
     with pytest.raises(ValueError):
         load_block([trial, write("changed", 6, code="2")])
+    data = json.loads((fix / "manifest.json").read_text())
+    (fix / "manifest.json").write_text(json.dumps({**data, "model": "different"}))
+    with pytest.raises(ValueError, match="Unexpected model"):
+        load_block([fix])
 
 
 def test_efficiency_does_not_reward_abandoning_a_task():
-    from benchmarks.agent.score import efficiency
+    from benchmarks.agent.score import efficiency, prefix
 
     rows = []
     for i, (base, assisted) in enumerate([(9, 2), (None, None), (None, 1), (2, None)]):
@@ -203,6 +207,14 @@ def test_efficiency_does_not_reward_abandoning_a_task():
     stats = efficiency(rows)
     assert stats["family_gain"] == 2.0
     assert stats["family_p"] == 0.5
+    assert prefix(rows, 2)["emend"] == 2
+    assert prefix(rows, 2)["raw"] == 1
+    assert prefix(rows, 10)["raw"] == 2
+    with pytest.raises(ValueError):
+        prefix(rows, 11)
+    rows[-1]["first_success"] = 1
+    assert prefix(rows, 2)["emend"] == 2  # Failed independent audit
+    rows[-1]["first_success"] = None
     rows[-1].update(verified=True)
     with pytest.raises(ValueError):
         efficiency(rows)

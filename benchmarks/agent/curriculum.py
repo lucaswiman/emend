@@ -1,6 +1,6 @@
 """The versioned curriculum. Selection is explicit and independent of RNG state."""
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import lru_cache
 from hashlib import sha256
 import json
@@ -35,12 +35,12 @@ def _all():
         records.extend(code_training(language))
     if len({t.id for t in records}) != len(records):
         raise ValueError("Duplicate task id")
-    return sorted(records, key=lambda t: t.id)
+    return tuple(records)
 
 
 def select(*, split="train", language=None, suite=None, level=None):
     """Controller objects include private tests. Hand only observations to a policy."""
-    matches = [t for t in _all() if t.split == split
+    matches = [replace(t, files=t.files.copy()) for t in _all() if t.split == split
                and (language is None or t.language == language)
                and (suite is None or t.suite == suite)
                and (level is None or t.level == level)]
@@ -58,7 +58,7 @@ def schedule(tasks, seed, epoch=0):
 
 def manifest():
     """Lock the actual starter, prompt, graders and examples, including held-out rows."""
-    rows = _all()
+    rows = sorted(_all(), key=lambda t: t.id)
     counts = Counter("/".join((t.split, t.language, t.suite)) for t in rows)
     return {
         "version": VERSION,

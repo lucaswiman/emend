@@ -9,13 +9,11 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 
-import emend
 from emend.pi import agent_args, run_agent
 from emend.pi_sandbox import connection, python_command
-from .isolate import offline, read_sources, write_sources
-from .programs import programs, SUFFIX
-from .public_data import read_rows
-from .tasks import TASKS, public_lean, workbook
+from .curriculum import index_for, release, select
+from .isolate import offline, read_sources, runtime, write_sources
+from .programs import SUFFIX
 
 
 DIR = Path(__file__).resolve().parent
@@ -150,9 +148,10 @@ def episode(task, arm, out, index, model, thinking, budget):
                         raise ValueError("Source changed during proof search")
                 else:
                     result["files"] = files
-                result.update(grade(task, arm, files, proof, index, budget))
                 if task.language != "lean" and result["status"] != "ok":
                     result.update(verified=False, reason="Session ended at a budget limit")
+                else:
+                    result.update(grade(task, arm, files, proof, index, budget))
             result["end"] = sha(files)
     except Exception as error:
         result.update(status="error", error=str(error), verified=False)
@@ -166,10 +165,14 @@ def episode(task, arm, out, index, model, thinking, budget):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--split", default="dev", choices=["dev", "test"])
+    parser.add_argument("--split", default="dev", choices=["train", "dev", "test"])
     parser.add_argument("--language", default="lean", choices=["lean", *SUFFIX])
-    parser.add_argument("--suite", choices=["topology", "routes", "transfers", "checkpoints"], default="topology")
-    parser.add_argument("--long", action="store_true", help="40 calls, 16 proofs, 12k tokens, 15 min")
+    parser.add_argument("--suite", help="Defaults to topology for Lean and editing for code. Required for train.")
+    parser.add_argument("--level", type=int)
+    length = parser.add_mutually_exclusive_group()
+    length.add_argument("--long", dest="short", action="store_false", help="40 calls, 16 proofs, 12k tokens, 15 min (default)")
+    length.add_argument("--short", action="store_true", help="Original pilot limits of 9 calls and 4 proofs")
+    parser.set_defaults(short=False)
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--index", type=Path)
     parser.add_argument("--model", default="gpt-6-luna")
@@ -178,38 +181,36 @@ def main():
     parser.add_argument("--seed", type=int, default=301)
     parser.add_argument("--arms", nargs="+", default=["raw", "emend"], choices=["raw", "emend"])
     args = parser.parse_args()
-    budget = LONG if args.long else SHORT
-    if args.suite == "checkpoints":
-        tasks = [public_lean(row, "checkpoints") for row in read_rows("tbe")]
-    elif args.language == "lean":
-        tasks = TASKS if args.suite == "topology" else workbook(args.suite.capitalize())
-    else:
-        tasks = programs(args.language)
-    selected = [t for t in tasks if t.split == args.split and t.language == args.language
-                and (not args.tasks or t.name in args.tasks)]
-    if not selected or (args.tasks and len(selected) != len(set(args.tasks))):
+    budget = SHORT if args.short else LONG
+    if args.split == "train" and not args.suite:
+        parser.error("Choose one training suite with --suite")
+    suite = args.suite or ("topology" if args.language == "lean" else "editing")
+    try:
+        tasks = select(split=args.split, language=args.language, suite=suite, level=args.level)
+    except ValueError as error:
+        parser.error(str(error))
+    selected = [t for t in tasks if not args.tasks or t.name in args.tasks]
+    if not selected or (args.tasks and len(selected) != len(args.tasks)):
         parser.error("No matching task or invalid split")
-    if args.language == "lean" and (not args.index or not args.index.is_file()):
-        parser.error("Supply the signatures via --index")
+    if args.language != "lean" and args.index:
+        parser.error("Only Lean uses a signature index")
+    index = args.index.resolve() if args.index else index_for(selected[0])
+    if index and not index.is_file():
+        parser.error(f"No such signature index: {index}")
     if len(set(args.arms)) != len(args.arms) or args.jobs < 1:
         parser.error("Provide distinct arms and a positive number of jobs")
-    args.out.mkdir(parents=True, exist_ok=False, mode=0o700)
     rng = random.Random(args.seed)
     rng.shuffle(selected)
     schedule = [(task, arm) for task in selected for arm in rng.sample(args.arms, len(args.arms))]
-    package = Path(emend.__file__).resolve().parent
-    sources = [*DIR.glob("*.py"), *DIR.glob("*.lean"), *package.glob("pi*.py"),
-               *package.joinpath("mcp").glob("*.py"), *package.glob("languages/lean/*.*"),
-               package / "transform/verification.py"]
     manifest = {"schedule": [(t.name, a) for t, a in schedule],
                 "seed": args.seed, "model": args.model, "budget": budget,
                 "thinking": args.thinking, "jobs": args.jobs,
-                "code": {str(p.relative_to(DIR if p.is_relative_to(DIR) else package)): sha(p.read_text())
-                         for p in sorted(sources) if p.suffix in (".py", ".lean", ".toml")},
-                "index_sha256": sha(args.index.read_text()) if args.index else None}
+                "release": release(), "runtime": runtime(selected[0]), "suite": suite,
+                "index_sha256": hashlib.sha256(index.read_bytes()).hexdigest() if index else None}
+    args.out.mkdir(parents=True, exist_ok=False, mode=0o700)
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        fs = [pool.submit(episode, t, a, args.out, args.index, args.model, args.thinking, budget)
+        fs = [pool.submit(episode, t, a, args.out, index, args.model, args.thinking, budget)
               for t, a in schedule]
     return int(any(f.result()["status"] == "error" for f in fs))
 

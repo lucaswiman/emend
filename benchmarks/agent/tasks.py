@@ -1,9 +1,12 @@
 """New statements over the public API of Topology by Example. No solutions here."""
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import emend.emend_core as core
 
+
+@lru_cache
 def header(book):
     """Use the exact import block of a reviewed workbook, excluding its introduction."""
     source = Path(__file__).with_name(book + ".lean").read_text()

@@ -11,6 +11,8 @@ import zipfile
 LANGUAGES = {"css", "datalog", "html", "jinja2", "lean", "python", "rust", "sql", "typescript"}
 LANGUAGE_RESOURCES = {f"emend/languages/{lang}/config.toml" for lang in LANGUAGES} | {
     "emend/languages/lean/Verify.lean",
+    "emend/languages/lean/Premises.lean",
+    "emend/languages/lean/premises.py",
     "emend/languages/lean/plugin.py",
     "emend/languages/lean/verification.py",
 }
@@ -19,10 +21,12 @@ SMOKE = '''
 from pathlib import Path
 import sys
 import emend
+from emend.pi import main as run_pi
 from emend.language_registry import load_config
 from emend.duplicate import query_duplicates
 
 assert Path(emend.__file__).resolve().parent == Path(sys.argv[1]) / "emend"
+assert callable(run_pi)
 for language in sys.argv[2:]:
     assert load_config(language)["language"]["name"] == language
 from emend.language_plugins import load_plugin

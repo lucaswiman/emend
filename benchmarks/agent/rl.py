@@ -1,71 +1,19 @@
 """Model-independent, synchronous RL environment over the real emend MCP tools."""
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
-from functools import lru_cache
-from hashlib import sha256
-from importlib.metadata import version
 import json
-import os
 from pathlib import Path
-import platform
-import subprocess
 import tempfile
 from types import SimpleNamespace
 
 from .curriculum import digest, index_for, release, schedule, select
-from .isolate import read_sources, write_sources
+from .isolate import read_sources, runtime, write_sources
 from .public_data import canonical
 from .run import grade, LONG, system, worker
 
 FORMAT = "emend-rl-v1"
 FINISH = {"name": "finish", "description": "End the episode and grade the current submission.",
           "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}}
-
-
-@lru_cache(maxsize=1)
-def _implementation():
-    import emend
-    repo = Path(__file__).resolve().parents[2]
-    directories = (Path(__file__).parent, Path(emend.__file__).parent, repo / "rust/src")
-    return digest([(i, str(p.relative_to(root)), sha256(p.read_bytes()).hexdigest())
-                   for i, root in enumerate(directories) for p in sorted(root.rglob("*"))
-                   if p.suffix in {".py", ".rs", ".lean", ".toml"}])
-
-
-@lru_cache
-def _runtime(language, project):
-    def output(*args):
-        return subprocess.check_output(args, text=True, timeout=30).strip()
-
-    values = {"python": platform.python_version(), "machine": platform.machine(),
-              "bubblewrap": output("bwrap", "--version"),
-              "implementation": _implementation(),
-              **{package: version(package) for package in ("mcp", "anyio", "emend", "jsonschema")}}
-    if language == "lean":
-        values["lean"] = output("lean", "--version")
-        for part in os.environ.get("LEAN_PATH", "").split(os.pathsep):
-            path = Path(part)
-            if not part or tuple(path.parts[-4:]) != (".lake", "build", "lib", "lean"):
-                continue
-            if (path / "TopologyByExample").exists() and not project:
-                continue
-            if path.is_dir():
-                # Record the actual dependency revisions, never absolute checkout paths.
-                root = path.parents[3]
-                if (root / ".git").exists() or (root.parent / ".git").exists():
-                    name = "topology-by-example" if (path / "TopologyByExample").exists() else root.name
-                    values[name] = output("git", "-C", str(root), "rev-parse", "HEAD")
-    elif language == "typescript":
-        values.update(node=output("node", "--version"), tsc=output("tsc", "--version"))
-    elif language == "rust":
-        values.update(rustc=output("rustc", "--version"), gcc=output("gcc", "-dumpfullversion"))
-    else:
-        values["candidate"] = output("/usr/bin/python3", "--version")
-    return values
-
-
-def runtime(task):
-    return _runtime(task.language, task.suite in {"topology", "routes", "transfers"})
 
 
 @contextmanager
@@ -117,8 +65,9 @@ class EmendEnv:
         self._config = dict(filters, arm=arm, max_calls=max_calls, attempts=attempts)
         self._seed = seed
         self._next = 0
+        self._epoch = None
         self._stack = None
-        self._finished = False
+        self._record = {}
         self._arm = arm
         self._budget = dict(max_calls=max_calls, attempts=attempts)
         self._release = release()
@@ -146,9 +95,11 @@ class EmendEnv:
         if type(position) is not int or position < 0:
             raise ValueError("Episode must be a nonnegative integer")
         epoch, offset = divmod(position, len(self._tasks))
-        task = schedule(self._tasks, self._seed, epoch)[offset]
+        if self._epoch != (self._seed, epoch):
+            self._order = schedule(self._tasks, self._seed, epoch)
+            self._epoch = (self._seed, epoch)
         self._next = position + 1
-        return task, position
+        return self._order[offset], position
 
     def _remaining(self):
         limits = {"calls": self._calls}
@@ -158,7 +109,7 @@ class EmendEnv:
 
     def reset(self, *, seed=None, options=None):
         self.close()
-        self._finished = False
+        self._record = {}
         if seed is not None:
             if type(seed) is not int:
                 raise ValueError("Seed must be an integer")
@@ -234,14 +185,13 @@ class EmendEnv:
             audit = grade(task, self._arm, files, proof, self._index, self._budget)
             reward = float(audit["verified"])
             self._record["submission"] = digest([files, proof])
-            self._finished = True
         transition = dict(action=action, observation=obs, reward=reward, terminated=terminated,
                           truncated=truncated, info=info)
         self._record["steps"].append(deepcopy(transition))
         return obs, reward, terminated, truncated, info
 
     def trace(self):
-        if not self._finished:
+        if "submission" not in self._record:
             raise RuntimeError("Only completed episodes can be replayed")
         return deepcopy(self._record)
 
@@ -258,12 +208,12 @@ def replay(record):
             if canonical(record[key]) != canonical(env._record[key]):
                 raise ValueError(f"Replay mismatch at {key}")
         for i, step in enumerate(record["steps"], 1):
-            if env._finished:
+            if "submission" in env._record:
                 raise ValueError(f"Unexpected step {i} after termination")
             env.step(step["action"])
             if canonical(step) != canonical(env._record["steps"][-1]):
                 raise ValueError(f"Replay mismatch at step {i}")
-        if not env._finished or canonical(env.trace()) != canonical(record):
+        if "submission" not in env._record or canonical(env._record) != canonical(record):
             raise ValueError("Replay did not match final submission or termination")
         return env.trace()
 

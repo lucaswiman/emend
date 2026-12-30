@@ -1,0 +1,150 @@
+"""Recompute the published paired results, optionally regrading submissions offline."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+from statistics import median
+
+from .curriculum import digest, index_for, select
+from .public_data import canonical
+from .run import grade, sha, system
+from .score import efficiency, load_block, paired, prefix
+
+
+RESULTS = Path(__file__).with_name("results")
+
+
+def export(root, output):
+    """Reduce the original logs to tool counts, resource use and final submissions only."""
+    studies = [
+        ("lean-main", "topology", "958404b", []),
+        ("lean-long", "topology", "a8e025a", []),
+        ("routes-main", "routes", "f922044", []),
+        ("checkpoints-main", "checkpoints", "559f2fa", ["checkpoints-frontier-pair"]),
+        ("transfers-main", "transfers", "8fc3125", []),
+        ("code-main-python", "editing", "7282c6e", []),
+        ("code-main-rust", "editing", "7282c6e", []),
+        ("code-main-typescript", "editing", "7282c6e", ["ts-origin-pair"]),
+    ]
+    output.mkdir(exist_ok=False, parents=True)
+    for name, suite, revision, replacements in studies:
+        dirs = [root / location for location in [name, *replacements]]
+        active, excluded = load_block(dirs)
+        manifests = [json.loads((directory / "manifest.json").read_bytes()) for directory in dirs]
+        metadata = {k: manifests[0][k] for k in ("budget", "seed", "model", "thinking", "index_sha256")}
+        metadata["budget"].setdefault("attempts", 4)
+        metadata.update(suite=suite, revision=revision, language=active[0]["language"],
+                        jobs=[m["jobs"] for m in manifests], code=digest(manifests[0]["code"]))
+        tasks = {t.name: t for t in select(split="test", language=metadata["language"], suite=suite)}
+        index = index_for(next(iter(tasks.values())))
+        if index and sha(index.read_text()) != metadata["index_sha256"]:
+            raise ValueError(f"Unexpected signature catalog for {name}")
+        records = []
+        for group, rows in (("scored", active), ("excluded", excluded)):
+            for r in rows:
+                task = tasks[r["task"]]
+                if (sha(task.files) != r["start"] or sha([task.prompt, task.tests]) != r["task_hash"]
+                        or system(task, metadata["budget"]) != r["system"]):
+                    raise ValueError(f"Task or prompt drift for {task.id}")
+                tally = Counter(c["tool"].removeprefix("mcp__emend__") for c in r["calls"])
+                submission = r.get("proof")
+                if task.language == "lean" and group == "scored":
+                    accepted = [(i, c["args"]["proof"]) for i, c in enumerate(r["calls"], 1)
+                                if c["tool"] == "mcp__emend__prove" and c.get("result") == "VERIFIED"
+                                and c.get("error") is False]
+                    if next(iter(accepted), (None, None)) != (r.get("first_success"), submission):
+                        raise ValueError(f"Unmatched proof record for {task.id}")
+                if task.language != "lean" and "files" in r:
+                    submission = r["files"][json.loads(task.tests)["file"]]
+                record = {k: r[k] for k in ("task", "arm", "verified", "status", "output", "seconds")}
+                record.update(session=digest(r["session"]), tools=dict(tally),
+                              first_success=r.get("first_success"), submission=submission,
+                              warnings=len(r.get("warnings", [])), group=group)
+                records.append(record)
+        metadata.update(rows_sha256=digest(records))
+        with (output / (name + ".jsonl")).open("x") as f:
+            for obj in [metadata, *records]:
+                print(canonical(obj), file=f)
+
+
+def blocks(directory=RESULTS):
+    """Validate the archive, including session uniqueness across blocks and exclusions."""
+    seen = set()
+    for path in sorted(directory.glob("*.jsonl")):
+        header, *records = map(json.loads, path.read_bytes().splitlines())
+        if digest(records) != header["rows_sha256"]:
+            raise ValueError(f"Changed results in {path.name}")
+        tasks = {t.name: t for t in select(split="test", language=header["language"], suite=header["suite"])}
+        active = []
+        for row in records:
+            if not row["session"] or row["session"] in seen:
+                raise ValueError("Repeated session")
+            seen.add(row["session"])
+            if row["group"] == "excluded":
+                continue
+            task = tasks[row["task"]]
+            active.append(dict(row, budget=header["budget"], family=task.family, language=task.language))
+        if {r["task"] for r in active} != set(tasks):
+            raise ValueError(f"Incomplete coverage for {path.name}")
+        yield path.stem, header, tasks, active
+
+
+def summary(rows):
+    lean = rows[0]["language"] == "lean"
+    result = {"completion": paired(rows)}
+    tokens = {arm: {r["task"]: r["output"] for r in rows if r["verified"] and r["arm"] == arm}
+              for arm in ("raw", "emend")}
+    both = tokens["raw"].keys() & tokens["emend"].keys()
+    if both:
+        result["paired_token_saving"] = median(tokens["raw"][k] - tokens["emend"][k] for k in both)
+    if lean:
+        result["saved"] = efficiency(rows)
+        if rows[0]["budget"]["max_calls"] == 9:
+            result["pilot"] = prefix(rows, 4)
+    for arm in ("raw", "emend"):
+        data = [r for r in rows if r["arm"] == arm]
+        result[arm] = dict(calls=median(sum(r["tools"].values()) for r in data),
+                           tokens=median(r["output"] for r in data),
+                           seconds=median(r["seconds"] for r in data),
+                           voluntary_failures=sum(r["status"] == "ok" and not r["verified"] for r in data),
+                           warned=sum(r["warnings"] > 0 for r in data),
+                           assisted=sum(bool(r["tools"].get("goals" if lean else "rewrite")) for r in data))
+    return result
+
+
+def regrade(task, row):
+    files = task.files.copy()
+    proof = row["submission"]
+    if task.language != "lean":
+        files[json.loads(task.tests)["file"]] = proof
+        proof = None
+    audit = grade(task, row["arm"], files, proof, index_for(task), row["budget"])
+    if audit["verified"] != row["verified"]:
+        raise ValueError(f"Grade changed for {task.id} {row['arm']}: {audit}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--export", type=Path, help="Original directories, only for regenerating this archive")
+    parser.add_argument("--directory", type=Path, default=RESULTS)
+    parser.add_argument("--regrade", action="store_true", help="Run offline compilers on every submission")
+    parser.add_argument("--jobs", type=int, default=2)
+    args = parser.parse_args()
+    if args.export:
+        export(args.export, args.directory)
+    for name, header, tasks, rows in blocks(args.directory):
+        print(name, canonical(summary(rows)), flush=True)
+        if header["suite"] == "editing":
+            for kind in ("migration", "repair"):
+                subset = [r for r in rows if bool(json.loads(tasks[r["task"]].tests)["endpoint"])
+                          == (kind == "migration")]
+                print(kind, canonical(summary(subset)), flush=True)
+        if args.regrade:
+            with ThreadPoolExecutor(args.jobs) as pool:
+                list(pool.map(lambda r: regrade(tasks[r["task"]], r), rows))
+            print(name, len(rows), "outcomes checked", flush=True)
+
+
+if __name__ == "__main__":
+    main()

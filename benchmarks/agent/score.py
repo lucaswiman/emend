@@ -20,7 +20,11 @@ def load_block(directories, control="raw", treatment="emend"):
     protocol = None
     for number, directory in enumerate(directories):
         manifest = json.loads((directory / "manifest.json").read_text())
-        settings = {k: manifest.get(k) for k in ("model", "thinking", "budget", "code", "index_sha256")}
+        fixed = ("model", "thinking", "budget", "code", "index_sha256", "seed",
+                 "runtime", "release", "suite")
+        settings = {k: manifest.get(k) for k in fixed}
+        if "runtime" in manifest:
+            settings["jobs"] = manifest["jobs"]
         if protocol is not None and protocol != settings:
             raise ValueError("Replacement changed the evaluation protocol")
         protocol = settings
@@ -30,6 +34,9 @@ def load_block(directories, control="raw", treatment="emend"):
             raise ValueError(f"Results do not match the schedule in {directory}")
         incoming = defaultdict(dict)
         for row in records:
+            for key in ("model", "thinking", "budget"):
+                if key in manifest and row.get(key) != manifest[key] and row["status"] != "error":
+                    raise ValueError(f"Unexpected {key} in {directory}")
             task, arm = row["task"], row["arm"]
             session = row.get("session")
             if (session and session in sessions) or arm in incoming[task]:
@@ -52,7 +59,7 @@ def load_block(directories, control="raw", treatment="emend"):
     data = [r for pair in pairs.values() for r in pair.values()]
     if any(r["status"] == "error" for r in data):
         raise ValueError("Unresolved infrastructure failure. Replace the full pair.")
-    paired(data, control, treatment)
+    _matched(data, control, treatment)
     return data, excluded
 
 
@@ -70,13 +77,33 @@ def _matched(rows, control, treatment):
         pairs[r["task"]][r["arm"]] = r
     if not pairs:
         raise ValueError("No results")
+    matched = []
     for key, pair in pairs.items():
         if set(pair) != {control, treatment}:
             raise ValueError(f"Missing counterpart for {key}")
         a, b = pair[control], pair[treatment]
         if any(a.get(k) != b.get(k) for k in MATCH):
             raise ValueError(f"Unmatched pair for {key}")
-        yield a, b
+        matched.append((a, b))
+    return matched
+
+
+def _proof_cost(row):
+    cap = row["budget"]["max_calls"]
+    if not row["verified"]:
+        return cap + 1
+    first = row["first_success"]
+    if type(first) is not int or not 1 <= first <= cap:
+        raise ValueError("Missing or out-of-range first success")
+    return first
+
+
+def prefix(rows, calls, control="raw", treatment="emend"):
+    """Score independently verified Lean successes within a fixed prefix of each session."""
+    if type(calls) is not int or calls < 1 or any(
+            r["language"] != "lean" or calls > r["budget"]["max_calls"] for r in rows):
+        raise ValueError("Choose a Lean proof cutoff within the original call budget")
+    return paired([dict(r, verified=_proof_cost(r) <= calls) for r in rows], control, treatment)
 
 
 def paired(rows, control="raw", treatment="emend"):
@@ -97,18 +124,9 @@ def paired(rows, control="raw", treatment="emend"):
 
 def efficiency(rows, control="raw", treatment="emend"):
     """Restricted calls saved. Equivalent to summing the success-rate difference over all prefixes."""
-    def cost(row):
-        cap = row["budget"]["max_calls"]
-        if not row["verified"]:
-            return cap + 1
-        first = row["first_success"]
-        if type(first) is not int or not 1 <= first <= cap:
-            raise ValueError("Missing or out-of-range first success")
-        return first
-
     families = defaultdict(list)
     for a, b in _matched(rows, control, treatment):
-        families[a["family"]].append(cost(a) - cost(b))
+        families[a["family"]].append(_proof_cost(a) - _proof_cost(b))
     return _clustered(families)
 
 
@@ -137,6 +155,7 @@ if __name__ == "__main__":
     parser.add_argument("directories", nargs="+", type=Path, help="Main block followed by replacement pairs")
     parser.add_argument("--control", default="raw")
     parser.add_argument("--treatment", default="emend")
+    parser.add_argument("--prefix", type=int, help="Also score a Lean call cutoff, e.g. 4 for the pilot")
     args = parser.parse_args()
     data, excluded = load_block(args.directories, args.control, args.treatment)
     if excluded:
@@ -145,4 +164,6 @@ if __name__ == "__main__":
         rows = [r for r in data if r["language"] == lang]
         print(lang, paired(rows, args.control, args.treatment))
         if lang == "lean":
+            if args.prefix is not None:
+                print(f"Within {args.prefix} calls", prefix(rows, args.prefix, args.control, args.treatment))
             print("Restricted calls saved", efficiency(rows, args.control, args.treatment))
