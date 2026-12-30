@@ -53,10 +53,42 @@ EXAMPLES = {
 }
 
 
-def cases():
+# Lookalikes make a global text replacement give a wrong but parseable result.
+_NESTED = "old(inc(n)) + old(n * 2)"
+_MIGRATE = (_CALLS + " Leave comments and strings alone.",
+            {_NESTED: "modern(inc(n), 1) + modern(n * 2, 1)"})
+SELECTIVE = {
+    "python": (f'def run(n):\n    """Example: old(n * 2)"""\n    return {_NESTED}\n', *_MIGRATE),
+    "rust": (f'// old(inc(n))\nfn run(n: i64) -> i64 {{ {_NESTED} }}\n', *_MIGRATE),
+    "typescript": (f'const hint = "old(n * 2)";\nfunction run(n) {{ return {_NESTED}; }}\n', *_MIGRATE),
+    "lean": ("def inc (x : Nat) := x + 1\ndef step (x : Nat) := x + 2\n"
+             "-- inc 3 is an example\ndef pair := (inc 3, inc (2 + 5))\n",
+             "Use step instead of inc in both parts of pair. Preserve the comment and other definitions.",
+             {"(inc 3, inc (2 + 5))": "(step 3, step (2 + 5))"}),
+    "sql": ("SELECT lower(name), lower(trim(email)), 'lower(name)' FROM users;\n",
+            "Replace the two calls to lower with upper, preserving the string literal.",
+            {"lower(name), lower(trim(email))": "upper(name), upper(trim(email))"}),
+    "html": ('<main><p>Hi <em>A</em></p><p>B</p><p class="note">C</p></main>\n',
+             "Change the two paragraphs with no attributes to strong tags. Retain their nested markup.",
+             {"<p>Hi <em>A</em></p><p>B</p>": "<strong>Hi <em>A</em></strong><strong>B</strong>"}),
+    "css": ('/* .old */\n.old { color: red; }\n.old:hover { color: blue; }\n.older { content: ".old"; }\n',
+            "Rename class old to fresh in both selectors. Preserve the comment, string and older.",
+            {".old {": ".fresh {", ".old:hover": ".fresh:hover"}),
+    "jinja2": ("{# {{ old(user.name) }} #}\n<b>{{ old(user.name) }}</b>\n{{ old(user.city) }}\n",
+               "Call modern instead of old in both rendered expressions. Preserve the Jinja comment.",
+               {"<b>{{ old": "<b>{{ modern", "old(user.city)": "modern(user.city)"}),
+    "datalog": (".decl old(n:number)\n.decl current(n:number)\n.decl seen(n:number)\n"
+                "old(1).\nold(2).\nseen(X) :- old(X).\n",
+                "Move the two old facts to current. Preserve all declarations and the rule.",
+                {"old(1)": "current(1)", "old(2)": "current(2)"}),
+}
+SUITES = {"basic": EXAMPLES, "selective": SELECTIVE}
+
+
+def cases(suite="basic"):
     for scope in ("project", "file"):
         for lang in sorted(get_all_languages()):
-            source, task, edits = EXAMPLES[lang]
+            source, task, edits = SUITES[suite][lang]
             expected = source
             for old, new in edits.items():
                 expected = expected.replace(old, new)
@@ -92,10 +124,10 @@ def run(case, thinking):
                                            "reasoning", "total_tokens", "status")})
 
 
-def audit(rows, thinking="low"):
+def audit(rows, thinking="low", *, suite="basic"):
     seen = set()
     successes = 0
-    for case, row in zip(cases(), rows, strict=True):
+    for case, row in zip(cases(suite), rows, strict=True):
         if ((row["scope"], row["name"]) != (case.scope, case.name)
                 or not row["session"] or row["session"] in seen):
             raise ValueError("Changed case order or missing or reused session")
@@ -105,7 +137,7 @@ def audit(rows, thinking="low"):
             successes += 1
         else:
             print("Failed", case.scope, case.name)
-    print(f"{thinking=}, {successes}/{len(rows)} exact edits, {sum(r['total_tokens'] for r in rows)} tokens")
+    print(f"{suite} {thinking=}, {successes}/{len(rows)} exact edits, {sum(r['total_tokens'] for r in rows)} tokens")
     return successes == len(rows)
 
 
@@ -113,26 +145,32 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--run", action="store_true", help="Sample fresh Pi sessions and save the results")
+    parser.add_argument("--suite", choices=SUITES, help="Use selective to include similar sites that must stay unchanged")
     parser.add_argument("--thinking", choices=THINKING, help="Use this setting when sampling or require it in an archive")
     args = parser.parse_args()
-    plan = digest([asdict(c) for c in cases()])
     if args.run:
         thinking = args.thinking or "low"
+        suite = args.suite or "basic"
+        plan = digest([asdict(c) for c in cases(suite)])
         with args.archive.open("x") as stream:
             manifest = dict(implementation=_implementation(), launcher=launcher(), model=DEFAULT_MODEL,
-                            thinking=thinking, plan=plan)
+                            thinking=thinking, suite=suite, plan=plan)
             print(json.dumps(manifest), file=stream, flush=True)
-            for case in cases():
+            for case in cases(suite):
                 row = run(case, thinking)
                 print(case.scope, case.name, row["status"], passed(case, row), row["total_tokens"], flush=True)
                 print(json.dumps(row), file=stream, flush=True)
     header, *rows = map(json.loads, args.archive.read_bytes().splitlines())
+    suite = header.get("suite", "basic")
+    if suite not in SUITES or args.suite and args.suite != suite:
+        parser.error("Unexpected editing suite")
+    plan = digest([asdict(c) for c in cases(suite)])
     if header["model"] != DEFAULT_MODEL or header["plan"] != plan:
         parser.error("Unexpected model or changed examples")
     thinking = header.get("thinking", "low")  # Original extension probes always sampled at low.
     if thinking not in THINKING or args.thinking and args.thinking != thinking:
         parser.error("Unexpected thinking setting")
-    return int(not audit(rows, thinking))
+    return int(not audit(rows, thinking, suite=suite))
 
 
 if __name__ == "__main__":

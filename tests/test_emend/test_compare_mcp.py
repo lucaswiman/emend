@@ -320,12 +320,13 @@ def test_client_preflight_never_skips_later_feedback_or_grading(monkeypatch):
         replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
 
 
-def test_live_examples_cover_every_extension_and_require_actual_edits():
+@pytest.mark.parametrize("suite", ["basic", "selective"])
+def test_live_examples_cover_every_extension_and_require_actual_edits(suite):
     from emend.language_registry import get_all_languages, get_extensions
     from emend.emend_core import validate_syntax
     from benchmarks.mcp_examples import cases, passed
 
-    cases_by_id = list(cases())
+    cases_by_id = list(cases(suite))
     expected = {(scope, "sample." + ext) for scope in ("file", "project")
                 for lang in get_all_languages() for ext in get_extensions(lang)}
     assert {(c.scope, c.name) for c in cases_by_id} == expected
@@ -343,12 +344,30 @@ def test_live_examples_cover_every_extension_and_require_actual_edits():
         assert not passed(case, dict(result, status="timeout"))
 
 
+def test_each_selective_edit_has_a_single_structural_solution(tmp_path):
+    from benchmarks.mcp_examples import cases
+    from emend.language_registry import detect_language
+    from emend.transform import replace_pattern
+
+    rules = {lang: ("old($X)", "modern($X, 1)") for lang in ("python", "typescript", "rust")}
+    rules.update(lean=("inc $X", "step $X"), sql=("lower($X)", "upper($X)"),
+                 html=("<p>$...X</p>", "<strong>$...X</strong>"), css=(".old", ".fresh"),
+                 jinja2=("old", "modern"), datalog=("old($X).", "current($X)."))
+    for case in cases("selective"):
+        if case.scope == "project":
+            path = tmp_path / case.name
+            path.write_text(case.source)
+            _, count = replace_pattern(*rules[detect_language(path)], str(path), strict=True, apply=True)
+            assert count == 2 and path.read_text() == case.expected, case.name
+
+
 def test_example_audit_rejects_duplicate_or_incomplete_sessions():
     from benchmarks.mcp_examples import cases, audit
 
     rows = [dict(_observed(str(i), 120, True), scope=c.scope, name=c.name, source=c.expected, files=[c.name])
             for i, c in enumerate(cases())]
     assert audit(rows)
+    assert not audit(rows, suite="selective")
     with pytest.raises(ValueError, match="provider level"):
         audit(rows, "off")
     assert audit([dict(r, provider_levels={"none": 1}, reasoning=0) for r in rows], "off")

@@ -131,4 +131,8 @@ python -m benchmarks.mcp_examples "$base/extensions.jsonl" --run
 python -m benchmarks.mcp_examples "$base/extensions-off.jsonl" --run --thinking off
 ```
 
-For the lower setting use `--thinking low --after-thinking off --seed 55459`. For the active control use `06766bf` on both sides and `--before-env raw --thinking off --seed 617993`. Give each run a fresh output path. For a short check, add `--limit 4` to the paired command. To complete that same schedule, replace `--limit 4` with `--resume` and keep the other inputs identical. Export requires the complete schedule. The extension checks test both Pi editing modes against exact expected bytes and a Tree-sitter parse. They are independent of the gym.
+For the lower setting use `--thinking low --after-thinking off --seed 55459`. For the active control use `06766bf` on both sides and `--before-env raw --thinking off --seed 617993`. Give each run a fresh output path. For a short check, add `--limit 4` to the paired command. To complete that same schedule, replace `--limit 4` with `--resume` and keep the other inputs identical. Export requires the complete schedule.
+
+### Extension checks
+
+Run `python -m benchmarks.mcp_examples PATH.jsonl --run --thinking off` once with `--suite basic` and once with `--suite selective`, using different paths. Each suite uses a fresh project for each of the 19 extensions in each of the two editing modes. These small checks allow 12 calls and 180 seconds. The second suite includes comments, strings, nested expressions and similar names to leave untouched. Every case has a single structural rewrite that changes exactly two sites. Luna can choose its own tools. Check every file against exact expected bytes and a Tree-sitter parse, and require no extra files. Both suites are separate from the 855 gym tasks. Recheck an existing archive by omitting `--run`.
