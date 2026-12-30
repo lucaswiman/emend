@@ -23,7 +23,7 @@ Offline replay matched the gym directly on 854 original sessions and 850 revised
 
 ## Training experiments
 
-These are paired tuning runs. None of these sessions contribute to the complete comparisons. The code experiments reused a fixed selection of 33 training tasks. The Lean experiments used the same 36 training tasks with thinking off. Every pair and every repetition started with fresh sessions.
+These are paired tuning runs. None of these sessions contribute to the complete comparisons. The code experiments reused a fixed selection of 33 training tasks. The first two Lean experiments reused 36 training tasks with thinking off. Every pair and every repetition started with fresh sessions.
 
 | Change | Solved before → after | Total tokens before → after | Saved overall | Saved on common successes |
 |---|---:|---:|---:|---:|
@@ -32,8 +32,11 @@ These are paired tuning runs. None of these sessions contribute to the complete 
 | Show starter, start with an edit, restrict whole programs to `write` | 33 → 33 | 71,853 → 47,625 | 33.7% | 33.7% |
 | Compact Lean proof feedback and preview conjunctions | 32 → 33 | 750,460 → 552,814 | 26.3% | 6.3% |
 | Rank Lean names and label partial matches | 33 → 33 | 701,215 → 645,430 | 8.0% | −16.4% |
+| Stop Pi on terminal proof feedback | 12 → 11 | 233,993 → 234,237 | −0.10% | 10.90% |
 
 Simply including the starter left 23 initial reads in 33 tasks. Directing the policy to start with an edit and giving complete-program tasks a single checked submission tool eliminated all 33 initial reads. Calls fell from 66 to 35. In the Lean pilots, a small number of long proofs changed the totals substantially. The search experiment does not establish a token saving from ranking alone.
+
+The termination pilot used a separate sample of 12 training tasks at reasoning off. On the new side Pi stopped at the first verified answer in all 11 successes, with provider-request counts matching metered turns. On the missed task Luna ended its own session with one attempt left. The hook never fired there. One workbook proof took 46,844 tokens on the new side compared with 1,365 before. Total usage was essentially flat. All 24 sessions replayed exactly, and the common grader independently confirmed the outcomes and all 84 rejected attempts.
 
 ## File and project editing
 

@@ -26,6 +26,7 @@ The model alias is `gpt-6-luna` through Pi 1.12.0 and `pi-sandbox`. The runner c
 | `proof-train` | `204d1d8` | `6677b21` | off → off | 9171 | 2 | Lean sample |
 | `lookup-train` | `6677b21` | `b274031` | off → off | 9171 | 3 | Lean sample |
 | `brief-train` | `d83840f` | `1a309ba` | off → off | 30011 | 2 | All Lean training |
+| `stop-train` | `817af2a` | `e11b48f` | off → off | 999107 | 2 | 4 per Lean training suite |
 
 The first comparison holds the prompts fixed while pruning the file tools and changing proof feedback. The two direct comparisons include the revised MCP, prompts, starter presentation, and automatic checks. The control comparison keeps the revision and system prompt fixed. `--before-env raw` removes goal-directed retrieval, expanded imported search, structural rewriting and repeated-call hints. The raw policy retains literal edits, checks and compiler feedback. Input/output tasks present the same `write` action to both sides and serve as a negative control.
 
@@ -62,6 +63,14 @@ python -m benchmarks.compare_results "$d/direct-low.jsonl.gz" \
 python -m benchmarks.compare_results "$d/direct-low.jsonl.gz" --regrade --jobs 3
 python -m benchmarks.mcp_examples "$d/extensions-06766bf.jsonl"
 python -m benchmarks.mcp_examples "$d/extensions-off-d83840f.jsonl" --thinking off
+```
+
+To verify session isolation across **all** paired archives, including training runs and superseded attempts, use Bash to pass each path once.
+
+```bash
+d=benchmarks/agent/results/mcp
+archives=("$d"/*.jsonl.gz)
+python -m benchmarks.compare_results "${archives[0]}" --disjoint-with "${archives[@]:1}"
 ```
 
 The archive loader reconstructs the schedule, checks its digest, validates every pair including exclusions, and rejects duplicate sessions or mismatched provider levels and counts. Regrading runs the independent grader on the recorded submissions and checks that rejected proof candidates still fail. Use the full RL examples for strict comparisons of all recorded observations, including the initial state and budgets.
