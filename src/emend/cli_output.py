@@ -3,12 +3,12 @@ from functools import partial
 from pathlib import Path
 
 
-def format_json(data: object) -> str:
-    return json.dumps(data, indent=2)
+def format_json(data: object, *, ensure_ascii: bool = True) -> str:
+    return json.dumps(data, indent=2, ensure_ascii=ensure_ascii)
 
 
-def emit_json(data: object) -> None:
-    print(format_json(data))
+def emit_json(data: object, *, ensure_ascii: bool = True) -> None:
+    print(format_json(data, ensure_ascii=ensure_ascii))
 
 
 _ANSI_RESET = "\033[0m"
@@ -40,6 +40,10 @@ def _print_pattern_match_code(
 
     start_line = match.line
     end_line = match.end_line or start_line
+    # A match ending at column zero excludes the following line.
+    ends_after_newline = match.end_col == 0 and end_line > start_line
+    if ends_after_newline:
+        end_line -= 1
 
     if file_path_str not in file_lines_cache:
         try:
@@ -62,18 +66,8 @@ def _print_pattern_match_code(
     for i in range(start_line, min(end_line + 1, len(lines) + 1)):
         line_text = lines[i - 1] if i <= len(lines) else ""
         if is_tty and col is not None and end_col_val is not None:
-            if start_line == end_line:
-                hl_start = col
-                hl_end = end_col_val
-            elif i == start_line:
-                hl_start = col
-                hl_end = len(line_text)
-            elif i == end_line:
-                hl_start = 0
-                hl_end = end_col_val
-            else:
-                hl_start = 0
-                hl_end = len(line_text)
+            hl_start = col if i == start_line else 0
+            hl_end = end_col_val if i == end_line and not ends_after_newline else len(line_text)
             hl_start = max(0, min(hl_start, len(line_text)))
             hl_end = max(hl_start, min(hl_end, len(line_text)))
             before = line_text[:hl_start]
@@ -114,3 +108,17 @@ def print_pattern_matches(matches, output: str, *, dedent: bool = False, is_tty:
         else:
             _print_pattern_match_code(file_path, match, file_lines, is_tty=is_tty, stream=stream)
     return count
+
+
+def format_proof_state(state: dict) -> str:
+    """Display each goal with its own hypotheses, preserving Lean's case names."""
+    blocks = []
+    for goal in state["goals"]:
+        lines = [f"case {goal['case']}"] if goal.get("case") else []
+        for name, typ in goal["hypotheses"].items():
+            value = goal.get("values", {}).get(name)
+            suffix = f" := {value}" if value is not None else ""
+            lines.append(f"{name} : {typ}{suffix}")
+        lines.append(f"⊢ {goal['goal']}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)

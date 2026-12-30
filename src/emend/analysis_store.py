@@ -33,7 +33,7 @@ from emend.symbol_projection import SymbolInfo, _symbol_info_view
 from emend.sqlite_writer import SQLiteWriter
 
 
-EXTRACTION_ARTIFACT_VERSION = "25"
+EXTRACTION_ARTIFACT_VERSION = "26"
 TYPE_FACTS_ARTIFACT_VERSION = "1"
 TYPE_RESULT_VERSION = 5  # FileTypes now carries failure diagnostics.
 logger = logging.getLogger(__name__)
@@ -119,10 +119,15 @@ def _canonical_paths(paths: Iterable[str]) -> Iterator[str]:
         yield os.path.realpath(candidate) if os.path.islink(candidate) else candidate
 
 
-def collect_symbol_info(filepath: Path, source: str) -> list[SymbolInfo]:
+def collect_symbol_info(filepath: Path, source: str, *, language: str | None = None) -> list[SymbolInfo]:
     """Project exact source into fresh, caller-owned lookup/index results."""
     store = AnalysisStore.existing_for_path(filepath) or AnalysisStore.open(filepath.parent)
-    return _symbol_info_view(store.symbols(source, filepath.suffix.lstrip('.') or 'py'), str(filepath))
+    from emend.language_registry import detect_language, grammar_extension, load_config
+    cfg = load_config(language or detect_language(filepath) or "python")
+    return _symbol_info_view(
+        store.symbols(source, grammar_extension(filepath, language)), str(filepath),
+        names_only=cfg.get("symbols", {}).get("parameter_names_only", False),
+    )
 
 
 
@@ -592,6 +597,8 @@ class AnalysisStore:
         # them again per file costs a system call per directory level.
         root = self.project_root.resolve()
         root_text = str(root)
+        from emend.language_plugins import compiler_index
+
         module_namers: dict[str, Callable[[str], str]] = {}
         contents: dict[str, str] = {}
         revisions: list[FileRevision] = []
@@ -631,6 +638,7 @@ class AnalysisStore:
                     before_id = self._stat_identity(before)
                     after_id = self._stat_identity(after)
                     if before_id == after_id:
+                        stat = after
                         identity = after_id
                         break
                 else:
@@ -639,9 +647,11 @@ class AnalysisStore:
                     continue
                 contents[file_path] = content
                 content_hash = hashlib.sha256(content.encode()).hexdigest()
+            index = compiler_index(configs.get(language))
             revisions.append(FileRevision(
                 root_text, file_path, content_hash, language, module_name,
                 analysis_config=configs.get(language),
+                version=index.version(root, Path(file_path), stat.st_mtime_ns) if index else None,
             ))
             observed[file_path] = (*identity, content_hash, language, module_name)
         self._save_observed_files(previous, observed)
@@ -1233,7 +1243,35 @@ class AnalysisStore:
                 graph.replace_extracted([], stored_paths=stored_paths)
                 for batch in batches:
                     graph.replace_extracted(link_extracted_files(batch, catalog), stored_paths=[])
-            graph.publish_snapshot(snapshot)
+                # The streaming indexer has already preserved the source text.
+                prepared = self._prepare_native_sources(
+                    [r for r in changed if r.origin == "disk" and r.version is not None],
+                    contents,
+                )
+
+            # Both extraction paths publish the same generation. Only a disk
+            # revision can have a matching compiler artifact.
+            from emend.language_plugins import compiler_index
+            invalid = graph.invalid_compiler_indexes() if previous is not None else set()
+            invalid.difference_update(removed, (r.file_path for r in changed))
+            references = []
+            for revision, stored_path, content in prepared:
+                if revision.origin != "disk" or revision.version is None:
+                    continue
+                provider = compiler_index(revision.analysis_config)
+                if provider is None:
+                    raise RuntimeError(f"No compiler index provider for {revision.language}")
+                rows = provider.read(revision, stored_path, content)
+                if rows is None:
+                    invalid.add(revision.file_path)
+                else:
+                    references.extend(rows)
+                if len(references) >= 10_000:
+                    graph.add_references_batch(references)
+                    references.clear()
+            if references:
+                graph.add_references_batch(references)
+            graph.publish_snapshot(snapshot, invalid)
             if previous is None:
                 graph.compact()
             graph.bind_snapshot(
@@ -1390,7 +1428,10 @@ class AnalysisStore:
                     revisions, base_snapshot_id=graph.snapshot.base_snapshot_id
                 )
                 detached.clear_snapshot_marker()
-                detached.publish_snapshot(snapshot)
+                detached.publish_snapshot(
+                    snapshot,
+                    invalid_indexes=graph.invalid_compiler_indexes() & {r.file_path for r in revisions},
+                )
                 detached.bind_snapshot(
                     snapshot,
                     source_overrides=getattr(graph, "_source_overrides", None),

@@ -55,7 +55,7 @@ def cli_error_handler():
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         raise typer.Exit(3)
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         raise typer.Exit(2)
     except Exception as e:
@@ -213,7 +213,20 @@ def format_module_rename_move(
     return "".join(parts) + "\nDry-run. Set apply=True to write changes."
 
 
-_state: dict[str, str] = {"language": "python"}
+_state: dict[str, str | None] = {"language": None}
+
+
+def target_language(*targets: str) -> str:
+    """Honor -L, infer an unambiguous target language, or default to python."""
+    from emend.language_registry import detect_language
+
+    if override := _state["language"]:
+        return override
+    paths = (target.partition("::")[0] for target in targets)
+    languages = {"python" if Path(path).is_dir() else detect_language(path) or "python" for path in paths}
+    if len(languages) > 1:
+        raise ValueError("Mixed-language file arguments require separate commands or an explicit --language")
+    return next(iter(languages), "python")
 
 
 @dataclass
@@ -230,6 +243,14 @@ class QueryShape:
 def detect_query_shape(query: str, path: str | None = None) -> QueryShape:
     """Detect whether a search query is a pattern, selector, or line selector."""
     is_line_selector = bool(_re_module.search(r":\d+(-\d+)?$", query))
+    if not is_line_selector and (path or (_state["language"] and not Path(query).exists())):
+        import emend.emend_core as core
+        from emend.language_registry import get_extensions
+
+        extensions = get_extensions(target_language(path) if path else target_language())
+        if extensions and core.is_scoped_expression(query, extensions[0]):
+            return QueryShape(query, path, True, False, False)
+
     is_pattern_mode = False
     has_selector = False
 
@@ -363,7 +384,7 @@ def _app_callback(
         typer.Option(
             "--language",
             "-L",
-            help="Source language (python, typescript, etc.). Default: python.",
+            help="Source language (python, typescript, rust, lean). Default: python for directories.",
         ),
     ] = None,
 ) -> None:
@@ -381,7 +402,7 @@ def _app_callback(
             datefmt="%H:%M:%S",
             stream=sys.stderr,
         )
-    _state["language"] = language or "python"
+    _state["language"] = language
 
 
 __all__ = [

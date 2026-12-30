@@ -184,6 +184,8 @@ Examples:
 Notes:
 
 - All write operations default to dry-run; add ``--apply`` to write changes.
+- For a trusted Lean project, :ref:`verify-lean-proof` describes how to
+  check an individual proof with ``edit set --verify`` before writing it.
 - Hidden aliases such as ``emend rm``, ``emend replace``, ``emend add``,
   ``emend rename``, and ``emend mv`` still work.
 
@@ -203,6 +205,8 @@ Subcommands:
 | Subcommand     | Description                                       |
 +================+===================================================+
 | ``refs``       | Find references to a symbol                       |
++----------------+---------------------------------------------------+
+| ``goals``      | Show initial Lean goals with the proof masked     |
 +----------------+---------------------------------------------------+
 | ``graph``      | Generate call graphs                              |
 +----------------+---------------------------------------------------+
@@ -228,6 +232,7 @@ Examples:
 .. code-block:: bash
 
    emend analyze refs src/api.py::process_request --calls-only
+   emend analyze goals 'Demo.lean::Demo.keep' --json
    emend analyze graph src/app.py --format dot
    emend analyze deadcode src/
    emend analyze deadcode src/ --include-test-references
@@ -241,6 +246,10 @@ Examples:
    emend analyze dupes src/                                   # scan whole tree
    emend dupes src/ --near                                    # near-clone review diffs
    emend analyze dupes --check-file src/emend/foo.py --json   # post-write hook
+
+Use ``analyze goals`` only on trusted projects. The command runs the
+project's Lean compiler. See :ref:`lean-goals` for the JSON format and an
+example of a failed tactic with its local context.
 
 ``analyze dupes`` detects exact structural duplicates (alpha-renamed AST
 subtrees) and sibling-sequence duplicates (shared statement runs across

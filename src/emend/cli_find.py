@@ -9,6 +9,7 @@ from emend import ast_commands
 from emend.cli_base import (
     _maybe_create_oracle,
     _state,
+    target_language,
     cli_error_handler,
     detect_query_shape,
     parse_where_clause,
@@ -16,7 +17,6 @@ from emend.cli_base import (
     resolve_files,
 )
 from emend.component_selector import parse_extended_selector
-from emend.errors import BUG_EXCEPTIONS
 from emend.language_registry import is_source_file
 from emend.transform import cmd_lookup, find_pattern_in_project
 
@@ -204,7 +204,7 @@ def search(
         if len(explicit_files) > 1:
             raise ValueError("--dsl currently accepts at most one file scope.")
         target_path = explicit_files[0] if explicit_files else query
-        _lang = _state["language"]
+        _lang = target_language()
         _dsl_files, _ = resolve_files(target_path, language=_lang)
 
         # Determine the search pattern
@@ -320,14 +320,16 @@ def search(
                 effective_matching = None
                 is_pattern_mode = True
 
-        # Bare name fallback: if query doesn't match a file/dir/glob,
-        # treat it as a symbol name and search across Python files.
+        # With an explicit file scope, glob characters belong to the
+        # symbol selector (including literal question marks in names).
         if not is_pattern_mode:
             _query_path = Path(query)
             if (not _query_path.exists()
                     and '/' not in query
                     and not is_source_file(query)
-                    and not ('*' in query or '?' in query)):
+                    and (explicit_files or ('*' not in query and '?' not in query))):
+                if len(explicit_files) > 1:
+                    raise ValueError("Multiple file scopes are only supported for pattern searches.")
                 scope_hint = explicit_files[0] if explicit_files else path
                 if scope_hint:
                     _p = Path(scope_hint)
@@ -411,81 +413,20 @@ def search(
                     "Use --output=selector instead."
                 )
 
-            # depth in summary mode = tree_depth
             tree_depth = int(depth[0]) if depth else None
+            file_scope, _, selector = query.partition("::")
+            summary_files, multi = resolve_files(file_scope, language=target_language(file_scope))
+            if not multi and not Path(file_scope).is_file():
+                raise FileNotFoundError(f"No such file or directory: {file_scope!r}")
 
-            file_for_summary = query
-            selector_for_summary = None
-            if has_selector:
-                parts = query.split('::', 1)
-                file_for_summary = parts[0]
-                selector_for_summary = parts[1] or None
-
-            file_path_obj = Path(file_for_summary)
-            _lang = _state["language"]
-            if file_path_obj.is_dir() or '*' in file_for_summary or '?' in file_for_summary:
-                files, _ = resolve_files(file_for_summary, language=_lang)
-                from emend import emend_core
-                from emend.transform import _find_source_root
-                from emend.language_registry import get_extensions, get_module_separator
-
-                # Single resolver for batch — extract the directory portion
-                # (for globs like "src/*.py", use the literal parent directory)
-                if '*' in file_for_summary or '?' in file_for_summary:
-                    _base_dir = str(Path(file_for_summary.split('*')[0].split('?')[0]).parent)
-                    if not Path(_base_dir).is_dir():
-                        _base_dir = "."
-                elif file_path_obj.is_file():
-                    _base_dir = str(file_path_obj.parent)
+            for file, symbols, separator in ast_commands.symbol_summaries(
+                summary_files, selector or None, language=_state["language"],
+            ):
+                print(f"\nModule: {file if multi else file_scope}")
+                if flat_output:
+                    ast_commands._print_symbol_flat(symbols, max_depth=tree_depth, separator=separator)
                 else:
-                    _base_dir = str(file_path_obj)
-                proj_root = _find_source_root(_base_dir, language=_lang)
-
-                # Use the first file's extension if available, or first extension from language
-                ext = None
-                if files:
-                    ext = files[0].suffix.lstrip('.')
-                if not ext:
-                    exts = get_extensions(_lang)
-                    if exts:
-                        ext = exts[0]
-
-                resolver = emend_core.PyScopeResolver(str(proj_root), extension=ext)
-                sep = get_module_separator(_lang)
-
-                for fp in files:
-                    file_str = str(fp)
-                    try:
-                        source = fp.read_text()
-                        resolver.index_file(file_str, source)
-
-                        symbol_dicts = resolver.get_symbols(file_str)
-                    except BUG_EXCEPTIONS:
-                        raise
-                    except Exception as e:
-                        logging.getLogger("emend.cli").warning("Failed to index %s: %s", file_str, e)
-                        continue
-
-                    module_path = ast_commands.derive_module_path(fp, proj_root, _lang)
-                    symbols = ast_commands.dicts_to_tree_symbols(symbol_dicts, module_path, separator=sep)
-                    print(f"\nModule: {file_str}")
-                    if symbols:
-                        if flat_output:
-                            ast_commands._print_symbol_flat(symbols, max_depth=tree_depth, separator=sep)
-                        else:
-                            ast_commands._print_symbol_tree(symbols, indent=1, max_depth=tree_depth)
-            else:
-                if not file_path_obj.exists():
-                    raise FileNotFoundError(f"No such file or directory: {file_for_summary!r}")
-                symbols = ast_commands.collect_symbols(
-                    file_for_summary, tree_depth=tree_depth, selector=selector_for_summary
-                )
-                print(f"\nModule: {file_for_summary}")
-                if symbols:
-                    if flat_output:
-                        ast_commands._print_symbol_flat(symbols, max_depth=tree_depth)
-                    else:
-                        ast_commands._print_symbol_tree(symbols, indent=1, max_depth=tree_depth)
+                    ast_commands._print_symbol_tree(symbols, indent=1, max_depth=tree_depth)
             return
 
         # ---- PATTERN MODE ----
@@ -494,7 +435,7 @@ def search(
             _t_search_start = _time.monotonic()
             _logger = logging.getLogger("emend.search")
             target_path = path or "."
-            _lang = _state["language"]
+            _lang = target_language(*(explicit_files or [target_path]))
 
             _t0 = _time.monotonic()
             if explicit_files:
@@ -578,7 +519,7 @@ def search(
 
         use_paths_only = (effective_output == "selector") and not json_output and not count_output
         use_metadata = (effective_output == "metadata")
-        _lang = _state["language"]
+        _lang = target_language(file_or_pattern)
 
         result = cmd_lookup(
             file_or_pattern=file_or_pattern,

@@ -279,11 +279,16 @@ def _filter_by_param(
     return False
 
 
-def query_symbols(filepath: Path, filters: QueryFilter, type_oracle: TypeOracle | None = None) -> list[SymbolInfo]:
+def query_symbols(
+    filepath: Path, filters: QueryFilter, type_oracle: TypeOracle | None = None, *,
+    source: str | None = None, language: str | None = None,
+) -> list[SymbolInfo]:
     """Query symbols from a file with filters.
 
     Args:
-        filepath: Path to Python file
+        filepath: Source file path
+        source: Optional snapshot shared with a pattern search or staged edit.
+        language: Override the language inferred from the file extension.
         filters: QueryFilter with search criteria
         type_oracle: Optional TypeOracle instance for type-aware filtering.
             When provided and --returns filter is used, symbols without
@@ -292,10 +297,11 @@ def query_symbols(filepath: Path, filters: QueryFilter, type_oracle: TypeOracle 
     Returns:
         List of matching SymbolInfo objects
     """
-    with open(filepath) as f:
-        source = f.read()
+    if source is None:
+        from emend.edit_session import read_source
+        source = read_source(filepath)
 
-    all_symbols = _collect_symbols(filepath, source)
+    all_symbols = _collect_symbols(filepath, source, language=language)
 
     # Build TypeOracle index for this file if needed for returns filtering
     file_types = None

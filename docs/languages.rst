@@ -2,14 +2,13 @@ Language Support
 ================
 
 emend provides multi-language support through a configuration-driven architecture
-built on `tree-sitter <https://tree-sitter.github.io>`_.  Adding a new language
-requires no changes to the core engine -- only configuration files and an
-optional Python plugin module.
+built on `tree-sitter <https://tree-sitter.github.io>`_. Each grammar is compiled into the Rust
+extension. TOML configuration and optional plugins describe how to use it.
 
 Built-in Languages
 ------------------
 
-emend ships with first-class support for three languages:
+Language capabilities vary by command.
 
 .. list-table::
    :header-rows: 1
@@ -23,13 +22,258 @@ emend ships with first-class support for three languages:
      - Full support: imports via AST, docstrings, patterns, scope resolution,
        type oracle integration, dead-code analysis.
    * - TypeScript / JavaScript
-     - ``.ts``, ``.tsx``, ``.js``, ``.jsx``
+     - ``.ts``, ``.tsx``, ``.js``, ``.jsx``, ``.mjs``, ``.cjs``
      - Symbols, patterns, scope resolution, JSDoc comment handling,
        import extraction, ``node_modules`` environment lookup.
    * - Rust
      - ``.rs``
      - Symbols, patterns, scope resolution, ``///`` doc comment handling,
        ``use`` import extraction, ``target/`` environment lookup.
+   * - Lean 4
+     - ``.lean``
+     - Experimental declaration selectors, structural search and edits, lint
+       rules, verified proof edits, compiler-backed references and impact analysis.
+
+The CLI infers the language from explicit file extensions. Directory searches
+and replacements default to Python. For files in different languages, run the
+command once per language. Use ``-L`` to choose a grammar explicitly.
+
+Lean 4
+------
+
+The bundled grammar supports common Lean 4 commands and terms. Structural
+operations run offline, even in a project that does not currently build.
+The CLI recognizes an explicit ``.lean`` file. Use ``-L lean`` before the command
+to search or check a directory.
+
+For example, save the following as ``Demo.lean``.
+
+.. code-block:: lean
+
+   namespace Demo
+
+   def twice (n : Nat) := n + n
+
+   theorem twice_zero : twice 0 = 0 := by rfl
+
+   theorem keep (P : Prop) : P → P := fun h => h
+
+   end Demo
+
+Inspect a declaration or match a term with a metavariable.
+
+.. code-block:: bash
+
+   emend find Demo.lean
+   emend find Demo.lean --kind theorem --output json
+   emend find Demo.lean --kind theorem --matching 'by rfl' --output selector
+   emend find 'Demo.lean::Demo.twice_zero[statement]'
+   emend find 'Demo.lean::Demo.twice_zero[proof]'
+   emend find 'twice $X' Demo.lean --output json
+   emend -L lean find 'theorem $N $...ARGS : $T := $P' . --output json
+   emend -L lean find sorry . --output location
+   emend -L lean find 'by $...STEPS' . --within theorem --output json
+
+For scripts, a declaration query with ``--output json`` returns a list
+with a reusable ``path``, the declaration kind and its line range. A
+component query returns a list of ``symbol`` and ``value`` pairs, even
+for a single proof. Directory and file glob component queries also include
+``file`` on each row.
+Pattern queries return ``count`` and ``matches``.
+
+Use the name as declared, including any enclosing namespaces. A named
+``section`` does not add a name segment. Reopening a namespace resumes the
+same path. The grammar groups ``lemma`` with ``theorem`` in summaries and
+``--kind`` filters. Patterns distinguish the literal keywords.
+
+* ``[statement]`` selects the explicit type after the colon.
+* ``[proof]`` selects the theorem's proof term, including ``by`` when present.
+* ``[body]`` selects the term after ``:=`` in a definition or theorem.
+* ``[binders]`` selects the whole binder group, including delimiters.
+* ``[attributes]`` selects existing attributes, including ``@[...]``.
+
+A single metavariable matches one syntax node. Use ``$...ARGS`` for zero
+or more binders and ``by $...STEPS`` for a tactic sequence. An unadorned
+theorem pattern leaves surrounding attributes and modifiers intact.
+Restrict matches with ``--within`` or ``--not-within`` and an enclosing
+node kind such as ``theorem``, ``example``, ``def`` or ``by``, or a complete
+pattern. A ``namespace`` or ``section`` command is a sibling of the declarations
+that follow it, so these commands cannot be used as enclosing filters.
+To select declarations by namespace, use a path such as
+``Demo.lean::Demo.*[proof]``. Preview an edit, then pass ``--apply`` to write it.
+
+.. code-block:: bash
+
+   emend edit set 'Demo.lean::Demo.twice_zero[proof]' 'by simp [twice]'
+   emend edit replace 'twice $X' '($X + $X)' Demo.lean
+
+For a migration between two APIs with the same argument order, put rules
+like these in ``.emend/rules.yaml`` and run ``emend -L lean check .``.
+Add ``--fix`` to apply the replacement and run ``lake build`` to check the
+result with Lean.
+
+.. code-block:: yaml
+
+   rules:
+     incomplete-proof:
+       language: lean
+       find: sorry
+       not-inside: example
+       message: Complete this proof
+     migrate-normalize:
+       language: lean
+       find: 'Old.normalize $X'
+       replace: 'New.normalize $X'
+       message: Use New.normalize
+
+.. _verify-lean-proof:
+
+Compiler-verified proof edits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use the Python CLI's ``--verify`` to check one named theorem or lemma before
+changing its proof. Preview the result first. Add ``--apply`` to recheck and
+write the change.
+
+.. code-block:: bash
+
+   emend edit set 'Demo.lean::Demo.twice_zero[proof]' 'by simp [twice]' --verify --json
+   emend edit set 'Demo.lean::Demo.twice_zero[proof]' 'by simp [twice]' --verify --apply
+
+The package includes a small Lean source helper. Verification uses the local
+``lean`` executable, or ``lake env lean`` in a Lake project. Install the
+toolchain specified in ``lean-toolchain`` and build imported modules first.
+The helper uses Lean's frontend APIs and has been tested with Lean 4.36.0,
+4.37.0-rc1 and 4.37.1. Ordinary structural commands can run without either
+executable.
+
+.. warning::
+
+   Only run ``--verify`` and ``analyze goals`` on trusted code. Lean tactics,
+   initializers and Lake configuration can execute code, even during a
+   preview. Run untrusted model attempts in an isolated environment.
+
+Emend selects the existing ``[proof]`` with the static grammar and sends the
+entire proposed file to Lean in memory. Lean elaborates the module, locates
+the selected theorem, and reports its declaration range and transitive
+axioms. Errors anywhere in the file reject the candidate. A proof depending
+on ``sorryAx`` fails even through another declaration or when warnings are
+disabled. Other axioms are reported and allowed. An unrelated admitted
+theorem may produce a warning. Run ``lake build`` separately to check dependent
+modules and refresh compiler indexes.
+
+With ``--apply``, emend checks that the file still matches the original
+snapshot before atomically replacing it. On POSIX, concurrent verified writers
+take an advisory lock for this step. Other editors can ignore that lock.
+A verified no-op leaves the file alone.
+The default timeout is 60 seconds. Override it with ``--verify-timeout 120``.
+Verification requires one exact proof selector. Wildcards, batches and the
+standalone Rust CLI do not support this mode.
+
+For scripts, ``--json`` returns ``selector``, ``verified``, ``applied``,
+``diff``, ``diagnostics`` and ``details``. Compiler diagnostics include
+one-based lines and zero-based columns when available. A checked theorem's
+details include the compiler version, theorem name and axioms. The command
+exits with 0 on success, 1 for a rejected candidate, 2 for invalid input or
+a verifier failure and 3 for a missing file. Failure never falls back to
+an unchecked write.
+
+.. _lean-goals:
+
+Lean proof states
+~~~~~~~~~~~~~~~~~
+
+Use the Python CLI to inspect what Lean expects before attempting a proof.
+Pass one exact theorem or lemma selector, optionally ending in ``[proof]``.
+
+.. code-block:: bash
+
+   emend analyze goals 'Demo.lean::Demo.keep' --json
+
+Emend replaces the existing proof with ``by sorry`` in memory and elaborates
+the module with the project's compiler. The command leaves the file alone
+and omits the original proof from the result. It can show goals despite
+errors in a different declaration. Verified edits still require the entire
+candidate module to pass. The default timeout is 60 seconds. Change it
+with ``--timeout``. Without ``--json`` the command prints the local context
+and target in Lean notation.
+
+.. code-block:: json
+
+   {
+     "selector": "Demo.lean::Demo.keep",
+     "proof_state": {
+       "phase": "initial", "line": 7, "column": 35,
+       "goals": [{"hypotheses": {"P": "Prop"}, "goal": "P → P"}]
+     }
+   }
+
+For feedback on a proposed proof, try a verified edit. This example
+introduces ``h`` and then supplies a proof of ``True`` where Lean expects ``P``.
+
+.. code-block:: bash
+
+   emend edit set 'Demo.lean::Demo.keep[proof]' 'by intro h; exact True.intro' --verify --json
+
+The command exits with 1. Alongside the compiler diagnostics, the same
+compiler run supplies ``details.proof_state`` when Lean has a goal to show.
+
+.. code-block:: json
+
+   {
+     "phase": "before", "line": 7, "column": 47,
+     "goals": [{"hypotheses": {"P": "Prop", "h": "P"}, "goal": "P"}]
+   }
+
+Here ``exact h`` would close the goal. For a retry, use the diagnostic and
+the goals. The verified edit's ``diff`` can contain the original solution,
+so omit it from model prompts.
+
+* ``initial`` shows the target at the start of the proof. ``before`` shows
+  the context at a failing tactic, term or explicit hole. ``after`` shows
+  the remaining goals of an incomplete tactic block.
+* Positions refer to the proposed file, with one-based lines and zero-based
+  character columns. Each goal has its own ordered ``hypotheses`` and may
+  include a ``case`` name and local definition ``values``. Lean formats the
+  types and distinguishes shadowed names.
+* A syntax error or a failure outside the selected proof can leave no
+  proof state. Check ``verified`` and ``diagnostics`` independently.
+
+Compiler references and impact
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Build the project with ``lake build`` first, or run
+``lean -i Demo.ilean Demo.lean`` for the standalone example. The Python
+CLI reads Lean's JSON reference indexes without invoking a compiler.
+
+.. code-block:: bash
+
+   emend analyze refs 'Demo.lean::Demo.twice'
+   emend analyze impact 'Demo.lean::Demo.twice' --json
+
+The example reports the use in ``Demo.twice_zero``. A reference with an
+enclosing declaration is stored as ``ref_kind = "dependency"`` and participates
+in transitive impact. These uses include statements and proof terms.
+They count as reads and do not populate the function call graph.
+As in other languages, fact names include the module name followed by
+the local selector path, so the fact name here is ``Demo.Demo.twice``.
+
+* Supported indexes are versions 5 and 6 in ``.lake/build/lib/lean``
+  (project-relative module paths) or beside the source. Files older than
+  their source, mismatched modules and unsaved editor buffers contribute
+  no compiler references. Rebuild after changes to imports or toolchains.
+  Missing or incomplete indexes can produce empty or partial results.
+  The CLI warns on standard error about missing indexes. The dead-code
+  detector skips Lean files because compiler usage data can be incomplete.
+* The static grammar cannot follow all custom notation, macros or tactic
+  extensions. Syntax recovery can miss declarations. When one unsupported
+  declaration disrupts the entire parse, emend tries once to resume at the
+  next top-level declaration. The skipped span contributes no matches.
+  Component selection rejects ambiguous declarations and declarations
+  with parse errors. Structural edits skip compiler checks by default.
+* Semantic rename, move and cascade deletion are unsupported. The
+  experimental standalone binary supports structural operations and
+  rejects compiler-backed project analysis.
 
 TypeScript Type Inference
 -------------------------
@@ -81,8 +325,8 @@ Create ``src/emend/languages/<lang>/`` with three files:
 Without a ``plugin.py``, ``load_plugin()`` falls back to a generic plugin: a
 no-op import handler, a line-comment ``noqa`` handler using the configured
 comment prefix, and the tree-sitter pattern compiler.  Of the built-in
-languages only ``rust`` and ``typescript`` ship a ``plugin.py``; Python's
-plugin lives in ``src/emend/python_plugin.py``.
+languages ``lean``, ``rust``, and ``typescript`` ship a ``plugin.py``;
+Python's plugin lives in ``src/emend/python_plugin.py``.
 
 Step 2: Write ``config.toml``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -484,7 +728,8 @@ emend discovers languages in this order:
 Language Plugin API
 -------------------
 
-Each language plugin composes three handler objects:
+Each language plugin composes three handler objects, plus optional
+``compiler_references`` and ``edit_verifier`` hooks:
 
 ``ImportHandler``
 ~~~~~~~~~~~~~~~~~

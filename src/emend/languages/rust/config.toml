@@ -117,6 +117,7 @@ name_field = "name"
 parameters_field = "parameters"
 return_type_field = "return_type"
 body_field = "body"
+body_delimiters = ["{", "}"]
 superclasses_field = "trait"
 decorator_node = "attribute_item"
 expression_statement_node = "expression_statement"

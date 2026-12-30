@@ -1,12 +1,13 @@
 """Component access, modification, and diff generation."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
-from emend import emend_core as _rust
+import emend.emend_core as _rust
 
 from ..component_selector import ExtendedSelector
-from emend.edit_session import _generate_diff, read_source, write_source
+from emend.edit_session import _generate_diff, current_edit_session, read_source, write_source
 
 _LIST_COMPONENTS = frozenset({"params", "decorators", "bases", "imports"})
 _PARAMETER_KINDS = frozenset(
@@ -14,153 +15,74 @@ _PARAMETER_KINDS = frozenset(
 )
 
 
-def _read_source(selector: ExtendedSelector) -> tuple[Path, str, str]:
-    file_path = Path(selector.file_path)
-    if not file_path.exists():
-        raise FileNotFoundError(f"File not found: {selector.file_path}")
-
-    return file_path, read_source(file_path), selector.extension
-
-
 def _finish_transform(
-    transform: _rust.PyFileTransform,
-    file_path: Path,
-    source_code: str,
-    *,
-    diff_path: str,
-    extension: str,
-    apply: bool,
-    error_message: str,
-    error_type: type[Exception] = ValueError,
+    selector: ExtendedSelector, original: str, updated: str | None, apply: bool, *, validated: bool = False,
 ) -> str:
-    new_code = transform.apply()
-    if new_code is None:
-        raise error_type(error_message)
+    if updated is None:
+        name = ".".join(selector.symbol_path)
+        raise ValueError(f"Overlapping edits to {selector.file_path}::{name}[{selector.component}]")
+    if not validated and current_edit_session() is None:
+        if not _rust.validate_syntax(updated, selector.extension, fragment=False):
+            raise ValueError(f"The edit would leave {selector.file_path} unparseable; nothing written")
     if apply:
-        write_source(file_path, new_code, extension=extension)
-    return _generate_diff(diff_path, source_code, new_code)
+        write_source(selector.file_path, updated, extension=selector.extension, validated=validated)
+    return _generate_diff(selector.file_path, original, updated)
 
 
-def _raise_component_not_found(
-    selector: ExtendedSelector,
-    source_code: str,
-    _ext: str,
-    message: str | None = None,
-) -> None:
-    """Raise the most specific error available for a missing component."""
-    syms = _rust.collect_symbols_from_str(
-        source_code, selector=".".join(selector.symbol_path), ext=_ext
-    )
-    if not syms:
-        raise ValueError(
-            f"Symbol {'.'.join(selector.symbol_path)} not found in {selector.file_path}"
-        )
-    kind = syms[0]["kind"]
-    if kind == "class" and selector.component in ("params", "returns"):
-        raise ValueError(f"Component '{selector.component}' not valid for ClassDef")
-    if (
-        kind in ("function", "async_function", "method", "async_method")
-        and selector.component == "bases"
-    ):
-        raise ValueError(f"Component '{selector.component}' not valid for FunctionDef")
-    raise ValueError(
-        message
-        or f"Component '{selector.component}' not found or not valid for symbol "
-        f"{'.'.join(selector.symbol_path)}"
-    )
-
-
-def get_component(selector: ExtendedSelector) -> str:
+def get_component(selector: ExtendedSelector, *, source: str | None = None) -> str:
     """Return a selected component's source text."""
-    _, source_code, ext = _read_source(selector)
+    if source is None:
+        source = read_source(selector.file_path)
+    if not selector.symbol_path and selector.component == "imports":
+        from .project_iter import _get_imports
+        return _get_imports(source, language=selector.language)
+    return _rust.component_text(source, selector, selector.extension)
 
-    from .project_iter import _get_imports
 
+def declaration_components(
+    selector: ExtendedSelector,
+    source: str,
+    allowed: set[tuple[str, ...]] | None,
+    matching: str | None,
+) -> Iterator[tuple[str, str]]:
+    """Read all requested fields from one parse, with the same spans as edits."""
+    from emend.ast_utils import matches_symbol_path
+    from .patterns import _body_filter
+
+    if selector.accessor is not None:
+        raise ValueError("Declaration components do not support accessors")
     if not selector.symbol_path:
-        if selector.component == "imports":
-            return _get_imports(source_code, language=selector.language)
-        raise ValueError(f"Component '{selector.component}' requires a symbol path")
-
-    range_info = _rust.get_symbol_component_range(
-        source_code,
-        selector.symbol_path,
-        selector.component,
-        selector.accessor,
-        ext=ext,
-    )
-
-    if range_info is None:
-        _raise_component_not_found(selector, source_code, ext)
-
-    start_byte, end_byte = range_info
-
-    # For returns, Rust returns an insertion point if it's not there.
-    # get_component should raise error if it's truly not there.
-    if selector.component == "returns" and start_byte == end_byte:
-        raise ValueError(
-            f"Function {'.'.join(selector.symbol_path)} has no return annotation"
-        )
-
-    result = source_code.encode("utf-8")[start_byte:end_byte].decode("utf-8")
-
-    if selector.component == "returns":
-        s = result.strip()
-        if s.startswith("->"):
-            s = s[2:]
-        return s.strip()
-    if selector.component == "body":
-        return result.strip("\n").rstrip()
-
-    return result.strip()
+        if allowed is not None or matching:
+            raise ValueError("Symbol filters require a declaration selector")
+        yield "", get_component(selector, source=source).strip()
+        return
+    data = source.encode()
+    contains = _body_filter(matching, selector.file_path, source, selector.language) if matching else None
+    for item in _rust.declaration_ranges(source, selector.component, selector.extension):
+        path = item["path"]
+        if allowed is not None and tuple(path) not in allowed:
+            continue
+        if not matches_symbol_path(path, selector.symbol_path):
+            continue
+        name = ".".join(path)
+        if item["declaration"] is None:
+            raise ValueError(f"No reliable source range for {selector.file_path}::{name}")
+        span = item["component"]
+        if span and (contains is None or contains(item["declaration"])):
+            yield name, data[slice(*span)].decode().strip()
 
 
 def set_component(selector: ExtendedSelector, value: str, apply: bool = False) -> str:
     """Set value of component. Returns diff."""
-    file_path, source_code, ext = _read_source(selector)
+    return set_components([selector], value, apply)
 
-    range_info = _rust.get_symbol_component_range(
-        source_code,
-        selector.symbol_path,
-        selector.component,
-        selector.accessor,
-        ext=ext,
-    )
 
-    if range_info is None:
-        _raise_component_not_found(selector, source_code, ext)
-
-    start_byte, end_byte = range_info
-
-    # Prepare the replacement value
-    replacement = value
-    stripped = value.strip()
-    if selector.component == "returns" and stripped and not stripped.startswith("->"):
-        replacement = f" -> {stripped}"
-    elif (
-        selector.component == "decorators"
-        and stripped
-        and not stripped.startswith("@")
-        and "\n" not in stripped
-    ):
-        replacement = f"@{stripped}"
-    elif selector.component == "body":
-        # Ensure it starts with a newline and is indented if it's a block
-        if not value.startswith("\n"):
-            replacement = "\n    " + stripped.replace("\n", "\n    ")
-
-    # Apply transformation using Rust FileTransform
-    transform = _rust.PyFileTransform(source_code)
-    transform.replace_range(start_byte, end_byte, replacement)
-    return _finish_transform(
-        transform,
-        file_path,
-        source_code,
-        diff_path=selector.file_path,
-        extension=ext,
-        apply=apply,
-        error_message="Failed to apply transformation (overlapping edits)",
-        error_type=RuntimeError,
-    )
+def set_components(selectors: list[ExtendedSelector], value: str, apply: bool) -> str:
+    """Set the same field on one file's matching symbols."""
+    selector = selectors[0]
+    source = read_source(selector.file_path)
+    updated = _rust.set_components(source, selectors, value, selector.extension)
+    return _finish_transform(selector, source, updated, apply, validated=True)
 
 
 def _parameter_insertion(
@@ -255,12 +177,13 @@ def add_to_component(
             allowed = ", ".join(sorted(_PARAMETER_KINDS))
             raise ValueError(f"Invalid kind value: {kind}. Must be one of: {allowed}")
 
-    file_path, source_code, ext = _read_source(selector)
+    source_code = read_source(selector.file_path)
+    ext = selector.extension
 
     from .project_iter import _add_import_text
     # Handle module-level imports component
     if selector.component == "imports" and not selector.symbol_path:
-        return _add_import_text(value, position, file_path, apply, source_code,
+        return _add_import_text(value, position, Path(selector.file_path), apply, source_code,
                                 language=selector.language, extension=ext)
 
     items_info = _rust.get_symbol_component_list_items(
@@ -271,7 +194,8 @@ def add_to_component(
     )
 
     if items_info is None:
-        _raise_component_not_found(selector, source_code, ext)
+        _rust.require_component_range(source_code, selector, ext)
+        raise ValueError(f"Cannot list items of {selector.component}")
 
     # Calculate insertion index in the items list
     items = [item[0] for item in items_info]
@@ -317,22 +241,7 @@ def add_to_component(
             else:
                 replacement = val_to_add
         
-        container_range = _rust.get_symbol_component_range(
-            source_code,
-            selector.symbol_path,
-            selector.component,
-            None,
-            ext=ext,
-        )
-        if container_range is None:
-            _raise_component_not_found(
-                selector,
-                source_code,
-                ext,
-                message=f"Could not find container for {selector.component}",
-            )
-
-        cont_start, cont_end = container_range
+        cont_start, cont_end = _rust.require_component_range(source_code, selector, ext)
         transform.replace_range(cont_start, cont_end, replacement)
     else:
         if selector.component == "params":
@@ -351,18 +260,7 @@ def add_to_component(
                 _list_insertion(selector.component, val_to_add, before=True),
             )
 
-    return _finish_transform(
-        transform,
-        file_path,
-        source_code,
-        diff_path=selector.file_path,
-        extension=ext,
-        apply=apply,
-        error_message=(
-            f"Failed to add to component '{selector.component}' in "
-            f"{'.'.join(selector.symbol_path)}: overlapping byte ranges"
-        ),
-    )
+    return _finish_transform(selector, source_code, transform.apply(), apply)
 
 
 def remove_component(selector: ExtendedSelector, apply: bool = False) -> str:
@@ -372,23 +270,12 @@ def remove_component(selector: ExtendedSelector, apply: bool = False) -> str:
     if selector.component is None:
         return remove_symbol(selector, apply=apply)
 
-    if selector.component == "body":
-        raise ValueError("Cannot remove body component")
+    if selector.component in ("body", "proof", "statement"):
+        raise ValueError(f"Cannot remove {selector.component} component")
 
-    file_path, source_code, ext = _read_source(selector)
+    source_code = read_source(selector.file_path)
 
-    range_info = _rust.get_symbol_component_range(
-        source_code,
-        selector.symbol_path,
-        selector.component,
-        selector.accessor,
-        ext=ext,
-    )
-
-    if range_info is None:
-        _raise_component_not_found(selector, source_code, ext)
-
-    start_byte, end_byte = range_info
+    start_byte, end_byte = _rust.require_component_range(source_code, selector, selector.extension)
     transform = _rust.PyFileTransform(source_code)
     source_bytes = source_code.encode("utf-8")
 
@@ -458,18 +345,7 @@ def remove_component(selector: ExtendedSelector, apply: bool = False) -> str:
         else:
             transform.remove_range(start_byte, end_byte)
 
-    return _finish_transform(
-        transform,
-        file_path,
-        source_code,
-        diff_path=selector.file_path,
-        extension=ext,
-        apply=apply,
-        error_message=(
-            f"Failed to remove component '{selector.component}' from "
-            f"{'.'.join(selector.symbol_path)}: overlapping byte ranges"
-        ),
-    )
+    return _finish_transform(selector, source_code, transform.apply(), apply)
 
 
 def _extract_string_content_from_text(text: str, ext: str = "py") -> str | None:
@@ -479,5 +355,4 @@ def _extract_string_content_from_text(text: str, ext: str = "py") -> str | None:
     Returns None for non-string text or complex strings that cannot be
     trivially unwrapped (f-strings, concatenated strings).
     """
-    from emend import emend_core as _rust
     return _rust.parse_string_literal(text, ext)

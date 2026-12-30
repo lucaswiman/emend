@@ -153,6 +153,7 @@
     - "@pytest.mark.parametrize(\"x,y\", ["
     - "(1, 2)"
     - "(3, 4)"
+    - "])\ndef func():"
 
 - name: bases_all
   source: |

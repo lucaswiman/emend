@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from ..component_selector import ExtendedSelector
 
 from emend.errors import BUG_EXCEPTIONS
+from emend.language_registry import require_semantic_edits
 from emend.edit_session import write_source
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,8 @@ def rename_symbol(
     symbol_name = selector.symbol_path[-1] if selector.symbol_path else None
     if not symbol_name:
         raise ValueError("Symbol path is required for rename_symbol")
+
+    require_semantic_edits(selector.language)
 
     # scan_root: where to collect files (respects --project for scope limiting)
     # module_root: project root for computing dotted module names (always git root)
@@ -172,6 +175,7 @@ def move_symbol(
     """
     from .project_iter import _file_to_module, _find_project_root
     from .patterns import _copy_symbol_content, _remove_symbol_content
+    require_semantic_edits(selector.language)
     edits = {}
     symbol_name = selector.symbol_path[-1] if selector.symbol_path else None
     if not symbol_name:
@@ -865,6 +869,7 @@ def move_module(
     # Update all imports across project
     from emend.language_registry import detect_language
     language = detect_language(source_path) or "python"
+    require_semantic_edits(language)
     edits = {}
     _rename_module_references(project_root, old_module, new_module, False, language=language, edits=edits)
     from emend.language_plugins import relocate_relative_imports
@@ -907,6 +912,7 @@ def rename_module(
     project_root = _find_project_root(project_path or file_path)
     old_module = _file_to_module(file_path, project_root)
     language = detect_language(file_path) or "python"
+    require_semantic_edits(language)
     sep = get_module_separator(language)
 
     parts = old_module.rsplit(sep, 1)

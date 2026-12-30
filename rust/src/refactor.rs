@@ -24,14 +24,6 @@ use crate::transform::FileTransform;
 // Pure-Rust Pattern Compiler: pattern string -> matcher::PatternNode
 // ---------------------------------------------------------------------------
 
-fn lang_for_ext(ext: &str) -> &'static str {
-    match ext {
-        "ts" | "tsx" | "js" | "jsx" => "typescript",
-        "rs" => "rust",
-        _ => "python",
-    }
-}
-
 fn node_str<'a>(node: Node, src: &'a [u8]) -> &'a str {
     std::str::from_utf8(&src[node.byte_range()]).unwrap_or("")
 }
@@ -73,23 +65,6 @@ fn name_or_metavar(raw: &str, metavars: &FxHashMap<String, ParsedMetaVar>) -> Na
     } else {
         NameOrMetavar::Literal(raw.to_string())
     }
-}
-
-fn unquote_string(raw: &str) -> String {
-    let trimmed =
-        raw.trim_start_matches(|c: char| matches!(c, 'r' | 'R' | 'b' | 'B' | 'f' | 'F' | 'u' | 'U'));
-    if (trimmed.starts_with("\"\"\"") && trimmed.ends_with("\"\"\"") && trimmed.len() >= 6)
-        || (trimmed.starts_with("'''") && trimmed.ends_with("'''") && trimmed.len() >= 6)
-    {
-        return trimmed[3..trimmed.len() - 3].to_string();
-    }
-    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
-        || (trimmed.starts_with('`') && trimmed.ends_with('`') && trimmed.len() >= 2)
-    {
-        return trimmed[1..trimmed.len() - 1].to_string();
-    }
-    raw.to_string()
 }
 
 fn convert_param(
@@ -192,7 +167,7 @@ fn ts_to_pattern(
         return PatternNode::Float(node_str(node, src).to_string());
     }
     if kind == pm.string || kind == "string" || kind == "string_literal" {
-        return PatternNode::StringLiteral(Some(unquote_string(node_str(node, src))));
+        return PatternNode::StringLiteral(Some(node_str(node, src).to_owned()));
     }
     if !pm.true_literal.is_empty() && kind == pm.true_literal {
         return PatternNode::BoolLiteral(true);
@@ -711,7 +686,9 @@ fn ts_to_pattern(
     }
 
     // Generic CST syntax fallback (handles Rust `Vec::new()`, turbofish, TS syntax, etc.)
-    if node.named_child_count() == 0 {
+    // Syntax patterns compare every non-extra child, including punctuation
+    // and operators, just like the Python binding's node_to_ir.
+    if node.child_count() == 0 {
         PatternNode::Syntax {
             kind: kind.to_string(),
             text: Some(node_str(node, src).to_string()),
@@ -720,7 +697,8 @@ fn ts_to_pattern(
     } else {
         let mut cursor = node.walk();
         let children = node
-            .named_children(&mut cursor)
+            .children(&mut cursor)
+            .filter(|child| !child.is_extra())
             .map(|c| ts_to_pattern(c, src, cfg, mvs))
             .collect();
         PatternNode::Syntax {
@@ -733,7 +711,8 @@ fn ts_to_pattern(
 
 /// Compile an emend pattern string directly into a Rust `PatternNode`.
 pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, String> {
-    let lang = lang_for_ext(ext);
+    let cfg = config_for_ext(ext);
+    let lang = cfg.language.name.as_str();
     let (mut temp_code, entries) = replace_pattern_metavars_rs(pattern_str, lang)?;
     let mut mvs: FxHashMap<String, ParsedMetaVar> = entries.into_iter().collect();
 
@@ -774,7 +753,11 @@ pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, S
         }
     }
 
-    let cfg = config_for_ext(ext);
+    if !cfg.pattern_matching.expression_prefix.is_empty() {
+        return crate::pattern::contextual_pattern(&temp_code, ext, cfg,
+            |node, bytes| ts_to_pattern(node, bytes, cfg, &mvs))
+            .ok_or_else(|| format!("Invalid pattern syntax: {pattern_str:?}"));
+    }
     // Wrap standalone Python compound headers with a body so tree-sitter parses cleanly.
     let wrapped;
     let source = if lang == "python"
@@ -841,6 +824,20 @@ pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, S
 /// Compile a `--within` / `--not-within` constraint string into a `PatternNode`.
 pub fn compile_constraint_rs(constraint: &str, ext: &str) -> Result<PatternNode, String> {
     let trimmed = constraint.trim();
+    let contexts = &config_for_ext(ext).pattern_matching.context_nodes;
+    if !contexts.is_empty() {
+        if contexts.iter().any(|kind| kind == trimmed) {
+            return Ok(PatternNode::NodeKindMatch(vec![trimmed.to_owned()]));
+        }
+        if !trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_')
+        {
+            return Err(format!("Unknown inside/not_inside constraint: {constraint:?}"));
+        }
+        return compile_pattern_rs(trimmed, ext);
+    }
     match trimmed {
         "def" => {
             return Ok(PatternNode::FuncDef {
@@ -947,12 +944,29 @@ pub struct FileDiffRs {
     pub replacements: usize,
 }
 
+/// Convert the exclusive end position to the last source line shown to users.
+pub(crate) fn last_match_line(start: usize, end: usize, end_column: usize) -> usize {
+    if end_column == 0 && end > start { end - 1 } else { end }
+}
+
 /// Find all matches of `pattern_str` across `files` in parallel.
 pub fn find_pattern_in_files_rs(
     pattern_str: &str,
     files: &[String],
     inside: Option<&str>,
     not_inside: Option<&str>,
+) -> Result<Vec<PatternMatchRs>, String> {
+    find_pattern_matches(pattern_str, files, inside, not_inside, false)
+}
+
+/// Text output includes complete source lines from the matching snapshot.
+/// Replacements, JSON, and other consumers need only the exact matched text.
+pub(crate) fn find_pattern_matches(
+    pattern_str: &str,
+    files: &[String],
+    inside: Option<&str>,
+    not_inside: Option<&str>,
+    whole_lines: bool,
 ) -> Result<Vec<PatternMatchRs>, String> {
     // Group files by extension so each grammar compiles once.
     let mut by_ext: FxHashMap<String, Vec<String>> = FxHashMap::default();
@@ -1001,6 +1015,7 @@ pub fn find_pattern_in_files_rs(
                 if spans.is_empty() {
                     return None;
                 }
+                let lines = whole_lines.then(|| source.lines().collect::<Vec<_>>());
                 let hits = spans
                     .into_iter()
                     .map(|s| {
@@ -1020,7 +1035,15 @@ pub fn find_pattern_in_files_rs(
                             end_column: s.end_column,
                             start_byte: s.start_byte,
                             end_byte: s.end_byte,
-                            matched_text: s.text,
+                            matched_text: match &lines {
+                                Some(lines) => {
+                                    let start = s.line.saturating_sub(1).min(lines.len());
+                                    let end_line = last_match_line(s.line, s.end_line, s.end_column);
+                                    let end = end_line.min(lines.len()).max(start);
+                                    lines[start..end].join("\n")
+                                }
+                                None => s.text,
+                            },
                             captures,
                             capture_spans,
                         }
@@ -1128,7 +1151,7 @@ pub fn unified_diff_rs(file_path: &str, old_text: &str, new_text: &str) -> Strin
 /// Pattern-based replacement across `files` with optional `--apply`.
 ///
 /// All files are rewritten in memory and checked first; a replacement that
-/// would leave a parseable file unparseable is an error and nothing is
+/// leaves a file unparseable is an error and nothing is
 /// written. Files that are not valid UTF-8 are skipped with a warning.
 pub fn replace_pattern_in_files_rs(
     pattern_str: &str,
@@ -1179,7 +1202,7 @@ pub fn replace_pattern_in_files_rs(
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("py");
-        if edit_breaks_syntax_rs(&old_text, &new_text, ext) {
+        if !crate::validate_syntax_rs(&new_text, ext, false) {
             return Err(format!(
                 "The replacement would leave {file} unparseable; nothing written"
             ));
@@ -1302,6 +1325,9 @@ pub fn rename_symbol_in_project_rs(
         .and_then(|e| e.to_str())
         .unwrap_or("py");
     let cfg = config_for_ext(ext);
+    if cfg.language.compiler_references {
+        return Err(format!("{} rename is unsupported by the native binary", cfg.language.name));
+    }
     // tree-sitter accepts some reserved words where an identifier is expected
     // (`def class(x):` parses), so the syntax check below cannot catch these.
     if cfg.trace.keywords.iter().any(|kw| kw == new_name) {
@@ -1322,13 +1348,8 @@ pub fn rename_symbol_in_project_rs(
     )?;
 
     // Collect candidate project files of the same language
-    let exts: &[&str] = match ext {
-        "py" | "pyi" => &["py", "pyi"],
-        "ts" | "tsx" | "js" | "jsx" => &["ts", "tsx", "js", "jsx"],
-        "rs" => &["rs"],
-        other => &[other],
-    };
-    let all_files = crate::scanner::collect_files(project_root, exts, crate::scanner::SKIP_DIRS);
+    let exts: Vec<&str> = cfg.language.file_extensions.iter().map(String::as_str).collect();
+    let all_files = crate::scanner::collect_files(project_root, &exts, crate::scanner::SKIP_DIRS);
     let old_leaf = symbol_path.last().map(String::as_str).unwrap_or("");
 
     // Phase 1: plan every file. Nothing is written until all of them succeed.
@@ -1394,6 +1415,9 @@ pub fn rename_symbol_in_project_rs(
 /// another `p`. Returns `None` when no such definition exists.
 pub fn resolve_symbol_rs(source: &str, symbol_path: &[String], ext: &str) -> Option<RustSymbol> {
     let mut level = collect_symbols_from_source(source, usize::MAX, &None, ext);
+    if config_for_ext(ext).symbols.namespaces.is_some() {
+        return level.into_iter().find(|sym| sym.path == symbol_path);
+    }
     let mut found = None;
     for name in symbol_path {
         let next = level
@@ -1416,6 +1440,21 @@ pub fn require_symbol_rs(
     ext: &str,
     file_path: &str,
 ) -> Result<RustSymbol, String> {
+    if config_for_ext(ext).symbols.namespaces.is_some() {
+        let mut matches = collect_symbols_from_source(source, usize::MAX, &Some(symbol_path.to_vec()), ext)
+            .into_iter()
+            .filter(|sym| sym.path == symbol_path);
+        let first = matches
+            .next()
+            .ok_or_else(|| symbol_not_found(symbol_path, file_path))?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "Ambiguous declaration {} in {file_path}",
+                symbol_path.join(".")
+            ));
+        }
+        return Ok(first);
+    }
     resolve_symbol_rs(source, symbol_path, ext)
         .ok_or_else(|| symbol_not_found(symbol_path, file_path))
 }
@@ -1539,8 +1578,8 @@ pub fn require_component_range_rs(
     if sel.symbol_path.is_empty() {
         return Err(format!("Component '{component}' requires a symbol path"));
     }
-    // The range lookup walks definitions only; make sure the path names one.
-    require_symbol_rs(source, &sel.symbol_path, ext, &sel.file_path)?;
+    // The range resolver already checks the exact path. Only collect symbol
+    // metadata for a missing field, to explain the failure.
     get_symbol_component_range_rs(source, &sel.symbol_path, component, sel.accessor.as_ref(), ext)?
         .ok_or_else(|| component_not_found(source, sel, ext))
 }
@@ -1559,7 +1598,10 @@ pub fn component_text_rs(source: &str, sel: &ParsedSelector, ext: &str) -> Resul
         .get(start..end)
         .ok_or_else(|| "component range is not on a character boundary".to_string())?;
     Ok(match component {
-        "returns" => raw.trim().trim_start_matches("->").trim().to_string(),
+        "returns" => {
+            let prefix = config_for_ext(ext).symbols.return_type_prefix();
+            raw.trim().trim_start_matches(prefix.trim()).trim().to_string()
+        }
         "body" => raw.trim_matches('\n').trim_end().to_string(),
         _ => raw.trim().to_string(),
     })
@@ -1645,27 +1687,56 @@ fn set_component_edit(
     let bytes = source.as_bytes();
     let stripped = value.trim();
     let whole = sel.accessor.is_none();
+    let cfg = &config_for_ext(ext).symbols;
     let replacement = match component {
         "returns" if stripped.is_empty() => String::new(),
-        "returns" if !stripped.starts_with("->") => format!(" -> {stripped}"),
+        "returns" if cfg.untyped_extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) => {
+            return Err(format!("Return type annotations are unsupported in .{ext} files"));
+        }
+        "returns" if !stripped.starts_with(cfg.return_type_prefix().trim()) => {
+            format!("{}{stripped}", cfg.return_type_prefix())
+        }
         "decorators" if whole && stripped.is_empty() => {
             return Err("Use `rm` to remove decorators".to_string());
         }
-        "decorators" if !stripped.contains('\n') => {
-            let decorator = if stripped.starts_with('@') {
+        "decorators" => {
+            let indent = line_indent(source, start);
+            let decorator = if stripped.contains('\n') {
+                stripped.replace('\n', &format!("\n{indent}"))
+            } else if stripped.starts_with('@') {
                 stripped.to_string()
             } else {
                 format!("@{stripped}")
             };
             if whole && start == end {
                 // No decorators yet: the range is the start of the definition.
-                format!("{decorator}\n{}", line_indent(source, start))
+                format!("{decorator}\n{indent}")
             } else {
                 decorator
             }
         }
         "body" if stripped.is_empty() => {
             return Err("Cannot set an empty body".to_string());
+        }
+        "body" if cfg.body_delimiters.is_some() => {
+            let [open, close] = cfg.body_delimiters.as_ref().unwrap();
+            let old = source[start..end].trim();
+            if !old.starts_with(open) || !old.ends_with(close) {
+                return Err(format!("Expected a {open}...{close} block"));
+            }
+            if stripped.starts_with(open) && stripped.ends_with(close) {
+                stripped.to_owned()
+            } else if old.contains('\n') || stripped.contains('\n') {
+                let indent = line_indent(source, start);
+                let inner = old.lines().skip(1).find(|l| !l.trim().is_empty())
+                    .map(|l| &l[..l.len() - l.trim_start().len()])
+                    .filter(|i| i.len() > indent.len())
+                    .map_or_else(|| format!("{indent}    "), str::to_owned);
+                let lines = stripped.replace('\n', &format!("\n{inner}"));
+                format!("{open}\n{inner}{lines}\n{indent}{close}")
+            } else {
+                format!("{open} {stripped} {close}")
+            }
         }
         "body" if start > 0 && bytes[start - 1] != b'\n' && bytes[start - 1] != b'\r' => {
             return Err(format!(
@@ -1787,8 +1858,8 @@ fn remove_component_edit(
     ext: &str,
     transform: &mut FileTransform,
 ) -> Result<(), String> {
-    if component == "body" {
-        return Err("Cannot remove body component".to_string());
+    if matches!(component, "body" | "proof" | "statement") {
+        return Err(format!("Cannot remove {component} component"));
     }
     let (start, end) = require_component_range_rs(source, sel, ext)?;
     let bytes = source.as_bytes();
@@ -1862,6 +1933,30 @@ fn remove_component_edit(
     Ok(())
 }
 
+/// Resolve every selector against a single snapshot. Both frontends use the
+/// same delimiters, indentation and return annotation syntax.
+pub fn set_components_rs(
+    source: &str,
+    selectors: &[ParsedSelector],
+    value: &str,
+    ext: &str,
+) -> Result<String, String> {
+    let first = selectors.first().ok_or("Expected a component selector")?;
+    if config_for_ext(ext).symbols.namespaces.is_some() {
+        return crate::namespaces::set_components(source, selectors, value, ext);
+    }
+    let mut transform = FileTransform::new(source.to_string());
+    for sel in selectors {
+        let component = sel.component.as_deref().ok_or("Expected a component")?;
+        set_component_edit(source, sel, component, value, ext, &mut transform)?;
+    }
+    let updated = transform.apply().ok_or("Overlapping component edits")?;
+    if !crate::validate_syntax_rs(&updated, ext, false) {
+        return Err(format!("The edit would leave {} unparseable; nothing written", first.file_path));
+    }
+    Ok(updated)
+}
+
 /// Apply `edit` to the code addressed by `sel` and return the new file text.
 ///
 /// The result is refused when it turns a file that parsed into one that does
@@ -1897,8 +1992,8 @@ pub fn edit_selector_rs(
                     .to_string(),
             );
         }
-        (Some(component), SelectorEdit::Set(value)) => {
-            set_component_edit(source, sel, component, value, ext, &mut transform)?;
+        (Some(_), SelectorEdit::Set(value)) => {
+            return set_components_rs(source, std::slice::from_ref(sel), value, ext);
         }
         (Some(component), SelectorEdit::Add(value)) => {
             add_component_edit(source, sel, component, value, ext, &mut transform)?;

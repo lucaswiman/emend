@@ -2972,25 +2972,25 @@ fn match_sequence(
     captures: &mut Captures,
     config: &LanguageConfig,
 ) -> bool {
-    // Find ellipsis position
-    let ellipsis_pos = patterns.iter().position(
-        |p| matches!(p, PatternNode::Ellipsis | PatternNode::EllipsisMetavar(_))
-    );
+    let ellipsis = patterns.iter().enumerate().find_map(|(i, pattern)| {
+        // A nullary declaration omits the entire binder group. Its sole
+        // ellipsis then matches zero nodes in the enclosing sequence.
+        let candidate = match pattern {
+            PatternNode::Syntax { kind, children, .. }
+                if patterns.len() == nodes.len() + 1 && children.len() == 1
+                    && config.symbols.namespaces.as_ref().is_some_and(|ns| &ns.binders == kind)
+                    && nodes.get(i).is_none_or(|n| n.kind() != kind) => &children[0],
+            _ => pattern,
+        };
+        matches!(candidate, PatternNode::Ellipsis | PatternNode::EllipsisMetavar(_))
+            .then_some((i, candidate))
+    });
 
-    if ellipsis_pos.is_none() {
-        // No ellipsis — exact element count match
-        if nodes.len() != patterns.len() {
-            return false;
-        }
-        for (i, p) in patterns.iter().enumerate() {
-            if matches_node(nodes[i], source, p, captures, config).is_none() {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    let eidx = ellipsis_pos.unwrap();
+    let Some((eidx, ellipsis)) = ellipsis else {
+        return nodes.len() == patterns.len() && patterns.iter().zip(nodes).all(|(p, n)| {
+            matches_node(*n, source, p, captures, config).is_some()
+        });
+    };
     let prefix = &patterns[..eidx];
     let suffix = &patterns[eidx + 1..];
 
@@ -3017,10 +3017,16 @@ fn match_sequence(
     }
 
     // Capture the ellipsis (everything between prefix and suffix)
-    if let PatternNode::EllipsisMetavar(name) = &patterns[eidx] {
+    if let PatternNode::EllipsisMetavar(name) = ellipsis {
         let middle_nodes = &nodes[prefix.len()..suffix_start];
-        let text: Vec<_> = middle_nodes.iter().map(|n| node_text(*n, source)).collect();
-        temp_captures.insert(name.clone(), text.join(", "), &middle_nodes);
+        let text = if !config.pattern_matching.expression_prefix.is_empty() && !middle_nodes.is_empty() {
+            // Binder and tactic sequences use spaces or layout, not commas.
+            let span = middle_nodes[0].start_byte()..middle_nodes.last().unwrap().end_byte();
+            String::from_utf8_lossy(&source[span]).into_owned()
+        } else {
+            middle_nodes.iter().map(|n| node_text(*n, source)).collect::<Vec<_>>().join(", ")
+        };
+        temp_captures.insert(name.clone(), text, middle_nodes);
     }
 
     *captures = temp_captures;
@@ -3345,18 +3351,21 @@ fn match_import_alias<'a>(
 
 fn walk_with_ancestors<'a, F>(
     node: Node<'a>,
-    source: &[u8],
+    config: &LanguageConfig,
     ancestors: &mut Vec<Node<'a>>,
     callback: &mut F,
 ) where
     F: FnMut(Node, &[Node]),
 {
+    if crate::namespaces::crosses_boundary(node, config) {
+        return;
+    }
     callback(node, ancestors);
     ancestors.push(node);
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
-            walk_with_ancestors(cursor.node(), source, ancestors, callback);
+            walk_with_ancestors(cursor.node(), config, ancestors, callback);
             if !cursor.goto_next_sibling() {
                 break;
             }
@@ -3391,7 +3400,7 @@ fn find_pattern_in_tree(
 
     walk_with_ancestors(
         tree.root_node(),
-        source_bytes,
+        config,
         &mut ancestors,
         &mut |node, ancs| {
             let mut captures = Captures::default();
@@ -3483,7 +3492,7 @@ pub(crate) fn find_pattern_spans_in_tree(
 ) -> Vec<PatternSpanHit> {
     let mut results = Vec::new();
     let mut ancestors = Vec::new();
-    walk_with_ancestors(tree.root_node(), source, &mut ancestors, &mut |node, ancs| {
+    walk_with_ancestors(tree.root_node(), config, &mut ancestors, &mut |node, ancs| {
         let mut captures = Captures { ranges: Some(HashMap::new()), ..Captures::default() };
         let Some(matched) = matches_node(node, source, pattern, &mut captures, config) else { return };
         if inside.is_some_and(|p| !any_ancestor_matches(ancs, source, p, config)) { return; }
@@ -3776,6 +3785,12 @@ pub fn compile_pattern_treesitter(
         .unwrap_or(std::path::Path::new("."));
     let config = LanguageConfig::load_for_extension(extension, root)
         .unwrap_or_else(|_| LanguageConfig::python_default());
+
+    if !config.pattern_matching.expression_prefix.is_empty() {
+        return crate::pattern::contextual_pattern(source, extension, &config,
+            |node, bytes| node_to_ir(py, node, bytes, &config).into())
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("Invalid pattern syntax"));
+    }
 
     // An exception clause is a valid pattern fragment, but requires a try
     // statement as its parse context. Keep that context out of the pattern IR.

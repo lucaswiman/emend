@@ -65,6 +65,7 @@ def find_references(
 
     graph = _get_or_build_fact_graph(scan_root)
 
+    graph.warn_incomplete_references(selector.language)
     ref_facts = graph.refs_datalog(
         target_qn,
         namespace=graph.namespace_for_file(selector.file_path),

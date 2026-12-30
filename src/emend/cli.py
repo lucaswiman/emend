@@ -11,6 +11,7 @@ from emend.cli_analysis import (
     dsl_debug_cmd,
     dupes_cmd,
     facts_cmd,
+    goals_cmd,
     graph_cmd,
     impact_cmd,
     refs_cmd,
@@ -115,6 +116,7 @@ _COMMANDS: list[_CmdEntry] = [
     # ---- analyze subapp (dupes first) ----
     _CmdEntry(analyze_app, "dupes",      dupes_cmd,     hidden=False),
     _CmdEntry(analyze_app, "refs",       refs_cmd,      hidden=False),
+    _CmdEntry(analyze_app, "goals",      goals_cmd,     hidden=False),
     _CmdEntry(analyze_app, "graph",      graph_cmd,     hidden=False),
     _CmdEntry(analyze_app, "deadcode",   dead_code_cmd, hidden=False),
     _CmdEntry(analyze_app, "impact",     impact_cmd,    hidden=False),

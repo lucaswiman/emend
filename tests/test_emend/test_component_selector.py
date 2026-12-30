@@ -58,7 +58,8 @@ def test_extended_selector_line_range_none():
 # Accessors that spell a component keyword
 # ---------------------------------------------------------------------------
 
-_COMPONENT_KEYWORDS = ["params", "returns", "decorators", "bases", "body", "imports"]
+_COMPONENT_KEYWORDS = ["params", "returns", "decorators", "bases", "body", "imports",
+                       "statement", "proof", "binders", "attributes"]
 
 
 @pytest.mark.parametrize("accessor", _COMPONENT_KEYWORDS)

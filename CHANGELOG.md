@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add experimental Lean 4 support for declaration and proof selectors, structural
+  patterns, lint fixes and migrations. The Python CLI uses fresh Lean `.ilean`
+  indexes for references and transitive declaration impact. For trusted code,
+  `emend edit set … --verify` checks a proof with the project's Lean compiler
+  and rejects transitive uses of `sorryAx` before writing with `--apply`.
+  `emend analyze goals` shows the initial goal with the solution masked.
+  Failed proof checks can return structured goals and hypotheses for retries.
+
 ## 0.6.0
 
 ### Upgrade notes

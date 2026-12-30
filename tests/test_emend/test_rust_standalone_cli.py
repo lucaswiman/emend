@@ -224,6 +224,28 @@ def test_find_pattern_selector_and_summary(sample_project: Path) -> None:
     assert "compute" in sym_names
 
 
+def test_summary_skips_undecodable_files_only_in_multi_file_results(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("def first(): pass\n")
+    (tmp_path / "b.py").write_bytes(b'x = "\xe9"\n')
+    (tmp_path / "c.py").write_text("def last(): pass\n")
+    for run in (_py, _run):
+        result = run(["find", ".", "--output=summary"], tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert "first" in result.stdout and "last" in result.stdout
+        assert "b.py" in result.stderr
+        assert run(["find", "b.py", "--output=summary"], tmp_path).returncode == 2
+
+
+def test_code_output_excludes_the_line_after_a_final_newline(tmp_path: Path) -> None:
+    source = "-- whole file\ndef one : Nat := 1\n"
+    (tmp_path / "Demo.lean").write_text(source)
+    # The file node ends at line 3, column 0 (exclusive).
+    for run in (_py, _run):
+        result = run(["find", "$X", "Demo.lean", "--output=code"], tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(f"Demo.lean:1-2\n{source}")
+
+
 def test_index_and_editor_search(sample_project: Path) -> None:
     res = _run(["tool", "index", str(sample_project), "--json"], sample_project)
     assert res.returncode == 0, res.stderr
@@ -1655,3 +1677,207 @@ def test_mcp_check_refuses_noqa_and_rejects_negative_limit(tmp_path: Path) -> No
     assert "noqa" in lines[0]["result"]["content"][0]["text"]
     assert lines[1]["result"]["isError"] is True
     assert "limit" in lines[1]["result"]["content"][0]["text"]
+
+
+def test_lean_patterns_and_proof_edit(tmp_path):
+    files = {"Demo.lean": "namespace N\ndef f := 1\ndef f? := f\ndef cons (x : Nat) (xs : List Nat) := x :: xs\ntheorem t : f = 1 := by rfl\nend N\n"}
+    root = _project(tmp_path / "proj", files)
+    for args in (
+        ["find", "theorem $N : $T := $P", "Demo.lean", "--output=count"],
+        ["find", "$X = $Y", "Demo.lean", "--within=theorem", "--output=count"],
+        ["find", "Demo.lean::N.t[proof]"],
+        ["find", "N.f?", "Demo.lean"],
+        ["find", "by rfl", "Demo.lean"],
+        ["find", "by rfl", "Demo.lean", "-o", "location"],
+        ["find", "theorem $N : $T := $P", "Demo.lean", "-o", "code"],
+        ["find", "N.t[proof]", "Demo.lean"],
+        ["find", "Demo.lean::N.t[statement]"],
+        ["find", "Demo.lean::N.t"],
+        ["find", "Demo.lean"],
+    ):
+        rust, py = _run(args, root), _py(args, root)
+        assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+        assert rust.stdout.strip() == py.stdout.strip()
+    for query in (["Demo.lean"], ["Demo.lean::N.t"], ["Demo.lean::N.t[proof]"],
+                  ["N.f?", "Demo.lean"], ["sorry", "Demo.lean"],
+                  ["$X :: $XS", "Demo.lean"], ["x :: xs", "Demo.lean"],
+                  ["theorem $N : $T := $P", "Demo.lean"]):
+        args = ["find", *query, "--output=json"]
+        rust, py = _run(args, root), _py(args, root)
+        assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+        assert json.loads(rust.stdout) == json.loads(py.stdout)
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, files, ["edit", "set", "Demo.lean::N.t[proof]", "by simp [f]", "--apply"]
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    assert (rust_root / "Demo.lean").read_text() == (py_root / "Demo.lean").read_text()
+    unsupported = _run(["edit", "set", "Demo.lean::N.t[proof]", "by sorry", "--verify", "--apply"], root)
+    assert unsupported.returncode == 2 and "--verify" in unsupported.stderr
+    assert (root / "Demo.lean").read_text() == files["Demo.lean"]
+    unsupported = _run(["analyze", "goals", "Demo.lean::N.t"], root)
+    assert unsupported.returncode == 2 and "goals" in unsupported.stderr
+    unsupported = _run(["analyze", "refs", "Demo.lean::N.f"], root)
+    assert unsupported.returncode == 2 and "unsupported" in unsupported.stderr
+
+
+@pytest.mark.parametrize("name", ["app.js", "app.mjs", "app.cjs", "app.MjS"])
+def test_javascript_module_extensions_use_the_typescript_grammar(tmp_path, name):
+    root = _project(tmp_path / "proj", {name: "const x = 1;\nfunction f(a) { return g(a); }\n"})
+    args = ["find", f"{name}::f", "-o", "code"]
+    rust, py = _run(args, root), _py(args, root)
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    assert "return g(a)" in rust.stdout
+    assert rust.stdout.strip() == py.stdout.strip()
+
+
+def test_cross_extension_module_rename(tmp_path):
+    files = {
+        "lib.mjs": "export function f(x) { return x; }\n",
+        "app.js": "import { f } from './lib.mjs';\nf(1);\n",
+        "app.ts": "import { f } from './lib.mjs';\nf(2);\n",
+    }
+    args = ["edit", "rename", "lib.mjs::f"]
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, files, [*args, "g", "--project", ".", "--apply"],
+        [*args, "--to", "g", "--project", ".", "--apply"],
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for name, original in files.items():
+        expected = original.replace("f(", "g(").replace("{ f }", "{ g }")
+        assert (rust_root / name).read_text() == (py_root / name).read_text() == expected
+
+
+@pytest.mark.parametrize(("name", "original", "component", "replacement", "expected"), [
+    ("a.ts", "function f(): string { return 'a'; }", "body", "return 'b';",
+     "function f(): string { return 'b'; }"),
+    ("a.js", "function f() { return 0; }", "body", "{ return 1; }",
+     "function f() { return 1; }"),
+    ("a.rs", "fn f() -> u8 { 1 }", "body", "2", "fn f() -> u8 { 2 }"),
+    ("a.ts", "function f(): string { return 'a'; }", "returns", "unknown",
+     "function f(): unknown { return 'a'; }"),
+    ("a.ts", "function f() { return 1; }", "returns", "number",
+     "function f(): number { return 1; }"),
+    ("a.rs", "fn f() -> u8 { 1 }", "returns", "u32", "fn f() -> u32 { 1 }"),
+    ("Demo.LEAN", "def f : Nat := 1", "body", "2", "def f : Nat := 2"),
+])
+def test_inferred_language_component_edits(tmp_path, name, original, component, replacement, expected):
+    args = ["edit", "set", f"{name}::f[{component}]", replacement, "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {name: original + "\n"}, args)
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for root in (rust_root, py_root):
+        assert (root / name).read_text() == expected + "\n"
+
+
+@pytest.mark.parametrize(("operation", "file", "source", "component", "value"), [
+    ("add", "a.rs", "fn f() {}\n", "decorators", "unsafe"),
+    ("set", "a.rs", "fn f() {}\n", "decorators", "unsafe"),
+    ("set", "a.MJS", "function f() { return 1; }\n", "returns", "number"),
+])
+def test_unsupported_component_syntax_never_written(tmp_path, operation, file, source, component, value):
+    args = ["edit", operation, f"{file}::f[{component}]", value, "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {file: source}, args)
+    assert rust.returncode == py.returncode == 2
+    for root in (rust_root, py_root):
+        assert (root / file).read_text() == source
+
+
+def test_mixed_file_arguments_are_rejected_before_writing(tmp_path):
+    files = {"a.py": "x = 42\n", "b.lean": "def n := 42\n"}
+    args = ["edit", "replace", "42", "7", *files, "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, files, args)
+    assert rust.returncode == py.returncode == 2
+    for root in (rust_root, py_root):
+        for name, text in files.items():
+            assert (root / name).read_text() == text
+
+
+def test_directory_defaults_do_not_rewrite_other_languages(tmp_path):
+    files = {"work.lean/demo.py": "x = 42\n", "work.lean/Demo.lean": "def x := 42\n"}
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, files, ["edit", "replace", "42", "7", "work.lean", "--apply"],
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for root, cli in ((rust_root, _run), (py_root, _py)):
+        assert (root / "work.lean/demo.py").read_text() == "x = 7\n"
+        assert (root / "work.lean/Demo.lean").read_text() == files["work.lean/Demo.lean"]
+        listing = cli(["find", "work.lean"], root)
+        assert listing.returncode == 0 and "Demo.lean" not in listing.stdout
+
+
+@pytest.mark.parametrize("cmd", ["(emit)", "[emit]", "⟨emit⟩"])
+def test_lean_body_edit_preserves_following_macro_command(tmp_path, cmd):
+    # An imported macro command can parse as an argument to the previous term.
+    source = f"import Macros\ndef foo := 1\n{cmd}\ndef bar := 2\n"
+    args = ["edit", "set", "Demo.lean::foo[body]", "0", "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {"Demo.lean": source}, args)
+    assert rust.returncode == py.returncode == 2
+    for root, cli in ((rust_root, _run), (py_root, _py)):
+        ignored = cli(["edit", "replace", "def foo := $X", "def foo := 0", "Demo.lean", "--apply"], root)
+        assert ignored.returncode == 0
+        assert (root / "Demo.lean").read_text() == source
+
+
+def test_lean_recovery_preserves_later_proof(tmp_path):
+    source = (
+        "namespace Ω\ndef prev := 0\ntheorem broken : True := by\n  " + "(" * 32
+        + "\n\ntheorem later (x : Nat) : x = x := by rfl\nend Ω\n"
+    )
+    root = _project(tmp_path / "project", {"Demo.lean": source})
+    proof = "Demo.lean::Ω.later[proof]"
+    args = ["find", proof]
+    rust, py = _run(args, root), _py(args, root)
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    assert rust.stdout.strip() == py.stdout.strip() == "by rfl"
+    args = ["edit", "set", proof, "(", "--apply"]
+    assert _run(args, root).returncode == 2
+    assert _py(args, root).returncode == 2
+    assert (root / "Demo.lean").read_text() == source
+
+
+@pytest.mark.parametrize("original", ["by", "by simpa [id] using h"])
+def test_lean_proof_range_recovery_matches_python(tmp_path, original):
+    source = f"namespace N\ntheorem t (p : Prop) (h : p) : p := {original}\nend N\n"
+    files = {"Demo.lean": source}
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, files, ["edit", "set", "Demo.lean::N.t[proof]", "by exact h", "--apply"]
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    expected = source.replace(original, "by exact h")
+    for root in (rust_root, py_root):
+        assert (root / "Demo.lean").read_text() == expected
+
+
+def test_lean_literal_and_partial_tactic_replacement(tmp_path):
+    source = (
+        'def a := "abc"\ndef b := "xyz"\n'
+        "theorem t (p : Prop) (h : p) : p := by simpa [id] using h\n"
+    )
+    files = {"Demo.lean": source}
+    root = _project(tmp_path / "project", files)
+    args = ["find", 'def $N := "abc"', "Demo.lean", "--output=count"]
+    rust, py = _run(args, root), _py(args, root)
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    assert rust.stdout.strip() == py.stdout.strip() == "1"
+    rust_root, py_root, rust, py = _apply_both(tmp_path, files, [
+        "edit", "replace", "theorem t $...ARGS : $T := $P",
+        "theorem t $...ARGS : $T := by sorry", "Demo.lean", "--apply",
+    ])
+    assert rust.returncode == 2 and py.returncode == 2
+    for root in (rust_root, py_root):
+        assert (root / "Demo.lean").read_text() == source
+
+
+def test_lean_standalone_cli_contract_edge_cases(tmp_path):
+    files = {"Demo.lean": "namespace N\ntheorem t : True := by rfl\nend N\n"}
+    root = _project(tmp_path / "project", files)
+    assert _run(["find", "Demo.lean::N.t[proof]", "--output=location"], root).returncode == 2
+    assert _run(["find", "Demo.lean::N.t", "--output=location"], root).returncode == 2
+    for query in ("Demo.lean", "Demo.lean::", "Demo.lean::N.t", "Demo.lean::N.t[proof]"):
+        for depth in (0, 1, 2):
+            args = ["find", query, "--depth", str(depth), "--output=json"]
+            rust, py = _run(args, root), _py(args, root)
+            assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+            assert json.loads(rust.stdout) == json.loads(py.stdout)
+    index_res = _run(["tool", "index", "."], root)
+    assert index_res.returncode == 2 and "unsupported" in index_res.stderr
+    assert not (root / ".emend" / "cache" / "parse.db").exists()

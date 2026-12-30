@@ -1,7 +1,6 @@
 """Extended selector parsing with component access."""
 import glob as glob_mod
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 
 from emend import emend_core
 
@@ -15,6 +14,10 @@ def parse_selector(selector: str) -> tuple[str, str]:
     """
     file_part, _sep, sym_part = selector.partition("::")
     return file_part, sym_part
+
+
+class SymbolNotFoundError(ValueError):
+    """A file in a glob can lack a requested symbol without invalidating the lookup."""
 
 
 @dataclass
@@ -32,6 +35,16 @@ class NestedSymbol:
     children: list['NestedSymbol'] = field(default_factory=list)
     start_byte: int | None = None
     end_byte: int | None = None
+
+    def byte_range(self, file_path: str) -> tuple[int, int]:
+        if self.start_byte is None or self.end_byte is None:
+            raise ValueError(f"No reliable source range for {file_path}::{'.'.join(self.path)}")
+        return self.start_byte, self.end_byte
+
+
+def is_wildcard(segment: str) -> bool:
+    """Only an unquoted asterisk is a wildcard in a symbol selector."""
+    return "*" in segment and not segment.startswith("«")
 
 
 @dataclass
@@ -58,12 +71,8 @@ class ExtendedSelector:
     @property
     def extension(self) -> str:
         """Return the grammar extension selected for this file."""
-        if self.language_override:
-            from emend.language_registry import get_extensions
-            extensions = get_extensions(self.language_override)
-            if extensions:
-                return extensions[0]
-        return Path(self.file_path).suffix.lstrip(".") or "py"
+        from emend.language_registry import grammar_extension
+        return grammar_extension(self.file_path, self.language_override)
 
     @property
     def line_range(self) -> tuple[int, int] | None:
@@ -74,7 +83,7 @@ class ExtendedSelector:
 
     def has_wildcards(self) -> bool:
         """Check if selector contains wildcard patterns."""
-        return any('*' in segment for segment in self.symbol_path)
+        return any(map(is_wildcard, self.symbol_path))
 
     def has_file_glob(self) -> bool:
         """Check if file_path contains glob wildcards (* or ?)."""

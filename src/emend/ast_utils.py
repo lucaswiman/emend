@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Callable, Optional, Tuple
 
 from emend import emend_core
-from emend.component_selector import NestedSymbol
+from emend.component_selector import NestedSymbol, is_wildcard
 from emend.edit_session import read_source
 
 logger = logging.getLogger(__name__)
@@ -178,41 +178,38 @@ def find_symbol_by_path(symbols: list[NestedSymbol], path: list[str]) -> NestedS
     if not path:
         return None
 
-    for sym in symbols:
-        if sym.name == path[0]:
-            if len(path) == 1:
+    def lookup(items):
+        for sym in items:
+            if sym.path == path:
                 return sym
-            return find_symbol_by_path(sym.children, path[1:])
-    return None
+            if path[:len(sym.path)] == sym.path and sym.children:
+                found = lookup(sym.children)
+                if found is not None:
+                    return found
+        return None
+
+    return lookup(symbols)
+
+
+def matches_symbol_path(parts: list[str] | tuple[str, ...], path: list[str], *, depth: int = 1) -> bool:
+    """A bare * selects top-level declarations, even when namespace-qualified."""
+    if path == ["*"]:
+        return depth == 1
+    return len(parts) == len(path) and all(
+        fnmatch.fnmatchcase(part, pattern.replace("?", "[?]")) if is_wildcard(pattern) else part == pattern
+        for part, pattern in zip(parts, path)
+    )
 
 
 def expand_wildcard_path(symbols: list[NestedSymbol], path: list[str]) -> list[NestedSymbol]:
-    """Expand wildcard patterns in a symbol path (e.g., ['MyClass', '*', 'handle_*']).
-
-    Returns all symbols matching the pattern.
-    """
-    if not path:
-        return []
-
-    def match_at_level(syms: list[NestedSymbol], remaining_path: list[str]) -> list[NestedSymbol]:
-        if not remaining_path:
-            return []
-
-        pattern = remaining_path[0]
-        matches = []
-
-        for sym in syms:
-            if fnmatch.fnmatch(sym.name, pattern):
-                if len(remaining_path) == 1:
-                    # Last segment - return this symbol
-                    matches.append(sym)
-                else:
-                    # Recurse into children
-                    matches.extend(match_at_level(sym.children, remaining_path[1:]))
-
-        return matches
-
-    return match_at_level(symbols, path)
+    """Expand wildcard paths, including qualified declarations without parent nodes."""
+    matches = []
+    for sym in symbols:
+        if matches_symbol_path(sym.path, path):
+            matches.append(sym)
+        elif len(sym.path) < len(path):
+            matches.extend(expand_wildcard_path(sym.children, path))
+    return matches
 
 
 def find_symbol_by_line(symbols: list[NestedSymbol], line: int, line_end: int | None = None) -> NestedSymbol | None:

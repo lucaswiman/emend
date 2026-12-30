@@ -149,16 +149,26 @@ def load_typescript_config(
     return options, origins, tuple(dict.fromkeys(sources))
 
 
-def find_project_root(start: str | Path = ".") -> Path:
-    """Return the nearest configured project boundary."""
+LAKEFILES = ("lakefile.lean", "lakefile.toml")
+PROJECT_MARKERS = {
+    "python": ("pyproject.toml", "setup.py", "setup.cfg"),
+    "typescript": ("package.json", "tsconfig.json"),
+    "rust": ("Cargo.toml",),
+    "lean": (*LAKEFILES, "lean-toolchain"),
+}
+_ROOT_MARKERS = (
+    ".emend/config.toml", ".emend/rules.yaml", ".emend/mappings.yaml",
+    *(name for markers in PROJECT_MARKERS.values() for name in markers),
+)
+
+
+def find_project_root(
+    start: str | Path = ".", *, markers: tuple[str, ...] = _ROOT_MARKERS,
+) -> Path:
+    """Find the nearest project boundary, optionally for a specific toolchain."""
     path = Path(start).resolve()
     if path.is_file():
         path = path.parent
-    markers = (
-        ".emend/config.toml", ".emend/rules.yaml", ".emend/mappings.yaml",
-        "pyproject.toml", "setup.py", "setup.cfg", "package.json",
-        "tsconfig.json", "Cargo.toml",
-    )
     for candidate in (path, *path.parents):
         git_marker = candidate / ".git"
         if git_marker.is_file() or (git_marker / "HEAD").is_file():
@@ -348,7 +358,9 @@ def _source_root_and_inputs(
         if (root / "src").is_dir():
             return (root / "src").resolve(), tuple(watched), parsed
     elif (root / "src").is_dir():
-        return (root / "src").resolve(), tuple(watched), parsed
+        from emend.language_registry import load_config
+        if not load_config(language).get("qualified_names", {}).get("project_relative"):
+            return (root / "src").resolve(), tuple(watched), parsed
     return root, tuple(watched), parsed
 
 

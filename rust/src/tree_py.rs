@@ -25,24 +25,14 @@ use pyo3::prelude::*;
 use pyo3::exceptions::PyIOError;
 use tree_sitter::{Node, Tree};
 
-use crate::pattern::parse_by_extension;
+use crate::pattern::parse_raw;
 
-/// Detect the tree-sitter language name from a file extension. Returns
-/// `None` for unknown extensions rather than silently falling back to
-/// Python, so that `parse_source` returns `None` for an unknown extension.
 fn language_from_ext(ext: &str) -> Option<&'static str> {
-    Some(match ext {
-        "py" | "pyi" => "python",
-        "ts" => "typescript",
-        "tsx" | "jsx" => "tsx",
-        "js" => "typescript",
-        "rs" => "rust",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "sql" => "sql",
-        "jinja" | "jinja2" | "j2" => "jinja2",
-        "dl" | "datalog" => "datalog",
-        _ => return None,
+    let config = crate::scope::known_config_for_ext(ext)?;
+    Some(if crate::pattern::uses_tsx_grammar(ext) {
+        "tsx"
+    } else {
+        config.language.name.as_str()
     })
 }
 
@@ -254,13 +244,11 @@ impl PyNode {
 
 /// Parse `source` according to file extension `ext` and return a `PyTree`.
 ///
-/// Returns `None` if the parser fails (tree-sitter virtually never returns
-/// `None`, but the option keeps the API honest). Unknown extensions fall
-/// back to the Python grammar, matching `parse_by_extension`.
+/// Returns `None` if `ext` is unknown or the parser fails.
 #[pyfunction]
 pub fn parse_source(source: &str, ext: &str) -> Option<PyTree> {
     let lang = language_from_ext(ext)?;
-    let tree = parse_by_extension(source, ext)?;
+    let tree = parse_raw(source, ext)?;
     Some(PyTree {
         tree: Arc::new(tree),
         source: Arc::new(source.as_bytes().to_vec()),
@@ -290,7 +278,7 @@ pub fn parse_file(path: &str) -> PyResult<Option<PyTree>> {
         Some(l) => l,
         None => return Ok(None),
     };
-    let tree = match parse_by_extension(&source, ext) {
+    let tree = match parse_raw(&source, ext) {
         Some(t) => t,
         None => return Ok(None),
     };

@@ -18,15 +18,19 @@ from __future__ import annotations
 import logging
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import TYPE_CHECKING, Protocol
 
 from emend.errors import BUG_EXCEPTIONS
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from emend.analysis_snapshot import FileRevision, LanguageConfigRevision, ReferenceFact
     from emend.pattern import MetaVar
+    from emend.component_selector import ExtendedSelector
 
 logger = logging.getLogger(__name__)
 
@@ -180,13 +184,61 @@ class PatternCompiler(ABC):
 # LanguagePlugin dataclass
 # ---------------------------------------------------------------------------
 
+class CompilerReferences(Protocol):
+    """Optional, versioned reference data from a language's own compiler."""
+
+    def version(self, root: Path, source: Path, modified: int) -> int | None: ...
+
+    def read(self, revision: FileRevision, stored_path: str, source: str) -> list[ReferenceFact] | None:
+        """Return None for unusable artifacts, an empty list for a valid empty index."""
+        ...
+
+
+@lru_cache(maxsize=16)
+def compiler_index(config: LanguageConfigRevision | None) -> CompilerReferences | None:
+    """Load a provider only for a language present in this source inventory."""
+    if config is None:
+        return None
+    from emend.language_registry import load_config
+
+    language = load_config(config.language, config=config).get("language", {})
+    if language.get("compiler_references"):
+        return load_plugin(config.language).compiler_references
+    return None
+
+
+@dataclass(frozen=True)
+class EditCandidate:
+    path: Path
+    selector: ExtendedSelector
+    source: bytes
+    # UTF-8 byte range of the replacement in the proposed source.
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    verified: bool
+    diagnostics: list[dict] = field(default_factory=list)
+    details: dict = field(default_factory=dict)
+    diff: str = ""
+    applied: bool = False
+
+
+class VerificationError(ValueError):
+    """The verifier could not provide a trustworthy result."""
+
+
 @dataclass
 class LanguagePlugin:
-    """Composes the three handlers for a single language."""
+    """Compose syntax handlers and optional compiler data for one language."""
 
     import_handler: ImportHandler
     comment_handler: CommentHandler
     pattern_compiler: PatternCompiler
+    compiler_references: CompilerReferences | None = None
+    edit_verifier: Callable[[EditCandidate, float], VerificationResult] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -209,12 +261,7 @@ class NoOpImportHandler(ImportHandler):
 
 
 class TreeSitterImportHandler(ImportHandler):
-    """Import handler using tree-sitter scope resolver for any language.
-
-    Works for any language whose ``config.toml`` defines an ``[imports]``
-    section (TypeScript, Rust, Go, etc.).  Uses ``emend_core.PyScopeResolver``
-    to identify import bindings and then maps them back to source lines.
-    """
+    """Read top-level import statements using their configured syntax nodes."""
 
     def __init__(self, language: str, extensions: list[str],
                  import_keywords: tuple[str, ...] | None = None) -> None:
@@ -255,120 +302,58 @@ class TreeSitterImportHandler(ImportHandler):
     # ImportHandler API
     # ------------------------------------------------------------------
 
-    def extract_imports(self, source: str) -> str:
-        """Return all top-level import statements as a single string.
-
-        Tries the scope resolver first for precise results.  When the scope
-        resolver does not return any imports (e.g. because the language config
-        does not yet fully support import extraction) falls back to
-        keyword-based line scanning.
-        """
-        lines = source.splitlines(keepends=True)
-        import_line_indices: set[int] = set()
-
-        # --- Step 1: try the scope resolver for precision ----------------
+    def _statements(self, source: str):
         from emend import emend_core
+        from emend.language_registry import load_config
 
-        ext = self._ext()
-        fake_path = "__temp__." + ext
-        try:
-            resolver = emend_core.PyScopeResolver(".", ext)
-            resolver.index_file(fake_path, source)
-            imports = resolver.imports_in_file(fake_path)
-        except Exception:
-            logger.debug(
-                "Scope-resolver import extraction failed; falling back to line scan",
-                exc_info=True,
-            )
-            imports = []
+        config = load_config(self._language)
+        imports = config["imports"]
+        nodes = emend_core.parse_source(source, self._ext()).root.children()
 
-        if imports:
-            module_paths: set[str] = set()
-            imported_names: set[str] = set()
-            for local_name, module_path, imported_name, _is_star in imports:
-                module_paths.add(module_path)
-                imported_names.add(local_name)
-                if imported_name:
-                    imported_names.add(imported_name)
+        def is_import(node) -> bool:
+            if node.kind == imports["import_statement"]:
+                return True
+            # A re-export must actually name a source module.
+            if node.kind == config.get("exports", {}).get("export_statement"):
+                return node.child_by_field_name(imports["module_field"]) is not None
+            if node.kind == config["symbols"].get("expression_statement_node"):
+                expr = node.named_child(0)
+                if expr and expr.kind == config["pattern_matching"].get("call"):
+                    callee = expr.named_child(0)
+                    return bool(callee and callee.text() in imports.get("module_loader_calls", ()))
+            return False
 
-            for i, line in enumerate(lines):
-                stripped = line.strip()
-                if not stripped or stripped.startswith("//") or stripped.startswith("#"):
-                    continue
-                if not self._is_import_line(stripped):
-                    continue
-                for mp in module_paths:
-                    if mp in line:
-                        import_line_indices.add(i)
-                        break
-                else:
-                    for name in imported_names:
-                        if name in line:
-                            import_line_indices.add(i)
-                            break
+        return nodes, [i for i, node in enumerate(nodes) if is_import(node)], config
 
-        # --- Step 2: keyword fallback ------------------------------------
-        if not import_line_indices:
-            for i, line in enumerate(lines):
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                if self._is_import_line(stripped):
-                    import_line_indices.add(i)
-
-        if not import_line_indices:
-            return ""
-
-        # --- Step 3: expand multi-line imports ---------------------------
-        expanded: set[int] = set()
-        for idx in sorted(import_line_indices):
-            expanded.add(idx)
-            j = idx + 1
-            while j < len(lines):
-                sj = lines[j].strip()
-                if not sj:
-                    break
-                if self._is_import_line(sj):
-                    break
-                preceding = "".join(lines[idx:j])
-                if (preceding.count("{") > preceding.count("}")
-                        or preceding.count("(") > preceding.count(")")):
-                    expanded.add(j)
-                    j += 1
-                else:
-                    break
-
-        return "".join(lines[i] for i in sorted(expanded))
+    def extract_imports(self, source: str) -> str:
+        nodes, indices, _ = self._statements(source)
+        return "".join(nodes[i].text() + "\n" for i in indices)
 
     def add_import_text(
         self, import_str: str, position: int, source_code: str
     ) -> str:
-        """Insert *import_str* into *source_code*.
-
-        *position* == 0 inserts before the first import; any other value
-        inserts after the last import.
-        """
-        lines = source_code.splitlines(keepends=True)
-        import_line = import_str.rstrip("\n") + "\n"
-
-        first_import_idx: int | None = None
-        last_import_idx: int | None = None
-        for i, line in enumerate(lines):
-            if self._is_import_line(line.strip()):
-                if first_import_idx is None:
-                    first_import_idx = i
-                last_import_idx = i
-
-        if position == 0:
-            insert_at = first_import_idx if first_import_idx is not None else 0
-            lines.insert(insert_at, import_line)
+        """Insert before the first import or after the last complete statement."""
+        nodes, indices, config = self._statements(source_code)
+        offset = 0
+        if indices and position == 0:
+            offset = nodes[indices[0]].start_byte
         else:
-            if last_import_idx is not None:
-                lines.insert(last_import_idx + 1, import_line)
-            else:
-                lines.insert(0, import_line)
-
-        return "".join(lines)
+            # Some languages require header commands before all imports.
+            if not indices:
+                preamble = config["imports"].get("preamble_nodes", ())
+                indices = [i for i, node in enumerate(nodes) if node.kind in preamble]
+            if indices:
+                i = indices[-1]
+                comments = config.get("duplicates", {}).get("comment_nodes", ())
+                while (i + 1 < len(nodes) and nodes[i + 1].kind in comments
+                       and nodes[i + 1].start_point[0] == nodes[i].end_point[0]):
+                    i += 1
+                offset = nodes[i].end_byte
+        raw = source_code.encode()
+        before, after = raw[:offset].decode(), raw[offset:].decode()
+        prefix = "\n" if before and not before.endswith("\n") else ""
+        suffix = "" if after.startswith(("\r", "\n")) else "\n"
+        return before + prefix + import_str.rstrip("\n") + suffix + after
 
     def remove_import(self, source: str, module: str, name: str) -> str:
         """Remove the import of *name* from *module*.
@@ -800,14 +785,15 @@ def load_plugin(language: str) -> "LanguagePlugin":
 
     from emend.language_registry import _find_languages_dir, _discover_entry_point_languages
 
-    # 1. Check built-in languages directory
+    # Import packaged plugins by name so relative imports and runtime
+    # annotation resolution work, and Python can reuse the module.
     lang_dir = _find_languages_dir()
-    if lang_dir:
-        plugin = _load_plugin_file(language, lang_dir / language / "plugin.py")
-        if plugin is not None:
-            return plugin
+    if lang_dir and language.isidentifier() and (lang_dir / language / "plugin.py").is_file():
+        from importlib import import_module
 
-    # 2. Check entry-point plugins from third-party packages
+        return import_module(f"emend.languages.{language}.plugin").create_plugin()
+
+    # Third-party entry points provide a directory, not a module name.
     ep_langs = _discover_entry_point_languages()
     if language in ep_langs:
         plugin = _load_plugin_file(language, ep_langs[language] / "plugin.py")

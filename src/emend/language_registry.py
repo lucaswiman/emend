@@ -40,12 +40,13 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 _BUILTIN: dict[str, list[str]] = {
     "python": ["py", "pyi"],
-    "typescript": ["ts", "tsx", "js", "jsx"],
+    "typescript": ["ts", "tsx", "js", "jsx", "mjs", "cjs"],
     "rust": ["rs"],
     "html": ["html", "htm"],
     "css": ["css"],
     "sql": ["sql"],
     "jinja2": ["jinja", "jinja2", "j2"],
+    "lean": ["lean"],
     "datalog": ["dl", "datalog"],
 }
 
@@ -381,11 +382,21 @@ def get_extensions(language: str) -> list[str]:
     Example::
 
         get_extensions("python")       # ["py", "pyi"]
-        get_extensions("typescript")   # ["ts", "tsx", "js", "jsx"]
+        get_extensions("typescript")   # ["ts", "tsx", "js", "jsx", "mjs", "cjs"]
         get_extensions("cobol")        # []
     """
     _, lang_to_exts = registry_snapshot()
     return lang_to_exts.get(language, []) or _BUILTIN.get(language, [])
+
+
+def grammar_extension(path: str | Path, language: str | None = None) -> str:
+    """Honor a grammar override while retaining compatible dialects such as TSX."""
+    suffix = Path(path).suffix.lstrip(".").lower()
+    if language:
+        extensions = get_extensions(language)
+        if extensions and suffix not in extensions:
+            return extensions[0]
+    return suffix or "py"
 
 
 def get_all_languages() -> list[str]:
@@ -410,6 +421,12 @@ def get_module_separator(
     """Return the qualified-name separator for *language* (e.g. ``"."`` or ``"::"``)."""
     document = load_config(language, config=config)
     return document.get("qualified_names", {}).get("module_separator", ".")
+
+
+def require_semantic_edits(language: str) -> None:
+    """Reject operations that require a complete model of name resolution."""
+    if not load_config(language).get("language", {}).get("semantic_edits", True):
+        raise ValueError(f"Semantic rename, move and cascade deletion are unsupported for {language}")
 
 
 def get_comment_prefix(language: str) -> str:

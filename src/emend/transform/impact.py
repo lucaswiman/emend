@@ -19,7 +19,7 @@ class ImpactEdge:
     """A witness edge showing why a symbol is impacted."""
     source: str  # selector of the causing symbol
     target: str  # selector of the impacted symbol
-    kind: str  # "calls", "references", "test"
+    kind: str  # "calls", "depends_on", "references", "test"
 
 
 @dataclass
@@ -195,9 +195,10 @@ def _find_impact_via_fact_graph(
     identities: dict[str, str] | None = None,
 ) -> ImpactResult | None:
     """Compute impact using the owner's current project fact generation."""
-    from emend.analysis_store import AnalysisStore
     from emend.component_selector import parse_extended_selector
-    graph = AnalysisStore.open(proj_root).query_facts()
+    from .refs import _get_or_build_fact_graph
+
+    graph = _get_or_build_fact_graph(proj_root)
     fdb = graph.client
 
     # Resolve selectors to module-qualified names (mqn) in facts.db.
@@ -241,6 +242,10 @@ def _find_impact_via_fact_graph(
             changed_mqns.add(identity)
             mqn_to_sel[identity] = sel_str
 
+    namespaces = {ns for ns, _ in changed_mqns}
+    for namespace in namespaces:
+        graph.warn_incomplete_references(namespace)
+
     if not changed_mqns:
         return ImpactResult(
             changed_symbols=changed_selectors,
@@ -265,6 +270,11 @@ def _find_impact_via_fact_graph(
     # graph traversal ordering, and both endpoints must use selector identities.
     for ns, mqn, fp, local_name, _ in rows:
         mqn_to_sel.setdefault((ns, mqn), f"{Path(abs_root) / fp}::{local_name}")
+    from emend.language_registry import load_config
+    edge_kinds = {
+        ns: load_config(ns).get("language", {}).get("impact_edge", "calls")
+        for ns in namespaces
+    }
     for ns, caller_mqn, caller_fp, caller_name, callee_mqn in rows:
         caller_sel = mqn_to_sel[ns, caller_mqn]
         callee_sel = mqn_to_sel.get((ns, callee_mqn), callee_mqn)
@@ -272,7 +282,7 @@ def _find_impact_via_fact_graph(
         all_edges.append(ImpactEdge(
             source=callee_sel,
             target=caller_sel,
-            kind="calls",
+            kind=edge_kinds[ns],
         ))
 
         if caller_sel not in seen_impacted and caller_sel not in changed_selectors:

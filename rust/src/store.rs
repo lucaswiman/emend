@@ -19,7 +19,7 @@ use crate::symbols::{collect_symbols_from_tree, RustSymbol};
 pub const PARSE_DB_SCHEMA_VERSION: &str = "15";
 
 /// Supported source extensions for full-project indexing.
-pub const DEFAULT_SOURCE_EXTENSIONS: &[&str] = &["py", "pyi", "ts", "tsx", "js", "jsx", "rs"];
+pub const DEFAULT_SOURCE_EXTENSIONS: &[&str] = &["py", "pyi", "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "lean"];
 
 // ---------------------------------------------------------------------------
 // Project root & shared data root discovery
@@ -51,6 +51,9 @@ pub fn find_project_root_rs(path: &Path) -> PathBuf {
         "package.json",
         "tsconfig.json",
         "Cargo.toml",
+        "lakefile.lean",
+        "lakefile.toml",
+        "lean-toolchain",
     ];
 
     let mut cur = start.as_path();

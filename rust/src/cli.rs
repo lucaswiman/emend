@@ -97,8 +97,8 @@ pub struct FindArgs {
     /// Optional paths to search (defaults to current directory or selector file).
     pub paths: Vec<String>,
     /// Output format: code, location, selector, summary, json, count.
-    #[arg(long, short = 'o', default_value = "location")]
-    pub output: String,
+    #[arg(long, short = 'o')]
+    pub output: Option<String>,
     /// Restrict matches inside a syntactic context (e.g. 'def $F' or 'class $C').
     #[arg(long)]
     pub within: Option<String>,
@@ -491,21 +491,76 @@ fn project_root_for_selector(project: Option<&str>, selector: &str) -> PathBuf {
     project_root_from(project)
 }
 
-fn resolve_input_files(paths: &[String]) -> Vec<String> {
+// Directory search and replacement follow the Python CLI's default.
+// collect_target_files_rs still accepts any explicitly named file.
+fn default_extensions() -> Vec<&'static str> {
+    crate::scope::config_for_ext("py").language.file_extensions.iter().map(String::as_str).collect()
+}
+
+fn resolve_input_files(paths: &[String], extensions: &[&str]) -> Vec<String> {
     if paths.is_empty() {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        return collect_target_files_rs(&cwd, &[]);
+        return collect_target_files_rs(&cwd, extensions);
     }
     let mut out = Vec::new();
     for p in paths {
-        out.extend(collect_target_files_rs(Path::new(p), &[]));
+        out.extend(collect_target_files_rs(Path::new(p), extensions));
     }
     out.sort();
     out.dedup();
     out
 }
 
+fn file_extension(file: &str) -> &str {
+    Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or("py")
+}
+
+fn pattern_files(paths: &[String]) -> Result<Vec<String>, String> {
+    let files = resolve_input_files(paths, &default_extensions());
+    if let Some(first) = files.first() {
+        let expected = language_of(first);
+        if files.iter().any(|file| language_of(file) != expected) {
+            return Err("Mixed-language file arguments require separate commands".into());
+        }
+    }
+    Ok(files)
+}
+
+fn has_namespaces(file: &str) -> bool {
+    crate::scope::config_for_ext(file_extension(file)).symbols.namespaces.is_some()
+}
+
+/// Match the Python CLI's flat, qualified declaration records, including the
+/// original selector so clients can request components without rebuilding it.
+fn declaration_info(file: &str, sym: &RustSymbol) -> Value {
+    let mut row = json!({
+        "path": format!("{file}::{}", sym.path.join(".")),
+        "name": sym.name, "kind": sym.kind, "line": sym.line, "end_line": sym.end_line,
+    });
+    if !sym.param_names.is_empty() {
+        row["parameters"] = json!(sym.param_names);
+    }
+    if let Some(returns) = &sym.returns {
+        row["returns"] = json!(returns);
+    }
+    if !sym.decorators.is_empty() {
+        row["decorators"] = json!(sym.decorators.iter().map(|d| format!("@{d}")).collect::<Vec<_>>());
+    }
+    row
+}
+
 fn print_symbols_tree(file: &str, syms: &[RustSymbol], indent: usize, max_depth: usize) {
+    if indent == 0 && has_namespaces(file) {
+        println!("\nModule: {file}");
+        if max_depth > 0 {
+            for sym in syms {
+                let sig = sym.signature.as_ref().map(|s| format!(" {s}")).unwrap_or_default();
+                let end = if sym.line == sym.end_line { String::new() } else { format!("-L{}", sym.end_line) };
+                println!("  {} {}{sig}  [L{}{end}]", sym.kind, sym.path.join("."), sym.line);
+            }
+        }
+        return;
+    }
     for s in syms {
         if s.kind == "reference" || s.depth > max_depth {
             continue;
@@ -538,12 +593,14 @@ fn require_one_of(flag: &str, value: &str, supported: &[&str]) -> Result<(), Str
 }
 
 fn run_find(args: FindArgs) -> Result<i32, String> {
-    let is_json = args.json || args.output == "json";
+    let output = args.output.as_deref();
+    let is_json = args.json || output == Some("json");
     let q = args.query.trim();
-    // Which output modes exist depends on what is searched for; each branch
-    // below names the ones it implements.
     let output_in = |mode: &str, supported: &[&str]| -> Result<(), String> {
-        require_one_of(&format!("--output for a {mode} query:"), &args.output, supported)
+        if let Some(output) = output {
+            require_one_of(&format!("--output for a {mode} query:"), output, supported)?;
+        }
+        Ok(())
     };
     let pattern_only = |mode: &str| -> Result<(), String> {
         if args.within.is_some() || args.not_within.is_some() {
@@ -552,24 +609,50 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
         Ok(())
     };
 
-    // 1. Selector mode: contains `::`
-    if q.contains("::") {
+    // The scoped form "find name file" uses the same parser as file::name.
+    let expression = args.paths.first().is_some_and(|file| {
+        crate::syntax::is_scoped_expression(q, file_extension(file))
+    });
+    let scoped = match args.paths.as_slice() {
+        [file] if has_namespaces(file) && !expression && !q.contains("::") => {
+            Some(format!("{file}::{q}"))
+        }
+        files if files.len() > 1
+            && !expression
+            && !q.contains("::")
+            && !q.contains('$')
+            && files.iter().all(|f| has_namespaces(f)) =>
+        {
+            return Err("Multiple file scopes are only supported for pattern searches.".into());
+        }
+        _ => None,
+    };
+    let q = scoped.as_deref().unwrap_or(q);
+    // In JSON queries --depth filters the declaration depth. Namespace
+    // commands qualify names, but their declarations all have depth one.
+    let exclude_declarations = |file: &str| {
+        is_json && args.depth.is_some_and(|depth| depth != 1) && has_namespaces(file)
+    };
+    if q.contains("::") && !expression {
         pattern_only("selector")?;
         let sel = parse_extended_selector_rs(q)?;
         if sel.component.is_some() {
-            output_in("component", &["location", "code", "json"])?;
+            output_in("component", &["code", "json"])?;
         } else {
-            output_in("symbol", &["location", "summary", "code", "json"])?;
+            output_in("symbol", &["summary", "code", "json"])?;
         }
         let content = std::fs::read_to_string(&sel.file_path)
             .map_err(|e| format!("failed to read {}: {e}", sel.file_path))?;
-        let ext = Path::new(&sel.file_path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("py");
+        let ext = file_extension(&sel.file_path);
+        if exclude_declarations(&sel.file_path) {
+            println!("[]");
+            return Ok(0);
+        }
         if let Some(ref comp) = sel.component {
             let text = component_text_rs(&content, &sel, ext)?;
-            if is_json {
+            if is_json && has_namespaces(&sel.file_path) {
+                println!("{}", json!([{"symbol": sel.symbol_path.join("."), "value": text}]));
+            } else if is_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -591,9 +674,15 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
         } else {
             vec![require_symbol_rs(&content, &sel.symbol_path, ext, &sel.file_path)?]
         };
-        if is_json {
+        let qualified = has_namespaces(&sel.file_path);
+        if is_json && qualified {
+            let rows: Vec<_> = syms.iter().map(|s| declaration_info(&sel.file_path, s)).collect();
+            println!("{}", json!(rows));
+        } else if is_json {
             println!("{}", serde_json::to_string_pretty(&syms).unwrap_or_default());
-        } else if args.output == "code" {
+        } else if qualified && sel.symbol_path.is_empty() && output != Some("summary") {
+            return Err("Expected a symbol after :: or --output=summary".into());
+        } else if output == Some("code") || (qualified && output != Some("summary")) {
             for s in &syms {
                 print!("{}", symbol_source_rs(&content, s, ext)?);
             }
@@ -607,65 +696,73 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
     let q_path = Path::new(q);
     if args.paths.is_empty() && q_path.exists() && !q.contains('$') {
         pattern_only("file summary")?;
-        output_in("file summary", &["location", "summary", "json"])?;
-        let files = collect_target_files_rs(q_path, &[]);
+        output_in("file summary", &["summary", "json"])?;
+        if q_path.is_dir() && is_json {
+            return Err("JSON directory summaries are unsupported by the native binary".into());
+        }
+        let files = collect_target_files_rs(q_path, &default_extensions());
         let max_depth = args.depth.unwrap_or(usize::MAX);
+        let mut entries = Vec::new();
+        for file in &files {
+            let content = match std::fs::read_to_string(file) {
+                Ok(content) => content,
+                Err(e) if files.len() > 1 => {
+                    eprintln!("warning: failed to read {file}: {e}");
+                    continue;
+                }
+                Err(e) => return Err(format!("failed to read {file}: {e}")),
+            };
+            if exclude_declarations(file) {
+                continue;
+            }
+            let syms = collect_symbols_from_source(&content, max_depth, &None, file_extension(file));
+            if !is_json {
+                print_symbols_tree(file, &syms, 0, max_depth);
+            } else if has_namespaces(file) {
+                entries.extend(syms.iter().map(|sym| declaration_info(file, sym)));
+            } else {
+                entries.push(json!({ "file": file, "symbols": syms }));
+            }
+        }
         if is_json {
-            let mut entries = Vec::new();
-            for fp in &files {
-                if let Ok(content) = std::fs::read_to_string(fp) {
-                    let ext = Path::new(fp)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("py");
-                    let syms = collect_symbols_from_source(&content, max_depth, &None, ext);
-                    entries.push(json!({ "file": fp, "symbols": syms }));
-                }
-            }
-            println!("{}", serde_json::to_string_pretty(&entries).unwrap_or_default());
-        } else {
-            for fp in &files {
-                if let Ok(content) = std::fs::read_to_string(fp) {
-                    let ext = Path::new(fp)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("py");
-                    let syms = collect_symbols_from_source(&content, max_depth, &None, ext);
-                    print_symbols_tree(fp, &syms, 0, max_depth);
-                }
-            }
+            println!("{}", json!(entries));
         }
         return Ok(0);
     }
 
     // 3. Pattern mode
     output_in("pattern", &["location", "code", "json", "count"])?;
-    let files = resolve_input_files(&args.paths);
-    let matches = find_pattern_in_files_rs(
-        q,
-        &files,
-        args.within.as_deref(),
-        args.not_within.as_deref(),
+    let files = pattern_files(&args.paths)?;
+    let code = !is_json && matches!(output, None | Some("code"));
+    let matches = crate::refactor::find_pattern_matches(
+        q, &files, args.within.as_deref(), args.not_within.as_deref(), code,
     )?;
-    if is_json {
+    if is_json && !files.is_empty() && files.iter().all(|f| has_namespaces(f)) {
+        let rows: Vec<_> = matches.iter().map(|m| json!({
+            "file": m.file, "line": m.line, "code": m.matched_text.trim(), "captures": m.captures,
+        })).collect();
+        println!("{}", json!({"count": rows.len(), "matches": rows}));
+    } else if is_json {
         println!("{}", serde_json::to_string_pretty(&matches).unwrap_or_default());
-    } else if args.output == "count" {
+    } else if output == Some("count") {
         println!("{}", matches.len());
-    } else if args.output == "code" {
-        for m in &matches {
-            println!("{}:{}\n{}\n", m.file, m.line, m.matched_text);
-        }
     } else {
         for m in &matches {
-            let first_line = m.matched_text.lines().next().unwrap_or("");
-            println!("{}:{}:{}: {}", m.file, m.line, m.column, first_line);
+            let end = crate::refactor::last_match_line(m.line, m.end_line, m.end_column);
+            if !code {
+                println!("{}:{}", m.file, m.line);
+            } else if m.line == end {
+                println!("{}:{}\n{}", m.file, m.line, m.matched_text);
+            } else {
+                println!("{}:{}-{}\n{}", m.file, m.line, end, m.matched_text);
+            }
         }
     }
     Ok(0)
 }
 
 fn run_replace(args: ReplaceArgs) -> Result<i32, String> {
-    let files = resolve_input_files(&args.paths);
+    let files = pattern_files(&args.paths)?;
     let diffs = replace_pattern_in_files_rs(
         &args.pattern,
         &args.replacement,
@@ -697,11 +794,7 @@ fn run_selector_edit(
     let sel = parse_extended_selector_rs(selector)?;
     let content = std::fs::read_to_string(&sel.file_path)
         .map_err(|e| format!("failed to read {}: {e}", sel.file_path))?;
-    let ext = Path::new(&sel.file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("py");
-
+    let ext = file_extension(&sel.file_path);
     let updated = edit_selector_rs(&content, &sel, ext, edit)?;
     let diff = unified_diff_rs(&sel.file_path, &content, &updated);
     if apply && updated != content {
@@ -1241,11 +1334,7 @@ fn unsupported_config_error(command: &str, config: &Path, entries: &[String]) ->
 
 /// The language a file is analysed as (`[language] name` of its config).
 fn language_of(path: &str) -> &'static str {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    crate::scope::config_for_ext(ext).language.name.as_str()
+    crate::scope::config_for_ext(file_extension(path)).language.name.as_str()
 }
 
 /// Files a rule applies to: its `language:` and `files:` scope, minus `exclude` globs.
@@ -1453,7 +1542,7 @@ fn run_check(mode: CheckMode, args: &CheckArgs, fix: bool) -> Result<i32, String
         }
     }
 
-    let files = resolve_input_files(&args.paths);
+    let files = resolve_input_files(&args.paths, &[]);
     let root_str = root.to_string_lossy().to_string();
     let wanted = |name: &str| args.rule.as_deref().is_none_or(|want| want == name);
     let mut violations: Vec<Value> = Vec::new();
@@ -1783,8 +1872,16 @@ fn run_tool(sub: ToolSub) -> Result<i32, String> {
     match sub {
         ToolSub::Index { path, json: as_json } => {
             let root = project_root_from(path.as_deref());
-            let stats = index_symbols_to_parse_db(&root, &[])?;
             let files = collect_source_files_rs(&root);
+            for file in &files {
+                let ext = file_extension(file).to_lowercase();
+                if crate::scope::config_for_ext(&ext).language.compiler_references {
+                    return Err(format!(
+                        "compiler-backed .{ext} project analysis is unsupported by the native binary"
+                    ));
+                }
+            }
+            let stats = index_symbols_to_parse_db(&root, &[])?;
             let facts_path = cache_dir_for(&root).join("facts.db");
             let (_db, fact_files) =
                 NativeFactDb::build_from_project(facts_path.to_str(), &root, &files)?;

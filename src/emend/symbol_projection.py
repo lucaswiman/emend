@@ -151,6 +151,9 @@ class SymbolInfo:
     parent: str | None = None
     bases: list[str] = field(default_factory=list)
     depth: int = 1
+    # Preserve segment boundaries for quoted names containing dots.
+    path_parts: tuple[str, ...] = field(default=(), compare=False, repr=False)
+    span: tuple[int, int] | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
@@ -187,13 +190,15 @@ def _extract_params_from_signature(signature: str | None) -> list[str]:
     return [p.strip() for p in params if p.strip()]
 
 
-def _symbol_info_view(symbols, filepath, depth=1, parent=None):
+def _symbol_info_view(symbols, filepath, depth=1, parent=None, *, names_only=False):
     return [
         SymbolInfo(
             path=f"{filepath}::{sym.local_name}", name=sym.name, kind=sym.kind,
+            path_parts=sym.path,
+            span=(sym.start_byte, sym.end_byte) if sym.start_byte is not None and sym.end_byte is not None else None,
             line=sym.line, end_line=sym.end_line,
             decorators=[f"@{dec}" for dec in sym.decorators],
-            parameters=list(sym.parameters),
+            parameters=list(sym.param_names if names_only else sym.parameters),
             returns=sym.returns, parent=enclosing_class,
             bases=list(sym.bases), depth=level,
         )

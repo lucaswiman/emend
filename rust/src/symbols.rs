@@ -260,11 +260,11 @@ fn extract_signature(
 
     let mut sig = format!("({})", parts.join(", "));
 
-    // Append return type if present.
-    if let Some(ret_node) = func_node.child_by_field_name(cfg.return_type_field()) {
-        let ret_text = node_text(ret_node, source);
-        let ret_clean = ret_text.trim_start_matches("->").trim();
-        sig.push_str(&format!(" -> {}", ret_clean));
+    if let Some(ret) = extract_return_type(func_node, source, cfg) {
+        // The symbol projection consumes a normalized signature. The source
+        // delimiter is only used when reading and writing the actual annotation.
+        sig.push_str(" -> ");
+        sig.push_str(&ret);
     }
 
     sig
@@ -280,7 +280,7 @@ fn extract_return_type(
         .child_by_field_name(cfg.return_type_field())
         .map(|ret_node| {
             let ret_text = node_text(ret_node, source);
-            ret_text.trim_start_matches("->").trim().to_string()
+            ret_text.trim_start_matches(cfg.return_type_prefix().trim()).trim().to_string()
         })
 }
 
@@ -460,6 +460,12 @@ pub fn get_symbol_component_range_rs(
     let source_bytes = source.as_bytes();
     let root = tree.root_node();
 
+    if let Some(ns) = &cfg.symbols.namespaces {
+        if accessor.is_some() {
+            return Err("Declaration components do not support accessors".into());
+        }
+        return crate::namespaces::component(root, source_bytes, cfg, ns, target_path, component);
+    }
     let node = match find_node_by_path(root, source_bytes, target_path, &cfg.symbols) {
         Some(n) => n,
         None => return Ok(None),
@@ -531,7 +537,7 @@ pub fn get_symbol_component_range_rs(
                 let mut start = ret.start_byte();
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
-                    if child.kind() == "->" {
+                    if child.kind() == sym_cfg.return_type_prefix().trim() {
                         start = child.start_byte();
                         let mut i = start;
                         while i > 0 && (source_bytes[i - 1] == b' ' || source_bytes[i - 1] == b'\t')
@@ -671,6 +677,9 @@ pub fn get_symbol_component_range_rs(
         }
         "body" => {
             if let Some(body) = node.child_by_field_name(sym_cfg.body_field()) {
+                if sym_cfg.body_delimiters.is_some() {
+                    return Ok(Some((body.start_byte(), body.end_byte())));
+                }
                 let mut start = body.start_byte();
                 let mut cursor = body.walk();
                 if let Some(first_stmt) = body
@@ -700,30 +709,17 @@ pub fn get_symbol_component_range_rs(
 #[pyfunction]
 #[pyo3(signature = (source, target_path, component, accessor=None, ext=None))]
 pub fn get_symbol_component_range(
-    _py: Python,
     source: &str,
     target_path: Vec<String>,
     component: &str,
-    accessor: Option<Py<PyAny>>, // Could be int or str
+    accessor: Option<crate::syntax::SelectorAccessor>,
     ext: Option<&str>,
 ) -> PyResult<Option<(usize, usize)>> {
-    let parsed_acc = match accessor {
-        Some(acc) => {
-            if let Ok(idx) = acc.extract::<i64>(_py) {
-                Some(crate::syntax::SelectorAccessor::Int(idx))
-            } else if let Ok(name) = acc.extract::<String>(_py) {
-                Some(crate::syntax::SelectorAccessor::Name(name))
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
     get_symbol_component_range_rs(
         source,
         &target_path,
         component,
-        parsed_acc.as_ref(),
+        accessor.as_ref(),
         ext.unwrap_or("py"),
     )
     .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
@@ -1129,6 +1125,12 @@ pub(crate) fn collect_symbols_from_tree(
 ) -> Vec<RustSymbol> {
     let source_bytes = source.as_bytes();
     let root = tree.root_node();
+    if let Some(ns) = &cfg.symbols.namespaces {
+        if max_depth == 0 {
+            return Vec::new();
+        }
+        return crate::namespaces::collect(root, source_bytes, cfg, ns, selector);
+    }
     let mut defined_names_stack: Vec<std::collections::HashSet<String>> =
         vec![std::collections::HashSet::new()];
 
@@ -1147,7 +1149,7 @@ pub fn collect_symbols_batch(
 ) -> PyResult<Vec<(String, Py<PyAny>)>> {
     let depth = max_depth.unwrap_or(usize::MAX);
     let selector_path: Option<Vec<String>> = selector.map(|s| {
-        s.split('.').map(|part| part.to_string()).collect()
+        crate::namespaces::segments(&s).map(str::to_owned).collect()
     });
 
     let raw_results: Vec<(String, Vec<RustSymbol>)> = files
@@ -1189,7 +1191,7 @@ pub fn collect_symbols_from_str(
     let ext = ext.unwrap_or("py");
     let depth = max_depth.unwrap_or(usize::MAX);
     let selector_path: Option<Vec<String>> = selector.map(|s| {
-        s.split('.').map(|part| part.to_string()).collect()
+        crate::namespaces::segments(&s).map(str::to_owned).collect()
     });
 
     let rust_syms = collect_symbols_from_source(source, depth, &selector_path, ext);
@@ -1290,7 +1292,7 @@ def top_func(a, b=1):
         let cfg = crate::scope::config_for_ext("ts");
         assert_eq!(cfg.symbols.function_node(), "function_declaration");
         assert_eq!(cfg.symbols.class_node(), "class_declaration");
-        assert_eq!(cfg.symbols.parameters_field(), "formal_parameters");
+        assert_eq!(cfg.symbols.parameters_field(), "parameters");
         assert_eq!(cfg.symbols.body_field(), "body");
         assert!(cfg.symbols.method_node().is_some());
         assert_eq!(cfg.symbols.method_node().unwrap(), "method_definition");
