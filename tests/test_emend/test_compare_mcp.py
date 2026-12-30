@@ -366,3 +366,33 @@ def test_control_export_checks_the_unassisted_prompt(tmp_path):
     (trial / "result.json").write_text(json.dumps(row))
     with pytest.raises(ValueError, match="prompt"):
         read_trial(tmp_path, task, "before", header)
+
+
+def test_export_preserves_the_key_order_echoed_by_pi_before_tool_execution(tmp_path, monkeypatch):
+    import json
+    from benchmarks import compare_results
+    from benchmarks.replay_mcp import pi_field_error
+    from benchmarks.agent.curriculum import digest
+
+    order = ["before", "after"]
+    plan = [{"id": "x", "order": order}]
+    archive = tmp_path / "trial.jsonl.gz"
+    root = tmp_path / "run"
+    folder = root / "0/0"
+    folder.mkdir(parents=True)
+    (root / "protocol.json").write_text(json.dumps(dict(schedule=[dict(plan[0], split="train")], thinking="low")))
+    (folder / "status.json").write_text(json.dumps(dict.fromkeys(order, "ok")))
+    monkeypatch.setattr(compare_results, "_inputs", lambda header: ({"x": None}, plan))
+
+    def trial(path, task, arm, header):
+        event = dict(name="write", arguments={"old": "a", "new": "b"}, error=True, feedback=digest(
+            'Validation failed for tool "mcp__emend__write":\n  - source: missing\n'
+            '  - old: unknown field\n  - new: unknown field\n\nReceived arguments:\n'
+            '{\n  "old": "a",\n  "new": "b"\n}'))
+        return dict(_observed(arm, 30, True), actions=[event])
+
+    monkeypatch.setattr(compare_results, "read_trial", trial)
+    compare_results.export(root, archive)
+    _, _, [pair], _ = compare_results.load(archive)
+    assert pi_field_error(pair["after"]["actions"][0], dict(
+        properties={"source": {"type": "string"}}, required=["source"], additionalProperties=False))

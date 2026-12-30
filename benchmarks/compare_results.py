@@ -10,7 +10,6 @@ import random
 from statistics import median
 
 from benchmarks.agent.curriculum import digest, index_for, release
-from benchmarks.agent.public_data import canonical
 from benchmarks.agent.run import LONG, sha, system, task_prompt
 from benchmarks.compare_mcp import ARMS, TOKENS, choose, effort, schedule, validate_meter
 
@@ -220,7 +219,10 @@ def export(root, destination):
             records.append(pair)
     validate(records, plan, header["thinking"], header.get("retries"))
     header["records_hash"] = digest(records)
-    data = "".join(canonical(x) + "\n" for x in [header, *records])
+    # Pi echoes arguments in the model's field order on validation errors.
+    # Sorting their keys would change that feedback during offline replay.
+    data = "".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) + "\n"
+                   for x in [header, *records])
     with destination.open("xb") as stream:
         stream.write(gzip.compress(data.encode(), mtime=0))
 
