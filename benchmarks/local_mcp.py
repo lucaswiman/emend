@@ -330,6 +330,21 @@ def episode(header, arm, name, path):
         return dict(status=status, turns=turns, trace=env.trace())
 
 
+def checked_reward(steps, *, lean):
+    """A verified proof ends the episode immediately, even for one-answer policies."""
+    if (not steps or steps[-1]["reward"] not in (0, 1)
+            or any(s["terminated"] or s["truncated"] or s["reward"] for s in steps[:-1])):
+        raise ValueError("Missing grade or action after termination")
+    for step in steps:
+        name = step["action"]["name"]
+        verified = (lean and name == "prove" and step["observation"]["error"] is False
+                    and step["observation"]["result"] == "VERIFIED")
+        if (step["terminated"] != (verified or name == "finish")
+                or lean and bool(step["reward"]) != verified):
+            raise ValueError("Inconsistent termination or proof verdict")
+    return bool(steps[-1]["reward"])
+
+
 def check(header, arm, name, trial):
     """Reconstruct every model input and account for any controller-issued finish."""
     trace, turns = trial["trace"], trial["turns"]
@@ -338,10 +353,11 @@ def check(header, arm, name, trial):
     steps = trace["steps"]
     if (trace["format"] != FORMAT or trace["release"] != header["release"]
             or trace["info"]["id"] != name or trace["config"] != _config(header, arm, name)
-            or not steps or len(steps) > LONG["max_calls"]
-            or any(s["terminated"] or s["truncated"] or s["reward"] for s in steps[:-1])
+            or len(steps) > LONG["max_calls"]
             or arm == "direct" and len(turns) > 1):
         raise ValueError("Unexpected task, settings or incomplete rollout")
+    lean = trace["config"]["language"] == "lean"
+    reward = checked_reward(steps, lean=lean)
     status = trial["status"]
     stopped = status in ("budget", "context", "incomplete", "late", "repeat")
     if not stopped and status not in ("ok", "truncated"):
@@ -357,17 +373,8 @@ def check(header, arm, name, trial):
     if len(steps) != submitted + int(finish) or finish and final["action"] != {"name": "finish"}:
         raise ValueError("Unexpected controller action")
     end = (status != "truncated", status == "truncated")
-    if (final["terminated"], final["truncated"]) != end or final["reward"] not in (0, 1):
+    if (final["terminated"], final["truncated"]) != end:
         raise ValueError("Unexpected rollout termination")
-    # A file write alone never ends an episode. Only a verified Lean proof
-    # can terminate before finish, even for the one-turn direct policy.
-    lean = trace["config"]["language"] == "lean"
-    tool = final["action"]["name"]
-    accepted = (lean and tool == "prove" and not final["observation"]["error"]
-                and final["observation"]["result"] == "VERIFIED")
-    if (final["terminated"] != (accepted or tool == "finish")
-            or lean and bool(final["reward"]) != accepted):
-        raise ValueError("Missing grade or inconsistent proof verdict")
     if final["truncated"] and len(steps) != LONG["max_calls"]:
         proofs = sum(s["action"]["name"] == "prove" and not s["observation"]["error"] for s in steps)
         if not lean or proofs != LONG["attempts"]:
@@ -388,7 +395,7 @@ def check(header, arm, name, trial):
             if not valid_reply(request, reply) or action != policy.action(reply):
                 raise ValueError("Action outside the offered response schema")
             policy.advance(action, step["observation"], generated)
-    return dict(verified=bool(steps[-1]["reward"]), total_tokens=total)
+    return dict(verified=reward, total_tokens=total)
 
 
 def grade_prefix(trace, length):

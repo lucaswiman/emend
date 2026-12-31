@@ -99,6 +99,23 @@ def test_local_reply_requires_unshared_context_and_consistent_usage():
         assert decode(data, "tiny") == (None, 14, 8)
 
 
+def test_local_archive_rejects_a_finish_after_a_verified_proof():
+    from benchmarks import local_mcp as local
+
+    trace = example("lean", "raw")
+    name = trace["info"]["id"]
+    header = dict(seed=23, model="tiny", split="train", release=trace["release"])
+    policy = local._policy(header, trace["initial"], "direct", name)
+    turn = dict(prompt=17, generated=10, request=local.digest(policy.request()))
+    step, = trace["steps"]
+    assert step["observation"]["result"] == "VERIFIED"
+    step.update(terminated=False, reward=0)
+    trace["steps"].append(dict(action={"name": "finish"}, reward=0, terminated=True, truncated=False,
+                               observation={"name": "finish", "result": "Submitted.", "error": False}))
+    with pytest.raises(ValueError):
+        local.check(header, "direct", name, dict(status="ok", turns=[turn], trace=trace))
+
+
 def test_local_archive_rejects_ungraded_writes_and_spurious_verified_proofs():
     from benchmarks import local_mcp as local
 

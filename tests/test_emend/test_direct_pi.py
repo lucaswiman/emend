@@ -107,6 +107,33 @@ def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypa
             audit(**change)
 
 
+def test_direct_proof_reward_requires_a_matching_verifier_result(monkeypatch):
+    from benchmarks import direct_pi
+    from benchmarks.agent.curriculum import digest, select
+
+    sample = Path(__file__).resolve().parents[2] / "benchmarks/agent/examples/lean-raw.json"
+    trace = json.loads(sample.read_bytes())
+    task = next(t for t in select(split="train") if t.id == trace["info"]["id"])
+    monkeypatch.setattr(direct_pi, "tasks", lambda split: [task])
+    trace["config"] = direct_pi.config(task)
+    step, = trace["steps"]
+    row = dict(id=task.id, request=digest(direct_pi.request(task)[1]), status="ok",
+               session="id", answer=step["action"]["arguments"], input=2, output=3, reasoning=2,
+               cache_read=0, cache_write=0, total_tokens=5, reported_turns=1, turns=1,
+               provider_levels={"low": 1}, trace=trace)
+    header = dict(split="train", seed=direct_pi.SEEDS["train"], model=direct_pi.DEFAULT_MODEL,
+                  thinking="low", budget=direct_pi.LONG, release=trace["release"],
+                  implementation=trace["runtime"]["implementation"])
+
+    def audit():
+        return direct_pi.audit(dict(header, records_hash=digest([row])), [row])
+
+    assert audit()["groups"]["all"]["solved"] == 1
+    step["observation"]["result"] = "Rejected."
+    with pytest.raises(ValueError):
+        audit()
+
+
 def test_program_fallback_uses_only_the_public_check_and_charges_both_sessions():
     from benchmarks.direct_pi import program_first
 

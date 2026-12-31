@@ -15,7 +15,7 @@ from benchmarks.agent.rl import EmendEnv, FORMAT, replay
 from benchmarks.agent.run import LONG, task_prompt
 from benchmarks.compare_mcp import launcher, validate_meter
 from benchmarks.compare_results import METRICS, intervals, load
-from benchmarks.local_mcp import Policy, publish, schedule, subset, valid_reply
+from benchmarks.local_mcp import Policy, checked_reward, publish, schedule, subset, valid_reply
 
 SEEDS = dict(dev=413321, test=437197, challenge=437453, train=420283)
 
@@ -140,19 +140,18 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
         steps = trace["steps"]
         key = task.language, task.mathlib_only
         if (trace["format"] != FORMAT or trace["info"]["id"] != task.id or trace["config"] != config(task)
-                or trace["release"] != header["release"] or not steps
+                or trace["release"] != header["release"]
                 or trace["runtime"]["implementation"] != header["implementation"]
                 or trace["runtime"] != runtimes.setdefault(key, trace["runtime"])):
             raise ValueError("Different task or grading environment")
         actions = [action] if action else []
-        reward = steps[-1]["reward"]
+        reward = checked_reward(steps, lean=task.language == "lean")
         if task.language != "lean" or not reward:
             actions.append({"name": "finish"})
         if ([s["action"] for s in steps] != actions or not steps[-1]["terminated"] or steps[-1]["truncated"]
-                or any(s["terminated"] or s["truncated"] or s["reward"] for s in steps[:-1])
-                or reward not in (0, 1) or (not action and reward)):
+                or (not action and reward)):
             raise ValueError("Unexpected submission or grade")
-        pair = dict(id=task.id, before=dict(verified=bool(reward), total_tokens=row["total_tokens"]))
+        pair = dict(id=task.id, before=dict(verified=reward, total_tokens=row["total_tokens"]))
         if against:
             pair["after"] = partners[task.id]
             if task.language != "lean":
