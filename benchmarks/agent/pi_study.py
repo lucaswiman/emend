@@ -100,17 +100,20 @@ def boxes(folder, task, condition):
     if condition not in conditions(task):
         raise ValueError("Unsupported condition")
 
-    def box(emend):
-        return offline(folder, task.language, writable=True, mathlib_only=task.mathlib_only, emend=emend)
-
-    native = box(False)
+    shared = []
     if task.language == "lean":
         root = next(p for p in _lean_paths(False) if (p / "Mathlib").is_dir())
         source = root.parents[3] / "Mathlib"
         if not source.is_dir():
             raise ValueError("Use the pinned Mathlib checkout with sources and compiled libraries")
-        native.extend(["--ro-bind", str(source), "/mathlib"])
-    else:
+        shared = ["--ro-bind", str(source), "/mathlib"]
+
+    def box(emend):
+        args = offline(folder, task.language, writable=True, mathlib_only=task.mathlib_only, emend=emend)
+        return [*args, *shared]
+
+    native = box(False)
+    if task.language != "lean":
         native.extend(["--ro-bind", str(DIR / "program_worker.py"), "/test.py"])
     if condition == "pi":
         return native, None

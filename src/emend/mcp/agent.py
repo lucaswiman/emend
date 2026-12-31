@@ -53,19 +53,18 @@ def _lookup_scope(target, path="."):
         source_files([target])
 
 
-def _is_symbol_query(query):
+def _symbol_query(query):
     # A bare name must obey the same grammar as the part after a file selector.
     # This also distinguishes Rust paths like crate::run from file.rs::run.
     try:
-        parse_extended_selector("**::" + query)
+        return parse_extended_selector("**::" + query)
     except ValueError:
-        return False
-    return True
+        return None
 
 
 def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] = "auto",
            path: Nonempty = ".") -> str:
-    """Find a name (definitions first), file.py::name, path or pattern like old($X). Use mode=code for structural matches."""
+    """Find definitions (name or Class.name), file.py::name, or code like old($X). Pass a path for an outline. Use rg for text."""
     from emend.cli_base import detect_query_shape
 
     if mode == "auto" and (Path(query).exists() or is_source_file(query) and "::" not in query):
@@ -88,9 +87,9 @@ def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] =
         raise ToolError("Use mode=code for a pattern or give one symbol name.")
     target, sep, expr = query.partition("::")
     scoped = bool(target and sep) and (is_source_file(target) or Path(target).exists() or target == "**")
-    if mode == "auto" and not shape.is_line_selector:
-        if shape.is_pattern_mode or not (scoped or _is_symbol_query(query)):
-            mode = "code"
+    symbol = _symbol_query(query) if mode != "code" and not scoped else None
+    if mode == "auto" and not shape.is_line_selector and (shape.is_pattern_mode or not (scoped or symbol)):
+        mode = "code"
     if mode == "code":
         if scoped:
             _check_scope(target, path)
@@ -100,7 +99,11 @@ def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] =
             _lookup_scope(parse_extended_selector(query).file_path, path)
             return find(mode="symbol", query=query).rstrip("\n") or "No matches."
         _lookup_scope(path)
-        selectors = find(mode="symbol", query=query, files=[path], output="selector")
+        if symbol and len(symbol.symbol_path) > 1 and not symbol.component:
+            selectors = find(mode="symbol", query=f"{path}::{query}",
+                             name=symbol.symbol_path[-1], output="selector")
+        else:
+            selectors = find(mode="symbol", query=query, files=[path], output="selector")
         if selectors or not bare_name:
             return "\n".join(map(display_path, selectors.splitlines())) or "No matches."
 

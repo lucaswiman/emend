@@ -853,3 +853,45 @@ class TestQuerySymbolCollection:
         results = query_symbols(api_sample_file, filters)
         assert len(results) == 1
         assert results[0].returns == "list[str]"
+
+
+def test_lookup_prefilters_only_literal_names_and_still_checks_declarations(tmp_path, monkeypatch):
+    from emend import query
+    from emend.transform.dispatch import cmd_lookup
+
+    (tmp_path / "plain.py").write_text("def other_name(): pass\n")
+    (tmp_path / "hit.lean").write_text("theorem Demo.matchName : True := by trivial\n")
+    (tmp_path / "comment.rs").write_text("// matchName\nfn elsewhere() {}\n")
+    parsed = set()
+    collect = query._collect_symbols
+
+    def record(path, *args, **kwargs):
+        parsed.add(path.name)
+        return collect(path, *args, **kwargs)
+
+    monkeypatch.setattr(query, "_collect_symbols", record)
+    def lookup(*names, **kwargs):
+        parsed.clear()
+        return cmd_lookup(str(tmp_path), name=list(names), paths_only=True, **kwargs)
+
+    assert lookup("matchName").strip() == f"{tmp_path}/hit.lean::Demo.matchName"
+    assert parsed == {"hit.lean", "comment.rs"}
+    assert not lookup("absent") and not parsed
+    for pattern in ("other*", "other_nam?", "/^other/"):
+        assert "plain.py::other_name" in lookup(pattern)
+    assert "plain.py::other_name" in lookup("OTHER_NAME", case_insensitive=True)
+    assert "plain.py::other_name" in lookup("otherName", smart_case=True)
+    assert len(lookup("matchName", "other_name").splitlines()) == 2
+
+
+def test_literal_lookup_reads_pending_batch_source(tmp_path):
+    from emend.edit_session import EditSession, write_source
+    from emend.transform.dispatch import cmd_lookup
+
+    source = tmp_path / "original.py"
+    source.write_text("def before(): pass\n")
+    (tmp_path / "empty.py").touch()
+    with EditSession():
+        write_source(source, "def after(): pass\n")
+        assert "original.py::after" in cmd_lookup(str(tmp_path), name=["after"], paths_only=True)
+        assert not cmd_lookup(str(tmp_path), name=["before"], paths_only=True)

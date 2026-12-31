@@ -195,3 +195,21 @@ def test_pi_proof_timeouts_are_failed_candidates(monkeypatch):
     monkeypatch.setattr(transform, "verify_component_edit", missing)
     with pytest.raises(VerificationError, match="missing Lean"):
         grade_proof("by trivial", verify_edit=True)
+
+
+def test_lean_workers_share_one_read_only_library(tmp_path, monkeypatch):
+    from benchmarks.agent import pi_study as study
+
+    task = next(t for t in study.tasks_for("challenge") if t.language == "lean")
+    lib = tmp_path / "mathlib" / ".lake" / "build" / "lib" / "lean"
+    (lib / "Mathlib").mkdir(parents=True)
+    sources = tmp_path / "mathlib" / "Mathlib"
+    sources.mkdir()
+    monkeypatch.setattr(study, "_lean_paths", lambda project: [lib])
+    monkeypatch.setattr(study, "offline", lambda *a, **kw: ["bwrap"])
+    for condition in study.conditions(task):
+        native, server = study.boxes(tmp_path, task, condition)
+        assert (server is None) == (condition == "pi")
+        for cmd in (native, server) if server else (native,):
+            i = cmd.index("/mathlib")
+            assert cmd[i - 2:i] == ["--ro-bind", str(sources)]

@@ -51,3 +51,20 @@ def test_agent_profile_leaves_native_tools_to_the_harness():
     for name in ("read", "edit", "write", "undo", "bash"):
         with pytest.raises(ValueError, match=name):
             dump_schema("agent", [name])
+
+
+def test_short_search_uses_qualified_names_in_the_selected_scope(tmp_path, monkeypatch):
+    from emend.mcp.agent import search
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Lib.lean").write_text(
+        "namespace Container\ntheorem empty : True := by trivial\nend Container\n"
+        "theorem Other.empty : True := by trivial\n")
+    (tmp_path / "lib.py").write_text("class Box:\n    def empty(self): return True\n")
+    for mode in ("auto", "symbol"):
+        assert search("Container.empty", mode) == "Lib.lean::Container.empty"
+        assert search("Box.empty", mode, path="*.py") == "lib.py::Box.empty"
+        assert search("Box.empty", mode, path="Lib.lean") == "No matches."
+    assert search("::Container.empty") == "Lib.lean::Container.empty"
+    assert search("Container.*") == "Lib.lean::Container.empty"
+    assert len(search("empty").splitlines()) == 3

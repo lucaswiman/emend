@@ -18,7 +18,7 @@ exact replacements. The agent can also write a script in `bash`. Both
 options work in every condition. A successful `prove` updates the proof
 in the staged file. It does not end the session or confer a passing grade.
 
-## Design fixed before sampling
+## Primary design
 
 Use GPT-6 Luna, GPT-6.1 Terra, GPT-6.1 Sol and GPT-6.2 Sol at low reasoning.
 For each model run the two groups below. Keep them separate when reporting.
@@ -60,7 +60,8 @@ errors. Do not retry incorrect submissions. Keep all attempts on disk.
 
 ## Checks
 
-The inference process runs inside `pi-sandbox --no-guardian`. A Pi extension
+Verify the tool menus at the provider interface. The inference
+process runs inside `pi-sandbox --no-guardian`. A Pi extension
 forwards the four stock tools to the same Pi binary inside a separate offline
 Bubblewrap workspace. That worker has the language toolchain, scratch space
 and task, with no emend package, credentials, previous sessions or reference
@@ -77,7 +78,7 @@ Lean sessions have `lean Task.lean` and searchable Mathlib sources at
 The grader takes only the proposed proof from the file, checks a proof-only
 edit to the original theorem, and independently recompiles it and checks
 its axioms. Reference programs and proofs must pass and untouched starters
-must fail before sampling. This version runs those controls and checks the
+must fail before sampling. The runner verifies the controls and checks the
 public commands in a disposable Pi workspace before creating a manifest.
 
 ## Running the comparison
@@ -107,11 +108,13 @@ commands need not be deterministic.
 
 ## Separate Luna prompt experiment
 
-At an interim check of 281 retained sessions of the [four-model comparison](https://github.com/lucaswiman/emend/blob/41c1abce2293e9a909e3c27035b0d81b09ae3faf/benchmarks/agent/PI_STUDY.md), none called `rewrite` or `prove`.
-That observation motivated a follow-up. Keep the original runs separate.
+A pilot suggested that models rarely reach for the additional tools on
+their own. All reported comparisons start fresh at the same revision.
+Exclude the entire pilot from analysis. Verify that the native tools and
+emend can both see the same read-only Mathlib sources before sampling.
 
 Run GPT-6 Luna at low reasoning twice on the full challenge set (36 migrations,
-37 proofs) with this revision. Start both schedules together. Use the original
+37 proofs) with this revision. Start both schedules together. Use the primary
 instructions with seed 121918, and append a short guide with seed 121919. Each
 schedule has 183 sessions. Within a schedule, only the tool list varies between
 conditions. The guide is identical for every condition on a given task. It

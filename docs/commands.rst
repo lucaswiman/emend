@@ -451,8 +451,9 @@ Use the host editor for file reads and literal edits. In Pi, ``edit``
 can batch several distinct replacements in the original file.
 
 * ``search(query, path=".")`` accepts a name, selector, file, directory
-  or pattern. A bare name returns definition selectors. If none are in
-  scope, it returns structural matches as ``file:line`` locations. Use
+  or pattern. A bare name returns definition selectors. Use a qualified
+  name such as ``Client.send`` to narrow the search across files. If no
+  declarations match a bare name, it returns structural matches as ``file:line`` locations. Use
   ``mode="symbol"`` or ``::name`` for declarations only. Both ``old(2)``
   and ``old($X)`` match code. Use ``mode="code"`` to search for occurrences
   even if a definition exists or to preserve a leading ``::`` in a pattern.

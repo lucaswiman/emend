@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import json
 
 from ..component_selector import ExtendedSelector, SymbolNotFoundError, parse_extended_selector
-from ..edit_session import read_source
+from ..edit_session import current_edit_session, read_pattern_sources, read_source
 from ..query import QueryFilter, format_query_results, query_symbols
 from .patterns import _body_filter
 
@@ -203,8 +203,18 @@ def cmd_lookup(
         all_output = []
         combined_symbols = []
         total_count = 0
-        for fpath in files_to_query:
-            source = read_source(fpath)
+        # Every literal path segment is required, even when a namespace is
+        # declared separately. Multiple --name filters are alternatives.
+        hints = [p for p in target.symbol_path if p.isidentifier()] if target else []
+        if len(filters.names) == 1 and not (case_insensitive or smart_case):
+            literal = filters.names[0]
+            if literal and not any(c in literal for c in "*/?") and literal not in hints:
+                hints.append(literal)
+        if hints and len(files_to_query) > 1 and not matching and current_edit_session() is None:
+            sources = read_pattern_sources(files_to_query, hints, strict=True)
+        else:
+            sources = ((path, read_source(path)) for path in files_to_query)
+        for fpath, source in sources:
             symbols = query_symbols(Path(fpath), filters, type_oracle, source=source, language=language)
             # A bare "file::*" query lists nested symbols too.
             if target and target.symbol_path and (
@@ -341,7 +351,7 @@ def _dispatch_with_returns_filter(
     apply: bool,
 ) -> str:
     """Plan all matching changes in one snapshot before publishing the diff."""
-    from emend.edit_session import EditSession, current_edit_session
+    from emend.edit_session import EditSession
 
     if not returns_filter and not selector.has_file_glob():
         return single_fn([selector], apply)
