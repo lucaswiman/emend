@@ -26,7 +26,7 @@ dependencies = ["typer", "click", "pyyaml", "pyrefly", "msgspec"]
 
 [project.optional-dependencies]
 mcp = ["mcp>=2.0"]
-dev = ["pytest", "pytest-xdist", "sphinx", "furo", "sphinx-sitemap", "sphinxext-opengraph", "pyright", "ty"]
+dev = ["pytest", "pytest-xdist", "jsonschema", "sphinx", "furo", "sphinx-sitemap", "sphinxext-opengraph", "pyright", "ty"]
 
 [project.urls]
 Homepage = "https://github.com/lucaswiman/emend"
