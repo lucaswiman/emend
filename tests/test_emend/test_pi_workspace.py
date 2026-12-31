@@ -229,7 +229,7 @@ def test_pi_proof_shares_only_dependency_sources(tmp_path, monkeypatch, layout):
     monkeypatch.setattr(pi_lean, "run_agent", lambda flags, **kw: dict(status="timeout", flags=flags))
     result = pi_lean.solve(args, "prove it", None)
     system = result["flags"][result["flags"].index("--system-prompt") + 1]
-    assert ("/mathlib" in system.split()) == (layout == "dependency")
+    assert ("/mathlib/Topology/Basic.lean" in system) == (layout == "dependency")
     assert len(workers) == 2
     for cmd in workers:
         if layout == "dependency":

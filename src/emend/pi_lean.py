@@ -147,8 +147,9 @@ def solve(args, task: str, prompt: str | None):
     mounts = []
     if sources and sources != project / "Mathlib" and not target.path.is_relative_to(sources):
         mounts.append((sources, "/mathlib"))
-        system += (" Mathlib sources are read-only under /mathlib for search or rg."
-                   " Use signatures to check exact names against the imports.")
+        system += (" Mathlib sources are read-only under /mathlib (e.g. Mathlib.Topology.Basic"
+                   " is /mathlib/Topology/Basic.lean). Use search for definitions, rg for text"
+                   " and signatures to check exact names against the imports.")
     flags = agent_args(args.model, args.thinking, system, task + "\n\n" + target.statement + " by sorry")
     with tempfile.TemporaryDirectory(prefix="emend-proof-") as tmp:
         folder = Path(tmp) / "work"
