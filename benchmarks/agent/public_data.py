@@ -279,20 +279,11 @@ def standalone(tbe, selection):
 
 def validate_lean(row, index):
     """Require the exact component checker and a fresh Lean axiom audit."""
-    import tempfile
-    from .isolate import write_sources
-    from .run import LONG, worker
+    from .run import grade
     from .tasks import public_lean
 
     task = public_lean(row, index.stem)
-    with tempfile.TemporaryDirectory(prefix="emend-validate-") as tmp:
-        path = Path(tmp) / "task"
-        write_sources(path, task.files)
-        result = subprocess.run(worker(path, task, "emend", "control", index, LONG),
-                                input=row["proof"], text=True, capture_output=True, timeout=120)
-        if result.returncode:
-            raise ValueError(f"Control failed on {row['id']}: {result.stderr[-500:]}")
-        return json.loads(result.stdout)["verified"]
+    return grade(task, "emend", task.files, row["proof"], index, verify_edit=True)["verified"]
 
 
 def compare_snapshot(name, rows, output):

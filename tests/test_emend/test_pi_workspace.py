@@ -52,7 +52,7 @@ def test_native_pi_stream_uses_a_verified_menu_and_no_duplicate_edits(tmp_path):
 
 
 def test_native_pi_only_grades_the_target_and_preserves_the_original_task(tmp_path):
-    from benchmarks.agent.pi_study import submission
+    from benchmarks.agent.pi_study import read_submission, proof_term
     from benchmarks.agent.curriculum import select
     from benchmarks.agent.isolate import write_sources
 
@@ -62,12 +62,14 @@ def test_native_pi_only_grades_the_target_and_preserves_the_original_task(tmp_pa
     starter = task.files["Task.lean"]
     (path / "scratch.lean").write_text("discard\n")
     (path / "Task.lean").write_text(starter.removesuffix(" by sorry\n") + "\n  by\n    trivial\n")
-    assert submission(task, path).strip() == "by\n    trivial"
+    assert proof_term(task, read_submission(task, path)) == "by\n    trivial"
     (path / "Task.lean").write_text("theorem trial : True := by trivial\n")
-    assert submission(task, path) is None
+    invalid = read_submission(task, path)
+    assert invalid == "theorem trial : True := by trivial\n"
+    assert proof_term(task, invalid) is None
     (path / "Task.lean").unlink()
     (path / "Task.lean").symlink_to(path / "scratch.lean")
-    assert submission(task, path) is None
+    assert read_submission(task, path) is None
     assert task.files["Task.lean"] == starter
 
 
@@ -109,3 +111,87 @@ def test_balanced_pi_blocks_are_deterministic_across_languages_and_orders():
         tally = Counter(group)
         assert len(tally) == (6 if language == "lean" else 2)
         assert max(tally.values()) - min(tally.values()) <= 1
+
+
+def test_pi_guidance_keeps_the_task_and_limits_fixed():
+    from benchmarks.agent.pi_study import instructions, tasks_for
+
+    for task in tasks_for("challenge"):
+        system, request = instructions(task)
+        guided, same = instructions(task, guided=True)
+        assert guided.startswith(system) and same == request
+        assert ("prove" in guided and "goals" in guided if task.language == "lean"
+                else "rewrite" in guided and "apply=true" in guided)
+
+
+def test_pi_records_validate_the_end_of_the_session_and_the_whole_block(tmp_path):
+    import json
+    from benchmarks.agent.pi_study import BUDGET, digest, menu, records
+
+    topic = "sample"
+    h = dict(schedule=[[topic, ["pi"]]], model="example", thinking="low",
+             prompts={topic: "hash"}, retries=1, budget=BUDGET)
+    (tmp_path / "manifest.json").write_text(json.dumps(h))
+    loc = tmp_path / digest(topic) / "0"
+    loc.mkdir(parents=True)
+    row = dict(id=topic, condition="pi", status="ok", model="example", session="one",
+               prompt="hash", calls=[], tools=list(menu("pi")), turns=1, reported_turns=1,
+               provider_levels={"low": 1}, total_tokens=14, input=10, output=4, reasoning=0,
+               cache_write=0, cache_read=0, finish="stop", seconds=10, verified=False,
+               submission="x")
+
+    def check(**updates):
+        data = dict(row, **updates)
+        (loc / "pi.json").write_text(json.dumps(dict(data, digest=digest(data))))
+        (loc / "status.json").write_text(json.dumps({"pi": data["status"]}))
+        return list(records(tmp_path, h))
+
+    assert check() == [(topic, {"pi": row}, 0)]
+    assert check(status="timeout", seconds=900)
+    assert check(status="output_limit", finish="length")
+    for updates in (dict(status="timeout"), dict(status="call_limit", finish="toolUse"),
+                    dict(output=12001, total_tokens=12011), dict(status="output_limit"),
+                    dict(verified=1), dict(finish="error"), dict(submission=None, verified=True)):
+        with pytest.raises(ValueError):
+            check(**updates)
+    (loc.parent / "2").mkdir()
+    with pytest.raises(ValueError):
+        check()
+
+
+def test_pi_stops_scheduling_after_infrastructure_retries(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from benchmarks.agent import pi_study as study
+
+    calls = []
+    tasks = [SimpleNamespace(id="a"), SimpleNamespace(id="b")]
+    h = dict(schedule=[[t.id, ["pi", "refactor"]] for t in tasks], prompts=dict(a="1", b="2"),
+             retries=1, model="example", thinking="low", guided=False)
+
+    def broken(task, condition, *args, **kwargs):
+        calls.append((task.id, condition))
+        return {"status": "error"}
+
+    monkeypatch.setattr(study, "sample", broken)
+    with pytest.raises(RuntimeError, match="retries"):
+        study.play(tmp_path, h, tasks, jobs=1)
+    assert calls == [("a", "pi"), ("a", "refactor")] * 2
+
+
+def test_pi_proof_timeouts_are_failed_candidates(monkeypatch):
+    import subprocess
+    from emend import transform
+    from emend.language_plugins import VerificationError
+    from benchmarks.agent.worker import grade_proof
+
+    def slow(*args):
+        raise VerificationError("timeout") from subprocess.TimeoutExpired("lean", 60)
+
+    def missing(*args):
+        raise VerificationError("missing Lean")
+
+    monkeypatch.setattr(transform, "verify_component_edit", slow)
+    assert not grade_proof("by trivial", verify_edit=True)["verified"]
+    monkeypatch.setattr(transform, "verify_component_edit", missing)
+    with pytest.raises(VerificationError, match="missing Lean"):
+        grade_proof("by trivial", verify_edit=True)

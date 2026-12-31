@@ -141,16 +141,17 @@ def grading_input(task, files, proof):
     return json.dumps({k: data[k] for k in keys if k in data})
 
 
-def grade(task, arm, files, proof, index, budget=LONG):
+def grade(task, arm, files, proof, index, budget=LONG, *, verify_edit=False):
     # The independent grader never sees the agent's writable filesystem.
     with tempfile.TemporaryDirectory(prefix="emend-grade-") as tmp:
         workspace = Path(tmp) / "grade"
         write_sources(workspace, files)
         if task.language == "lean" and not proof:
             return {"verified": False, "reason": "no accepted proof"}
-        response = subprocess.run(worker(workspace, task, arm, "grade", index, budget),
+        mode = "control" if verify_edit else "grade"
+        response = subprocess.run(worker(workspace, task, arm, mode, index, budget),
                                   input=grading_input(task, files, proof), text=True,
-                                  capture_output=True, timeout=75)
+                                  capture_output=True, timeout=130 if verify_edit else 75)
         if response.returncode:
             raise RuntimeError(f"grader error: {response.stderr[-1000:]}")
         return json.loads(response.stdout)

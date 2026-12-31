@@ -77,14 +77,16 @@ Lean sessions have `lean Task.lean` and searchable Mathlib sources at
 The grader takes only the proposed proof from the file, checks a proof-only
 edit to the original theorem, and independently recompiles it and checks
 its axioms. Reference programs and proofs must pass and untouched starters
-must fail before sampling.
+must fail before sampling. This version runs those controls and checks the
+public commands in a disposable Pi workspace before creating a manifest.
 
 ## Running the comparison
 
 Follow the [runtime and Lean setup](REPRODUCE.md). Use the standalone Pi
 binary on PATH and the same version in the sandbox. The launcher needs
-`--no-guardian` and read-only mounts. The example
-below uses Luna. Repeat it with each model in a new private directory.
+`--no-guardian` and read-only mounts. The example below uses Luna. Repeat
+it with each model in a new private directory. Use the revision that
+created a given run to verify its results.
 A run directory includes prompts' hashes, tool calls, private working code,
 token counts and grades. Do not publish it.
 
@@ -102,3 +104,37 @@ Verification checks recorded attempts, session uniqueness and the locked
 environment, then regrades the saved submissions without a model call.
 The schedule is reproducible. Hosted responses, runtime and arbitrary shell
 commands need not be deterministic.
+
+## Separate Luna prompt experiment
+
+At an interim check of 281 retained sessions of the [four-model comparison](https://github.com/lucaswiman/emend/blob/41c1abce2293e9a909e3c27035b0d81b09ae3faf/benchmarks/agent/PI_STUDY.md), none called `rewrite` or `prove`.
+That observation motivated a follow-up. Keep the original runs separate.
+
+Run GPT-6 Luna at low reasoning twice on the full challenge set (36 migrations,
+37 proofs) with this revision. Start both schedules together. Use the original
+instructions with seed 121918, and append a short guide with seed 121919. Each
+schedule has 183 sessions. Within a schedule, only the tool list varies between
+conditions. The guide is identical for every condition on a given task. It
+describes both a Pi approach and how to use additional tools when present.
+See [the literal instructions](pi_study.py) in `CODE_GUIDE` and `LEAN_GUIDE`.
+
+Count how often the model requests `rewrite` on migrations and `goals` and
+`prove` on proofs. Measure the same paired differences in passes and tokens
+as above for each prompt. Compare the change in the number of passes from
+adding tools between the two prompts, matching all four responses per task.
+For Lean, measure both the incremental effect of proof tools and the change
+from Pi alone. Use the same family resampling for these comparisons. With
+one draw per cell these are exploratory estimates. Do not select results
+by tool use, reuse original sessions or pool the runs.
+
+```bash
+umask 077
+python -m benchmarks.agent.pi_study run ../luna-repeat --seed 121918 --jobs 3 &
+repeat_pid=$!
+python -m benchmarks.agent.pi_study run ../luna-guide --seed 121919 --guided --jobs 3 &
+guide_pid=$!
+wait "$repeat_pid"
+wait "$guide_pid"
+python -m benchmarks.agent.pi_study verify ../luna-repeat --jobs 3
+python -m benchmarks.agent.pi_study verify ../luna-guide --jobs 3
+```

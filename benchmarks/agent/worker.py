@@ -35,6 +35,27 @@ def check_proof(proof):
             "warnings": [d["data"] for d in diagnostics if d["severity"] == "warning"]}
 
 
+def grade_proof(proof, *, verify_edit):
+    """Charge compiler timeouts to the submitted proof, never resample it."""
+    from emend.language_plugins import VerificationError
+
+    try:
+        if verify_edit:
+            from emend.component_selector import parse_extended_selector
+            from emend.transform import verify_component_edit
+
+            selector = parse_extended_selector("Task.lean::trial[proof]")
+            if not verify_component_edit(selector, proof).verified:
+                return {"verified": False}
+        return check_proof(proof)
+    except VerificationError as exc:
+        if not isinstance(exc.__cause__, subprocess.TimeoutExpired):
+            raise
+    except subprocess.TimeoutExpired:
+        pass
+    return {"verified": False, "reason": "Candidate timed out."}
+
+
 if __name__ == "__main__":
     mode, language, arm, attempts, *extra = sys.argv[1:]
     if language == "lean":
@@ -46,13 +67,7 @@ if __name__ == "__main__":
             from emend.component_selector import parse_extended_selector
             from emend.mcp.proof import opening_state
             print(json.dumps(opening_state(parse_extended_selector(target))))
-        elif mode == "control":
-            from emend.component_selector import parse_extended_selector
-            from emend.transform import verify_component_edit
-            proof = sys.stdin.read()
-            report = verify_component_edit(parse_extended_selector(target), proof)
-            print(json.dumps(check_proof(proof) if report.verified else {"verified": False}))
-        elif mode == "grade":
-            print(json.dumps(check_proof(sys.stdin.read())))
+        elif mode in ("control", "grade"):
+            print(json.dumps(grade_proof(sys.stdin.read(), verify_edit=mode == "control")))
     else:
         raise ValueError("unknown language")

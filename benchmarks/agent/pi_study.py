@@ -9,14 +9,15 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event
 
 from emend.pi import DEFAULT_MODEL, agent_args, run_agent
-from emend.pi_workspace import check_menu, menu, project_server, workspace
-from benchmarks.compare_mcp import launcher, run_pair, validate_meter
+from emend.pi_workspace import check_menu, menu, project_server, tool_worker, workspace
+from benchmarks.compare_mcp import THINKING, launcher, run_pair, validate_meter
 
 from .curriculum import BASE_SPLITS, digest, index_for, release, select
 from .isolate import _lean_paths, offline, read_sources, runtime, write_sources
-from .run import DIR, LONG, grade, worker
+from .run import DIR, LONG, grade
 
 BUDGET = {k: LONG[k] for k in ("max_calls", "max_output", "timeout")}
 SEED = 121917
@@ -57,8 +58,22 @@ def filename(task):
     return "Task.lean" if task.language == "lean" else json.loads(task.files["public.json"])["file"]
 
 
-def instructions(task):
-    """No tool-specific hints, inline source transformations or automatic feedback."""
+# The same optional text goes to every condition, including Pi on its own.
+CODE_GUIDE = """Inspect the source first. For repeated calls with varying arguments, derive one
+transformation by argument role. If rewrite is listed, use it first for the repeated change.
+Example: pattern="old($A, $B)", replacement="new($B, ($A) + 1)", apply=true.
+Otherwise use a short script in bash or a batch of exact replacements in edit.
+Preserve grouping and check units and boundary cases. Inspect the result and test it."""
+LEAN_GUIDE = """Work backwards from the conclusion. If goals and prove are listed, start with
+goals, check relevant lemmas with lookup or signatures, and submit a complete proof
+with prove. A verified proof is saved in Task.lean. Otherwise read Task.lean, use
+rg in /mathlib and check candidate names with #check in a scratch file. Use edit to
+save the proof. Check implicit arguments. Use have for intermediate instances.
+Use compiler diagnostics to correct the proof and recheck the final file."""
+
+
+def instructions(task, *, guided=False):
+    """Hold instructions fixed across tool menus within each experiment."""
     system = (
         "You are a coding agent working in /project, an isolated offline workspace. "
         f"Use up to {BUDGET['max_calls']} tool calls. Save your solution in the requested file. "
@@ -76,6 +91,8 @@ def instructions(task):
         prompt = (task.prompt + f"\nEdit {filename(task)}. "
                   "Run python3 /test.py for the public tests. The test runner supplies the prelude "
                   "in public.json. Further tests run after the session.")
+    if guided:
+        system += "\n" + (LEAN_GUIDE if task.language == "lean" else CODE_GUIDE)
     return system, prompt
 
 
@@ -102,16 +119,17 @@ def boxes(folder, task, condition):
     return native, project_server(box(True), **opts)
 
 
-def submission(task, folder):
-    """Discard scratch files. The evaluator supplies every fixture besides the target."""
+def read_submission(task, folder):
+    """Keep the entire final target privately, including out-of-scope changes."""
     name = filename(task)
     try:
-        content = read_sources(folder, [name])[name]
+        return read_sources(folder, [name])[name]
     except (ValueError, OSError):
         return None
-    if task.language != "lean":
-        return content
-    starter = task.files[name]
+
+
+def proof_term(task, content):
+    starter = task.files[filename(task)]
     if not starter.endswith("by sorry\n"):
         raise ValueError("Unexpected Lean starter")
     prefix = starter.removesuffix("by sorry\n").rstrip()
@@ -127,48 +145,96 @@ def assess(task, value):
     if task.language != "lean":
         files = {**task.files, filename(task): value}
         return grade(task, "raw", files, None, None)["verified"]
-    if not value or value == "by sorry":
+    proof = proof_term(task, value)
+    if not proof or proof == "by sorry":
         return False
-    # 'control' requires both a verified proof-only edit and an independent
-    # elaboration and axiom audit of the original theorem with that proof.
-    with TemporaryDirectory(prefix="pi-proof-grade-") as tmp:
-        folder = Path(tmp) / "grade"
-        write_sources(folder, task.files)
-        result = subprocess.run(worker(folder, task, "raw", "control", index_for(task), LONG),
-                                input=value, text=True, capture_output=True, timeout=130, check=True)
-        return json.loads(result.stdout)["verified"]
+    return grade(task, "raw", task.files, proof, index_for(task), verify_edit=True)["verified"]
 
 
-def sample(task, condition, model, thinking):
-    system, prompt = instructions(task)
-    with TemporaryDirectory(prefix="pi-sample-") as tmp:
-        path = Path(tmp) / "project"
-        write_sources(path, task.files)
-        flags = agent_args(model, thinking, system, prompt)
-        with workspace(*boxes(path, task, condition), condition=condition,
-                       max_calls=BUDGET["max_calls"], max_output=BUDGET["max_output"]) as prefix:
-            row = run_agent([*prefix, *flags], **BUDGET)
-        if row["status"] == "error":
-            return row
-        try:
-            check_menu(row, condition)
-            if row.get("model") != model:
-                raise ValueError("Unexpected Pi model")
-            validate_meter(row, thinking)
-            row["submission"] = submission(task, path)
-            row["verified"] = assess(task, row["submission"])
-        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
-            row.update(status="error", error=str(exc)[:600])
-        return row
+def preflight(tasks, jobs):
+    """Require positive and negative controls before spending any model calls."""
+    from .challenge import theorem_rows
+    from .controls import solution_for
+
+    proofs = {row["id"]: row["proof"] for row in theorem_rows()}
+
+    def check(task):
+        name = filename(task)
+        starter = task.files[name]
+        if task.language == "lean":
+            source = starter.removesuffix("by sorry\n") + proofs[task.name] + "\n"
+            command = "lean Task.lean"
+        else:
+            source = solution_for(task)
+            command = "python3 /test.py"
+        if assess(task, starter) or not assess(task, source):
+            raise ValueError(f"Incorrect starter or reference grade for {task.id}")
+        with TemporaryDirectory(prefix="pi-control-") as tmp:
+            path = Path(tmp) / "project"
+            write_sources(path, {**task.files, name: source})
+            request = dict(id="control", name="bash", params=dict(command=command))
+            result = subprocess.run(tool_worker(boxes(path, task, "pi")[0]),
+                                    input=json.dumps(request) + "\n", text=True,
+                                    capture_output=True, check=True, timeout=90)
+            reply = json.loads(result.stdout)
+            if "error" in reply or reply["value"]["structuredContent"]["exit_code"] != 0:
+                raise ValueError(f"Public command failed on the reference for {task.id}")
+
+    with ThreadPoolExecutor(jobs) as pool:
+        list(pool.map(check, tasks))
+    print(f"Checked {len(tasks)} reference solutions, public commands and starters.", flush=True)
 
 
-def manifest(tasks, group, model, thinking, seed, retries):
+def validate_run(row, model, thinking, budget):
+    """Accept real budget stops, never arbitrary truncated sessions."""
+    check_menu(row, row["condition"])
+    validate_meter(row, thinking)
+    if not row.get("session") or row.get("model") != model:
+        raise ValueError("Missing session or unexpected Pi model")
+    status, count = row["status"], len(row["calls"])
+    at_output = row["output"] > budget["max_output"] or row.get("finish") == "length"
+    if count > budget["max_calls"] or at_output != (status == "output_limit"):
+        raise ValueError("Pi usage inconsistent with the budget")
+    if status == "ok" and row.get("finish") == "stop" and all("error" in c for c in row["calls"]):
+        return
+    if status == "timeout" and row["seconds"] >= budget["timeout"]:
+        return
+    if status == "call_limit" and count == budget["max_calls"] and row["finish"] == "toolUse":
+        return
+    if status == "output_limit":
+        return
+    raise ValueError(f"Inconsistent Pi session ending: {status}")
+
+
+def sample(task, condition, model, thinking, *, guided=False):
+    system, prompt = instructions(task, guided=guided)
+    row = {}
+    try:
+        with TemporaryDirectory(prefix="pi-sample-") as tmp:
+            path = Path(tmp) / "project"
+            write_sources(path, task.files)
+            flags = agent_args(model, thinking, system, prompt)
+            with workspace(*boxes(path, task, condition), condition=condition,
+                           max_calls=BUDGET["max_calls"], max_output=BUDGET["max_output"]) as prefix:
+                row = run_agent([*prefix, *flags], **BUDGET)
+            if row["status"] != "error":
+                row["condition"] = condition
+                validate_run(row, model, thinking, BUDGET)
+                row["submission"] = read_submission(task, path)
+                row["verified"] = assess(task, row["submission"])
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        row.update(status="error", error=str(exc)[:600])
+    return row
+
+
+def manifest(tasks, group, model, thinking, seed, retries, jobs, guided):
     versions = {lang: runtime(next(t for t in tasks if t.language == lang))
                 for lang in sorted({t.language for t in tasks})}
-    return dict(format="pi-workspace-v1", group=group, model=model, thinking=thinking,
+    return dict(format="pi-workspace-v2", group=group, model=model, thinking=thinking,
+                jobs=jobs, guided=guided, observer=digest((DIR.parent / "compare_mcp.py").read_text()),
                 runtimes=versions, launcher=launcher(), seed=seed, retries=retries,
                 budget=BUDGET, no_guardian=True, release=release("challenge" if group == "challenge" else "test"),
-                prompts={t.id: digest([t.files, *instructions(t)]) for t in tasks},
+                prompts={t.id: digest([t.files, *instructions(t, guided=guided)]) for t in tasks},
                 conditions={k: list(menu(k)) for k in ("pi", "refactor", "lean")},
                 schedule=schedule(tasks, seed))
 
@@ -176,17 +242,18 @@ def manifest(tasks, group, model, thinking, seed, retries):
 def play(root, h, tasks, jobs):
     by_id = {t.id: t for t in tasks}
 
+    stopped = Event()
+
     def block(item):
+        if stopped.is_set():
+            return False
         tid, order = item
         task = by_id[tid]
 
         def run(condition, output):
             row = dict(id=tid, condition=condition, prompt=h["prompts"][tid],
                        started=datetime.now(timezone.utc).isoformat())
-            try:
-                row.update(sample(task, condition, h["model"], h["thinking"]))
-            except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
-                row.update(status="error", error=str(exc)[:600])
+            row.update(sample(task, condition, h["model"], h["thinking"], guided=h["guided"]))
             row["digest"] = digest(row)
             with output.with_suffix(".json").open("x") as stream:
                 json.dump(row, stream, ensure_ascii=False)
@@ -195,21 +262,32 @@ def play(root, h, tasks, jobs):
             return row
 
         # Retry the complete task block, in the same order, on infrastructure errors only.
-        return run_pair(root / digest(tid), order, run, h["retries"])
+        if run_pair(root / digest(tid), order, run, h["retries"]):
+            return True
+        stopped.set()
+        return False
 
     with ThreadPoolExecutor(jobs) as pool:
-        completed = list(pool.map(block, h["schedule"]))
-        if not all(completed):
-            raise RuntimeError("Exhausted infrastructure retries. Inspect the affected blocks.")
+        try:
+            if not all(pool.map(block, h["schedule"])):
+                raise RuntimeError("Exhausted infrastructure retries. Inspect the affected blocks.")
+        finally:
+            stopped.set()
 
 
 def records(root, h):
     """Validate every attempt, including superseded ones. Yield the retained blocks."""
+    expected_paths = {"manifest.json", *(digest(tid) for tid, _ in h["schedule"])}
+    if {p.name for p in root.iterdir()} != expected_paths:
+        raise ValueError("Missing or unexpected task records")
     used = set()
     for tid, order in h["schedule"]:
         path = root / digest(tid)
         for attempt in range(h["retries"] + 1):
             loc = path / str(attempt)
+            files = {"status.json", *(c + ".json" for c in order)}
+            if {p.name for p in loc.iterdir()} != files:
+                raise ValueError(f"Unexpected records at {loc}")
             states = json.loads((loc / "status.json").read_bytes())
             if list(states) != order:
                 raise ValueError(f"Unexpected conditions or attempt order for {tid}")
@@ -226,15 +304,13 @@ def records(root, h):
                     used.add(session)
                 if status == "error":
                     continue
-                if (status not in {"ok", "output_limit", "timeout", "call_limit"} or not session
-                        or len(row["calls"]) > h["budget"]["max_calls"] or row["model"] != h["model"]):
-                    raise ValueError(f"Invalid run for {tid}")
-                check_menu(row, condition)
-                validate_meter(row, h["thinking"])
+                validate_run(row, h["model"], h["thinking"], h["budget"])
+                if type(row["verified"]) is not bool or (row["verified"] and not row["submission"]):
+                    raise ValueError(f"Invalid grade for {tid}")
                 block[condition] = row
             if "error" not in states.values():
-                if (path / str(attempt + 1)).exists():
-                    raise ValueError("A complete block was retried")
+                if {p.name for p in path.iterdir()} != {str(i) for i in range(attempt + 1)}:
+                    raise ValueError("A complete block was retried or has stray records")
                 yield tid, block, attempt
                 break
         else:
@@ -262,7 +338,8 @@ def main():
     p.add_argument("directory", type=Path)
     p.add_argument("--group", choices=GROUPS, default="challenge")
     p.add_argument("--model", default=DEFAULT_MODEL)
-    p.add_argument("--thinking", default="low")
+    p.add_argument("--thinking", choices=THINKING, default="low")
+    p.add_argument("--guided", action="store_true", help="Append the same tool guidance to all conditions")
     p.add_argument("--jobs", type=int, default=3)
     p.add_argument("--seed", type=int, default=SEED)
     p.add_argument("--retries", type=int, default=2)
@@ -273,8 +350,10 @@ def main():
     path = args.directory / "manifest.json"
     if args.action == "run":
         tasks = tasks_for(args.group)
-        h = manifest(tasks, args.group, args.model, args.thinking, args.seed, args.retries)
+        h = manifest(tasks, args.group, args.model, args.thinking, args.seed, args.retries,
+                     args.jobs, args.guided)
         if not path.exists():
+            preflight(tasks, args.jobs)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=False)
             with path.open("x") as stream:
                 json.dump(h, stream)
@@ -284,7 +363,10 @@ def main():
     else:
         h = json.loads(path.read_bytes())
         tasks = tasks_for(h["group"])
-        expected = manifest(tasks, h["group"], h["model"], h["thinking"], h["seed"], h["retries"])
+        if h.get("format") != "pi-workspace-v2":
+            p.error("Use the original revision to verify this archive")
+        expected = manifest(tasks, h["group"], h["model"], h["thinking"], h["seed"], h["retries"],
+                            h["jobs"], h["guided"])
         if digest(h) != digest(expected):
             p.error("Reconstruct the original build and toolchain to verify")
         verify(path.parent, h, tasks, args.jobs)
