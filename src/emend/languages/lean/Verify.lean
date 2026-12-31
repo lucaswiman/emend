@@ -160,7 +160,9 @@ unsafe def main (args : List String) : IO UInt32 := do
   let snap ← Language.Lean.process (fun h => pure <| .ok {
     imports := h.imports, isModule := h.isModule, mainModuleName := moduleName, opts
   }) none { ctx with }
-  let hasErrors ← (Language.toSnapshotTree snap).runAndReport opts true
+  -- The command-line error cap exits the process before we can report a
+  -- rejection. Override it only for reporting, leaving elaboration unchanged.
+  let hasErrors ← (Language.toSnapshotTree snap).runAndReport (Language.maxErrors.set opts 0) true
   if snap.processedResult.get.isNone then
     report "importFailed"
     return 1

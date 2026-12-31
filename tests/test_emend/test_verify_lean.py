@@ -48,6 +48,18 @@ def test_batch_rejects_unsupported_verification(demo):
     assert demo.read_bytes() == before
 
 
+def test_more_than_a_hundred_errors_rejects_the_proof_without_aborting_verification(demo, lean):
+    before = demo.read_bytes()
+    proof = "by\n" + "".join(f"  have h{i} : Nat := missing{i}\n" for i in range(110)) + "  rfl"
+    result = run_set(demo, proof, "--apply")
+    assert result.exit_code == 1, result.output[-300:]
+    report = json.loads(result.stdout)
+    assert not report["verified"] and not report["applied"]
+    assert report["details"]["version"]
+    assert any("missing0" in d["message"] for d in report["diagnostics"])
+    assert demo.read_bytes() == before
+
+
 def test_compiler_accepts_preview_then_atomic_apply(demo, lean):
     demo.chmod(0o640)
     before = demo.read_bytes()
