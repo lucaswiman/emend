@@ -180,3 +180,26 @@ layout, then verify each directory with the checkout that produced it.
 python -m benchmarks.agent.pi_study run "$out" --group proofs --model gpt-6-luna --seed 121920 --jobs 3
 python -m benchmarks.agent.pi_study verify "$out" --jobs 3
 ```
+
+## Offering only the migration tool
+
+The question is whether offering just the relevant refactoring operation
+changes how often Luna uses it, how many migrations pass or how many tokens
+the model uses. Run a fresh comparison on all 36 migrations, keeping the
+existing programming guide identical in all three conditions. Give every
+session Pi's four tools. Offer no extra tools, only `rewrite`, or all six
+refactoring tools. A task never requires a particular editing method.
+
+Use GPT-6 Luna at low reasoning with seed 121921. Within each language
+each of the six tool orders occurs twice. The 108 sessions follow the
+same isolation, whole-block retry and independent verification rules as
+the primary comparison. Report all three pairwise comparisons, resampling
+the twelve migration families. Count sessions requesting `rewrite`,
+sessions in which it applied a change and the number of those that passed.
+Keep the results separate from the earlier schedules that suggested this
+comparison.
+
+```bash
+python -m benchmarks.agent.pi_study run "$out" --group migrations --model gpt-6-luna --guided --seed 121921 --jobs 3
+python -m benchmarks.agent.pi_study verify "$out" --jobs 3
+```

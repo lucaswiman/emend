@@ -14,11 +14,15 @@ EXTENSION = Path(__file__).with_suffix(".js")
 PLUGIN = EXTENSION.with_name("pi_emend.js")
 
 
-def menu(condition):
-    extra = {"pi": (), "refactor": REFACTOR, "lean": REFACTOR + LEAN}
+def extra_tools(condition):
+    extra = {"pi": (), "rewrite": ("rewrite",), "refactor": REFACTOR, "lean": REFACTOR + LEAN}
     if condition not in extra:
         raise ValueError(f"Unknown Pi condition: {condition}")
-    return BUILTINS + extra[condition]
+    return extra[condition]
+
+
+def menu(condition):
+    return BUILTINS + extra_tools(condition)
 
 
 def check_menu(row, condition):
@@ -55,18 +59,21 @@ def tool_worker(box, *, binary=None):
             "--extension", "/opt/pi/workspace.js", "--mode", "rpc"]
 
 
-def project_server(box, *, target=None, catalog=None, attempts=40):
+def project_server(box, *, target=None, catalog=None, attempts=40, tools=None):
     cmd = [*box, "--setenv", "EMEND_ANALYSIS_CACHE_DIR", "/tmp/cache"]
     if target:
-        cmd.extend(["--ro-bind", str(catalog), "/catalog"])
-    cmd.extend(["--", *python_command(), "-m", "emend.pi_workspace"])
-    if target:
-        cmd.extend([target, str(attempts)])
-    return cmd
+        if tools is not None:
+            raise ValueError("Proof sessions have their own tool set")
+        return [*cmd, "--ro-bind", str(catalog), "/catalog", "--", *python_command(),
+                "-m", "emend.pi_workspace", target, str(attempts)]
+    # Use the ordinary agent profile, including its server-side tool selection.
+    selection = ["--tools", ",".join(tools)] if tools is not None else []
+    return [*cmd, "--", *python_command(), "-m", "emend.cli", "tool", "mcp",
+            "--profile", "agent", *selection]
 
 
 @contextmanager
-def workspace_server(target=None, catalog=None, attempts=40):
+def workspace_server(target, catalog, attempts=40):
     """Offer structural tools and, for a fixed Lean target, proof operations."""
     from emend.mcp.agent import project_tools
     from emend.mcp.dispatch import EmendServer
@@ -74,9 +81,6 @@ def workspace_server(target=None, catalog=None, attempts=40):
 
     app = EmendServer("emend")
     app._tool_manager._tools.update({t.name: t for t in project_tools()})
-    if not target:
-        yield app
-        return
 
     # Check against a private copy of the original theorem. A half-finished
     # edit in Pi can make the live file impossible to parse.
@@ -113,9 +117,6 @@ def workspace(box, server, *, condition, max_calls=40, max_output=12000):
 if __name__ == "__main__":
     import sys
 
-    args = ()
-    if len(sys.argv) > 1:
-        items = [json.loads(line) for line in Path("/catalog").read_text().splitlines()]
-        args = (sys.argv[1], items, int(sys.argv[2]))
-    with workspace_server(*args) as app:
+    items = [json.loads(line) for line in Path("/catalog").read_text().splitlines()]
+    with workspace_server(sys.argv[1], items, int(sys.argv[2])) as app:
         app.run()

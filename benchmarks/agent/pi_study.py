@@ -13,7 +13,7 @@ from threading import Event
 
 from emend.pi import DEFAULT_MODEL, agent_args, run_agent
 from emend.pi_lean import MATHLIB_MOUNT, mathlib_sources
-from emend.pi_workspace import check_menu, menu, project_server, tool_worker, workspace
+from emend.pi_workspace import check_menu, extra_tools, menu, project_server, tool_worker, workspace
 from benchmarks.compare_mcp import THINKING, launcher, run_pair, validate_meter
 
 from .curriculum import BASE_SPLITS, digest, index_for, release, select
@@ -23,11 +23,13 @@ from .run import DIR, LONG, grade
 BUDGET = {k: LONG[k] for k in ("max_calls", "max_output", "timeout")}
 SEED = 121917
 FORMAT = "pi-workspace-v3"
-GROUPS = ("challenge", "functions", "proofs")
+GROUPS = ("challenge", "functions", "proofs", "migrations")
 
 
-def conditions(task):
-    return ("pi", "refactor", "lean") if task.language == "lean" else ("pi", "refactor")
+def conditions(task, *, include_rewrite_only=False):
+    if task.language == "lean":
+        return ("pi", "refactor", "lean")
+    return ("pi", "rewrite", "refactor") if include_rewrite_only else ("pi", "refactor")
 
 
 def tasks_for(group):
@@ -35,6 +37,8 @@ def tasks_for(group):
         return select(split="challenge")
     if group == "proofs":
         return select(split="challenge", language="lean")
+    if group == "migrations":
+        return select(split="challenge", suite="editing")
     if group == "functions":
         return [t for split in BASE_SPLITS for t in select(split=split)
                 if t.language != "lean" and not json.loads(t.tests).get("old_api")
@@ -42,7 +46,7 @@ def tasks_for(group):
     raise ValueError(f"Unknown group {group!r}")
 
 
-def schedule(tasks, seed):
+def schedule(tasks, seed, *, include_rewrite_only=False):
     """Balance complete permutations per language. No dependence on input order."""
     groups = defaultdict(list)
     for task in tasks:
@@ -51,7 +55,8 @@ def schedule(tasks, seed):
         raise ValueError("Duplicate task")
     blocks = []
     for language, group in groups.items():
-        orders = sorted(permutations(conditions(group[0])),
+        names = conditions(group[0], include_rewrite_only=include_rewrite_only)
+        orders = sorted(permutations(names),
                         key=lambda order: digest([seed, "order", language, order]))
         for i, t in enumerate(sorted(group, key=lambda t: digest([seed, "task", t.id]))):
             blocks.append((t.id, list(orders[i % len(orders)])))
@@ -101,7 +106,7 @@ def instructions(task, *, guided=False):
 
 
 def boxes(folder, task, condition):
-    if condition not in conditions(task):
+    if condition not in conditions(task, include_rewrite_only=True):
         raise ValueError("Unsupported condition")
 
     shared = []
@@ -120,9 +125,10 @@ def boxes(folder, task, condition):
         native.extend(["--ro-bind", str(DIR / "program_worker.py"), "/test.py"])
     if condition == "pi":
         return native, None
-    opts = (dict(target="Task.lean::trial[proof]", catalog=index_for(task),
-                 attempts=BUDGET["max_calls"]) if condition == "lean" else {})
-    return native, project_server(box(True), **opts)
+    if condition == "lean":
+        return native, project_server(box(True), target="Task.lean::trial[proof]",
+                                      catalog=index_for(task), attempts=BUDGET["max_calls"])
+    return native, project_server(box(True), tools=extra_tools(condition))
 
 
 def read_submission(task, folder):
@@ -236,14 +242,15 @@ def sample(task, condition, model, thinking, *, guided=False):
 def manifest(tasks, group, model, thinking, seed, retries, jobs, guided):
     versions = {lang: runtime(next(t for t in tasks if t.language == lang))
                 for lang in sorted({t.language for t in tasks})}
+    order = schedule(tasks, seed, include_rewrite_only=group == "migrations")
+    menus = sorted({name for _, names in order for name in names})
     return dict(format=FORMAT, group=group, model=model, thinking=thinking,
                 mathlib_mount=MATHLIB_MOUNT if "lean" in versions else None,
                 jobs=jobs, guided=guided, observer=digest((DIR.parent / "compare_mcp.py").read_text()),
                 runtimes=versions, launcher=launcher(), seed=seed, retries=retries,
                 budget=BUDGET, no_guardian=True, release=release("test" if group == "functions" else "challenge"),
                 prompts={t.id: digest([t.files, *instructions(t, guided=guided)]) for t in tasks},
-                conditions={k: list(menu(k)) for k in ("pi", "refactor", "lean")},
-                schedule=schedule(tasks, seed))
+                conditions={k: list(menu(k)) for k in menus}, schedule=order)
 
 
 def play(root, h, tasks, jobs):

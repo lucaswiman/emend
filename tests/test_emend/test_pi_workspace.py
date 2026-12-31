@@ -113,6 +113,28 @@ def test_balanced_pi_blocks_are_deterministic_across_languages_and_orders():
         assert max(tally.values()) - min(tally.values()) <= 1
 
 
+def test_migration_menu_keeps_pi_and_balances_the_three_tool_sets(monkeypatch):
+    from collections import Counter
+    from benchmarks.agent import pi_study as study
+    from benchmarks.agent.curriculum import release
+
+    tasks = study.tasks_for("migrations")
+    assert len(tasks) == 36 and all(t.language != "lean" for t in tasks)
+    monkeypatch.setattr(study, "runtime", lambda _: "test")
+    monkeypatch.setattr(study, "launcher", lambda: {})
+    h = study.manifest(tasks, "migrations", "test", "low", 121921, 2, 3, True)
+    assert h["conditions"] == {k: list(study.menu(k)) for k in ("pi", "rewrite", "refactor")}
+    assert h["conditions"]["rewrite"] == [*h["conditions"]["pi"], "rewrite"]
+    assert h["release"] == release("challenge")
+    assert len(h["schedule"]) == 36
+    for language in ("python", "rust", "typescript"):
+        orders = Counter(tuple(dict(h["schedule"])[t.id]) for t in tasks if t.language == language)
+        assert len(orders) == 6 and set(orders.values()) == {2}
+        assert all(set(order) == set(h["conditions"]) for order in orders)
+    # Clipping the menu must not change the other programming comparisons.
+    assert all(study.conditions(t) == ("pi", "refactor") for t in tasks)
+
+
 def test_proof_subset_preserves_the_order_and_locks_its_sources(monkeypatch):
     from benchmarks.agent import pi_study as study
     from benchmarks.agent.curriculum import release
