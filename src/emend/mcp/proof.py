@@ -129,8 +129,8 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
     local_index = {name: (name + " " + item["type"]).casefold() for name, item in declarations.items()}
 
     @app.action(read_only=True)
-    def lookup(query: str) -> str:
-        """Find theorems by name or type. Use 1–3 fragments, e.g. "IsCompact image"."""
+    def lookup(query: Annotated[str, Field(description="1–3 name or type fragments, e.g. IsCompact image.")]) -> str:
+        """Find relevant theorems when you don't know the exact name."""
         nonlocal imported
         query = query.strip()
         if query in declarations:
@@ -172,8 +172,9 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
 
     if inspect:
         @app.action(read_only=True)
-        def signatures(names: Annotated[list[str], Field(min_length=1, max_length=MAX_NAMES)]) -> str:
-            """Run Lean #check on 1–8 exact names, including Mathlib lemmas outside lookup."""
+        def signatures(names: Annotated[list[str], Field(
+            min_length=1, max_length=MAX_NAMES, description="Exact names, e.g. ['IsCompact.image'].")]) -> str:
+            """Run Lean #check on up to eight names in the current imports."""
             try:
                 return check_names(Path(selector.file_path), names)
             except subprocess.TimeoutExpired:
@@ -184,7 +185,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
     if assist:
         @app.action(read_only=True)
         def goals() -> str:
-            """Get full hypotheses, goals and suggested lemmas, initially or after a failed proof."""
+            """Show hypotheses, goals and any suggested lemmas at the start or after a failed prove call."""
             nonlocal state
             if state is None:
                 state = opening_state(selector)
@@ -192,8 +193,9 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
             return recommendations(state, catalog)
 
     @app.action()
-    def prove(proof: str) -> str:
-        """Test a complete proof term, e.g. 'by simp'. First verified success wins. Do not include the declaration."""
+    def prove(proof: Annotated[str, Field(
+        description="Term after :=. For tactics include by and indent, e.g. 'by\\n  exact h'.")]) -> str:
+        """Check a complete proof without the declaration. First verified success wins."""
         nonlocal remaining, state
         if remaining <= 0:
             return "No submissions remaining."
@@ -225,6 +227,11 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
             return f"{rejected} Disallowed dependencies: {sorted(extra)}"
         state = report.details.get("proof_state")
         feedback = _diagnostics(report, proof, shown=shown, state=state if assist else None)
+        if not proof.lstrip().startswith("by") and any(
+            d["severity"] == "error" and d["message"].startswith("Unknown identifier")
+            for d in report.diagnostics
+        ):
+            feedback += "\nIf using tactics, start the proof with 'by' and indent the steps below it."
         if assist and state:
             goal = "⊢ " + state["goals"][0]["goal"]
             if goal not in feedback:
@@ -233,8 +240,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
 
     if save_to:
         app._tool_manager.get_tool("prove").description = (
-            "Check a proof term for the target theorem, e.g. 'by simp'. Save just the proof on success. "
-            "Return diagnostics and leave the file unchanged on failure.")
+            "Check and save a complete proof. On failure return Lean diagnostics without changing the file.")
     return app
 
 

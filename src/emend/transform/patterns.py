@@ -771,6 +771,17 @@ def _is_valid_replacement(code: str, language: str = "python", extension: str | 
         return True
 
 
+def unused_captures(pattern: str, replacement: str) -> list[str]:
+    """Named captures omitted by a nonempty replacement, in pattern order."""
+    if not replacement:
+        return []
+    used = {m.group("content") or m.group("name") for m in _TEMPLATE_REF_RE.finditer(replacement)}
+    return list(dict.fromkeys(
+        ("$..." if mv.ellipsis else "$") + mv.name
+        for mv in parse_pattern(pattern).metavars if mv.name != "_" and mv.name not in used
+    ))
+
+
 def _substitute_metavars(
     replacement_str: str,
     captures: dict[str, str],

@@ -36,8 +36,52 @@ def test_lean_can_save_only_a_verified_ordinary_proof(monkeypatch, tmp_path):
 
     monkeypatch.setattr(proof, "verify_component_edit", verify)
     with workspace_server("Task.lean::trial[proof]", [], 40) as app:
-        assert {tool.name for tool in app._tool_manager.list_tools()} == set(menu("lean")[4:])
+        tools = {tool.name: tool for tool in app._tool_manager.list_tools()}
+        assert set(tools) == set(menu("lean")[4:])
+        for tool in tools.values():
+            assert tool.description
+            assert all(p.get("description") for p in tool.parameters["properties"].values())
+        assert "by" in tools["prove"].parameters["properties"]["proof"]["description"]
+        assert "nested" in tools["rewrite"].description
         asyncio.run(run())
+
+
+def test_prove_explains_tactic_blocks_and_keeps_term_proofs(monkeypatch):
+    from types import SimpleNamespace
+    from emend.mcp import proof
+
+    submitted = []
+
+    def verify(selector, value, **kwargs):
+        submitted.append(value)
+        err = dict(severity="error", line=1, column=0, message="Unknown identifier `constructor`")
+        return SimpleNamespace(verified=value == "h", details={"axioms": []}, diagnostics=[err])
+
+    monkeypatch.setattr(proof, "verify_component_edit", verify)
+    app = proof.proof_server("Task.lean::trial[proof]", [])
+    prove = app._tool_manager.get_tool("prove").fn
+    result = prove("constructor")
+    assert "Unknown identifier" in result and "start the proof with 'by'" in result
+    assert "start the proof" not in prove("by exact constructor")
+    assert prove("h") == "VERIFIED"
+    assert submitted == ["constructor", "by exact constructor", "h"]
+
+
+def test_rewrite_reports_omitted_inputs_without_blocking_intentional_removal(tmp_path, monkeypatch):
+    from emend.mcp.agent import rewrite
+    from emend.transform.patterns import unused_captures
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "client.py"
+    path.write_text("old(1, mix(x, 2), 3)\n")
+    args = (path.name, "old($A, $B, $C)", "new($A + $C)")
+    assert "omits $B" in rewrite(*args)
+    assert path.read_text() == "old(1, mix(x, 2), 3)\n"
+    assert "omits $B" in rewrite(*args, apply=True)
+    assert path.read_text() == "new(1 + 3)\n"
+    assert unused_captures("old($_, $X, $...ARGS)", 'new("${X.content}", $...ARGS)') == []
+    assert unused_captures("old($X, $X, $...Y)", "new($X)") == ["$...Y"]
+    assert unused_captures("log($X)", "") == []
 
 
 def test_agent_profile_leaves_native_tools_to_the_harness():
@@ -66,6 +110,9 @@ def test_search_uses_qualified_names_in_the_selected_scope(tmp_path, monkeypatch
         assert search("Container.empty", mode) == "Lib.lean::Container.empty"
         assert search("Box.empty", mode, path="*.py") == "lib.py::Box.empty"
         assert search("Box.empty", mode, path="Lib.lean") == "No matches."
+    hint = search("unknown", mode="code", path="Lib.lean")
+    assert "mode=symbol" in hint and "rg" in hint
+    assert search("unknown", path="Lib.lean") == "No matches."
     assert search("::Container.empty") == "Lib.lean::Container.empty"
     assert search("Container.*") == "Lib.lean::Container.empty"
     assert len(search("empty").splitlines()) == 3

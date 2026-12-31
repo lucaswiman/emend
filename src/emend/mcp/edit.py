@@ -48,6 +48,7 @@ def replace(
     from emend.cli_base import parse_where_clause
     from emend.edit_session import EditSession
     from emend.language_registry import detect_language
+    from emend.transform.patterns import unused_captures
 
     where_params = parse_where_clause([where] if where is not None else [])
     if "matching" in where_params:
@@ -77,6 +78,7 @@ def replace(
                 inside=inside, not_inside=not_inside, strict=True,
             )
             total_count += count
+        omitted = unused_captures(pattern, replacement) if total_count else []
         diff = edits.publish(apply)
 
     if not total_count:
@@ -84,6 +86,8 @@ def replace(
     if not diff:
         return "No change."
     status = f"{total_count} replacement(s) {'applied' if apply else 'found (dry-run)'}."
+    if omitted:
+        status += f"\nReplacement omits {', '.join(omitted)}. Check that dropping these inputs is intentional."
     result = diff + "\n" + status if include_diff else status
     return result if apply else preview(result)
 

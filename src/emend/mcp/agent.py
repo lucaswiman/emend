@@ -17,7 +17,9 @@ from emend.mcp.edit import modify, preview, replace, require_symbol
 from emend.mcp.find import code_matches, display_path, search as find, symbol_query
 from emend.transform import rename_symbol
 
-Nonempty = Annotated[str, Field(min_length=1)]
+Scope = Annotated[str, Field(min_length=1, description="File, directory or glob.")]
+Selector = Annotated[str, Field(min_length=1, description="One definition, e.g. file.py::Class.method.")]
+Apply = Annotated[StrictBool, Field(description="True saves changes. False previews them.")]
 
 
 def _bounded(fn):
@@ -53,9 +55,14 @@ def _lookup_scope(target, path="."):
         source_files([target])
 
 
-def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] = "auto",
-           path: Nonempty = ".") -> str:
-    """Find definitions (name or Class.name), file.py::name, or code like old($X). Pass a path for an outline. Use rg for text."""
+def search(
+    query: Annotated[str, Field(
+        min_length=1, description="Name, file.py::name, syntax like old($A), or a file to outline.")],
+    mode: Annotated[Literal["auto", "symbol", "code", "summary"], Field(
+        description="symbol finds definitions, code matches syntax, summary outlines a file.")] = "auto",
+    path: Scope = ".",
+) -> str:
+    """Find definitions or syntax. Use rg in bash for text and regular expressions."""
     from emend.cli_base import detect_query_shape
 
     if mode == "auto" and (Path(query).exists() or is_source_file(query) and "::" not in query):
@@ -95,12 +102,17 @@ def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] =
             return "\n".join(map(display_path, selectors.splitlines())) or "No matches."
 
     rows = code_matches(query, [path], strict=True)
+    if not rows and mode == "code" and query.isidentifier():
+        return "No syntax matches. Try mode=symbol for definitions or rg in bash for literal text."
     return "\n".join(f"{display_path(hit.file_path)}:{hit.match.line} "
                      f"{hit.match.matched_text or hit.match.node_text or ''}" for hit in rows) or "No matches."
 
 
-def references(selector: Nonempty, kind: Literal["all", "reads", "writes", "calls"] = "all") -> str:
-    """List resolved uses of file.py::name. Dynamic dispatch may be missed."""
+def references(
+    selector: Selector,
+    kind: Annotated[Literal["all", "reads", "writes", "calls"], Field(description="Filter uses by operation.")] = "all",
+) -> str:
+    """List resolved uses of a symbol. Dynamic dispatch may be missed."""
     lines = []
     rows = reference_rows(require_symbol(selector), writes_only=kind == "writes",
                           reads_only=kind == "reads", calls_only=kind == "calls", warn=lines.append)
@@ -110,7 +122,7 @@ def references(selector: Nonempty, kind: Literal["all", "reads", "writes", "call
     return "\n".join(lines) or "No references."
 
 
-def check(path: Nonempty = ".", rule: str = "") -> str:
+def check(path: Scope = ".", rule: Annotated[str, Field(description="Optional rule name.")] = "") -> str:
     """Check project rules, or just syntax if no rules are configured. No fixes or tests."""
     scope = CheckScope([path])
     if not rule and not scope.rules.exists() and not scope.rules.is_symlink():
@@ -132,13 +144,22 @@ def check(path: Nonempty = ".", rule: str = "") -> str:
     ) or "No violations."
 
 
-def rewrite(path: Nonempty, pattern: Nonempty, replacement: str, apply: StrictBool = False) -> str:
-    """Preview structural replacements. Use bare names for identifiers or old($A, $B) to new($B, $A) for calls. Set apply to write."""
+def rewrite(
+    path: Scope,
+    pattern: Annotated[str, Field(min_length=1, description="Identifier or code, e.g. old($A, $B).")],
+    replacement: Annotated[str, Field(description="Reuse captures, e.g. new($B, ($A) + 1).")],
+    apply: Apply = False,
+) -> str:
+    """Change every match in one operation. $A captures a whole expression, including nested calls and commas."""
     return replace(pattern, replacement, path, apply=apply, include_diff=not apply)
 
 
-def set_component(selector: Nonempty, value: str, apply: StrictBool = False) -> str:
-    """Preview replacing a component like file.py::name[body] with just its contents. Set apply to write."""
+def set_component(
+    selector: Annotated[str, Field(min_length=1, description="Component, e.g. file.py::name[body].")],
+    value: Annotated[str, Field(description="New contents of just that component.")],
+    apply: Apply = False,
+) -> str:
+    """Replace part of one declaration, keeping the surrounding code."""
     require_symbol(selector, component=True)
     diff = modify(selector, value, apply=apply)
     if not diff:
@@ -146,8 +167,12 @@ def set_component(selector: Nonempty, value: str, apply: StrictBool = False) -> 
     return f"Edit applied to {selector}." if apply else preview(diff)
 
 
-def rename(selector: Nonempty, to: Nonempty, apply: StrictBool = False) -> str:
-    """Rename file.py::name and resolved uses. Check dynamic calls in the preview. Set apply to write."""
+def rename(
+    selector: Selector,
+    to: Annotated[str, Field(min_length=1, description="New identifier.")],
+    apply: Apply = False,
+) -> str:
+    """Rename a symbol and its resolved uses. Check dynamic calls separately."""
     parsed = require_symbol(selector)
     if parsed.symbol_path[-1] == to:
         return "No change."
