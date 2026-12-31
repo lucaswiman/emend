@@ -141,7 +141,8 @@ def solve(args, task: str, prompt: str | None):
         server = project_server(compiler_box(folder, lean=lean, writable=True),
                                 target=target.selector, catalog=index, attempts=args.attempts)
         native = compiler_box(folder, lean=lean, writable=True, emend=False)
-        with workspace(native, server, max_calls=args.max_calls, max_output=args.max_output) as prefix:
+        with workspace(native, server, condition="lean",
+                       max_calls=args.max_calls, max_output=args.max_output) as prefix:
             result = run_agent([*prefix, *flags], timeout=args.timeout,
                                max_calls=args.max_calls, max_output=args.max_output)
         result.update(verified=False, applied=False)

@@ -12,7 +12,8 @@ def test_isolated_invocation(tmp_path):
     project = tmp_path / "my work"
     project.mkdir()
     flags = agent_args("gpt-6-luna", "low", "special instructions", "fix this")
-    cmd = command(project, ["search", "transform"], flags, apply=False, profile="core")
+    cmd = command(project, ["search", "transform"], flags, apply=False, profile="core",
+                  max_calls=5, max_output=700)
     assert cmd[0] == "pi-sandbox"
     assert cmd[1:3] == ["--ro", str(project)]
     assert "--rw" not in cmd
@@ -22,16 +23,21 @@ def test_isolated_invocation(tmp_path):
     assert cmd[cmd.index("--model")+1] == "gpt-6-luna"
     assert set(cmd[cmd.index("--tools")+1].split(",")) == {
         "read", "bash", "edit", "write", "search", "transform"}
-    assert "--no-mcp" in cmd and "--emend-stdio" in cmd
+    assert "--no-mcp" in cmd and "--no-extensions" in cmd
     assert "mcp__" not in str(cmd)
     assert cmd[-2:] == ["--", "fix this"]
-    assert "search,transform" in cmd[cmd.index("--emend-stdio")+1]
-    core = json.loads(cmd[cmd.index("--emend-stdio")+1])
+    config = json.loads(cmd[cmd.index("--emend-config")+1])
+    assert config["max_calls"] == 5 and config["max_output"] == 700
+    assert config["tools"] == cmd[cmd.index("--tools")+1].split(",")
+    core = config["server"]
+    assert "search,transform" in core
     assert core[core.index("--profile")+1] == "core"
     compact = command(project, None, flags, apply=False)
-    agent = json.loads(compact[compact.index("--emend-stdio")+1])
+    agent = json.loads(compact[compact.index("--emend-config")+1])["server"]
     assert agent[agent.index("--profile")+1] == "agent"
-    assert "EMEND_ANALYSIS_CACHE_DIR" in compact[compact.index("--emend-stdio")+1]
+    assert "EMEND_ANALYSIS_CACHE_DIR" in str(agent)
+    with pytest.raises(ValueError, match="Duplicate"):
+        command(project, ["search", "search"], flags, apply=False)
     assert command(project, ["search"], flags, apply=True)[1] == "--rw"
 
 

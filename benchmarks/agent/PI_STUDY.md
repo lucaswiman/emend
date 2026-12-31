@@ -83,7 +83,7 @@ must fail before sampling.
 
 Follow the [runtime and Lean setup](REPRODUCE.md). Use the standalone Pi
 binary on PATH and the same version in the sandbox. The launcher needs
-`--no-guardian` and read-only mounts. Install OpenBSD netcat. The example
+`--no-guardian` and read-only mounts. The example
 below uses Luna. Repeat it with each model in a new private directory.
 A run directory includes prompts' hashes, tool calls, private working code,
 token counts and grades. Do not publish it.

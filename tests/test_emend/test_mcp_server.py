@@ -2439,7 +2439,7 @@ def test_pi_wrapper_uses_one_project_profile(tmp_path, monkeypatch, options, exp
     from emend import pi
 
     def launch(args, **kwargs):
-        worker = json.loads(args[args.index("--emend-stdio") + 1])
+        worker = json.loads(args[args.index("--emend-config") + 1])["server"]
         assert "--no-mcp" in args
         assert set(args[args.index("--tools") + 1].split(",")) >= {"read", "bash", "edit", "write"}
         assert worker[worker.index("mcp") + 1:] == expected
@@ -2458,6 +2458,7 @@ def test_pi_wrapper_uses_one_project_profile(tmp_path, monkeypatch, options, exp
     ["--tools", "read,transform"],
     ["--tools", "read,edit"],
     ["--tools", "unknown"],
+    ["--tools", "search,search"],
     ["--proof", ""],
     ["--profile", ""],
     ["--profile", "expert", "--proof", "a.lean::f[proof]"],

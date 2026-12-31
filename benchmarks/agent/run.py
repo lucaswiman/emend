@@ -10,7 +10,7 @@ import tempfile
 from datetime import datetime, timezone
 
 from emend.file_context import with_source
-from emend.pi import REWRITE_GUIDE, agent_args, run_agent
+from emend.pi import agent_args, run_agent
 from emend.pi_lean import proof_instructions
 from emend.pi_sandbox import connection, python_command
 from .curriculum import SPLITS, index_for, release, select
@@ -80,6 +80,11 @@ Repair the first error. If stuck, switch tactics or prove a smaller fact.
 Use ordinary Lean. No sorry, admit, native_decide, commands, IO or new axioms.
 Use prove with the entire proof starting with by. Stop on VERIFIED.
 You have {max_calls} tool calls including up to {attempts} proof submissions."""
+REWRITE_GUIDE = """For repeated calls, use one rewrite first if available. Match all sites together.
+Name captures by role, e.g. cost($PRICE, $QUANTITY). Derive each new argument
+from the old roles in order. Check units and a boundary example. Preserve arguments
+verbatim and parenthesize captures under new operators. If a rewrite fails a check,
+undo it before retrying with a corrected rule on the original calls."""
 REPAIR = REWRITE_GUIDE + """
 The full source is below. Use read only after a change. For local changes edit
 unique text or write the file. Keep signatures. Fix failing public tests before stopping."""
@@ -217,7 +222,7 @@ def episode(task, arm, out, index, model, thinking, budget):
         with tempfile.TemporaryDirectory(prefix="emend-trial-") as tmp:
             workspace = Path(tmp) / "trial"
             write_sources(workspace, task.files)
-            flags = agent_args(model, thinking, prompt, request, native=False)
+            flags = agent_args(model, thinking, prompt, request, "--tools", "mcp__emend__*")
             server = worker(workspace, task, arm, "serve", index, budget)
             with connection(server, proof=task.language == "lean") as prefix:
                 limits = {k: budget[k] for k in ("timeout", "max_output", "max_calls")}

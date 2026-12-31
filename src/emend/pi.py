@@ -21,23 +21,18 @@ then the returned file.py::name for references or rename. Preview multi-file cha
 Stay in scope and report what you verified."""
 CUSTOM_TOOLS_PROMPT = """Use the available tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
-REWRITE_GUIDE = """For repeated calls, use one rewrite first if available. Match all sites together.
-Name captures by role, e.g. cost($PRICE, $QUANTITY). Derive each new argument
-from the old roles in order. Check units and a boundary example. Preserve arguments
-verbatim and parenthesize captures under new operators. If a rewrite fails a check,
-undo it before retrying with a corrected rule on the original calls."""
 FILE_PROMPT = """Edit the staged file. Preserve formatting including whether the file has a final newline.
 Use a structural rewrite for repeated expressions with different arguments if it helps.
 Use apply=true for emend changes. Check the result and report what changed."""
 
 
-def agent_args(model: str, thinking: str, system: str, task: str, *, native=True) -> list[str]:
+def agent_args(model: str, thinking: str, system: str, task: str, *options: str) -> list[str]:
     """Never inherit a previous transcript or project-local agent instructions."""
     return [
         "--provider", "openai-codex", "--model", model, "--thinking", thinking,
         "--no-session", "--no-approve", "--no-context-files", "--no-skills",
         "--no-prompt-templates", "--offline",
-        *([] if native else ["--tools", "mcp__emend__*"]),
+        *options,
         "--system-prompt", system, "--mode", "json", "--print", "--", task,
     ]
 
@@ -52,7 +47,7 @@ def runtime() -> tuple[Path, list[Path]]:
 
 
 def command(project: Path, tools: list[str] | None, flags: list[str], *, apply: bool,
-            profile: str = "agent") -> list[str]:
+            profile: str = "agent", max_calls=40, max_output=12000) -> list[str]:
     python, packages = runtime()
     project = project.resolve(strict=True)
     if not project.is_dir():
@@ -78,17 +73,22 @@ def command(project: Path, tools: list[str] | None, flags: list[str], *, apply: 
     if tools is not None:
         selection.extend(["--tools", ",".join(tools)])
     server = [str(python), "-I", "-B", "-c", bootstrap, "tool", "mcp", *selection]
+    from emend.pi_workspace import extension_args
+    names = project_menu(profile, tools)
+    plugin = extension_args(server, names, max_calls, max_output)
+    return [*args, "--", *plugin, "--tools", ",".join(names), *flags]
+
+
+def project_menu(profile, tools):
     from emend.pi_workspace import BUILTINS, REFACTOR
-    names = tools
-    if names is None:
+
+    if tools is None:
         if profile == "agent":
-            names = REFACTOR
+            tools = REFACTOR
         else:
             from emend.mcp.dispatch import PROFILES
-            names = sorted(PROFILES[profile])
-    plugin = Path(__file__).with_name("pi_emend.js")
-    return [*args, "--", "--no-mcp", "--extension", str(plugin), "--emend-stdio", json.dumps(server),
-            "--tools", ",".join((*BUILTINS, *names)), *flags]
+            tools = sorted(PROFILES[profile])
+    return (*BUILTINS, *tools)
 
 
 def _visible(content):
@@ -269,7 +269,8 @@ def _file_session(args, flags, folder):
 
     server = project_server(compiler_box(folder, writable=True))
     native = compiler_box(folder, writable=True, emend=False)
-    with workspace(native, server, max_calls=args.max_calls, max_output=args.max_output) as prefix:
+    with workspace(native, server, condition="refactor",
+                   max_calls=args.max_calls, max_output=args.max_output) as prefix:
         row = run_agent([*prefix, *flags], timeout=args.timeout,
                         max_calls=args.max_calls, max_output=args.max_output)
     if row["status"] == "ok":
@@ -361,10 +362,14 @@ def main():
                 "\nUse apply=true to save emend refactorings. Native edits save directly." if args.apply else
                 "\nThe project is read-only. Use dry runs only.")
             flags = agent_args(args.model, args.thinking, system, task)
-            cmd = command(args.project, tools, flags, apply=args.apply, profile=profile)
+            from emend.pi_workspace import check_tools
+            cmd = command(args.project, tools, flags, apply=args.apply, profile=profile,
+                          max_calls=args.max_calls, max_output=args.max_output)
             result = run_agent(cmd, timeout=args.timeout, cwd=args.project,
                                max_calls=args.max_calls, max_output=args.max_output)
             check_model(result, args.model)
+            if result["status"] == "ok":
+                check_tools(result, project_menu(profile, tools))
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
     if args.json:

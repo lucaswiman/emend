@@ -1,6 +1,6 @@
 // Pi's tool implementations run in an offline workspace. The Pi connected
 // to the model gets the same definitions, forwarding execution over a socket.
-import { readFileSync, writeSync } from "node:fs"
+import { writeSync } from "node:fs"
 import { createConnection } from "node:net"
 import { createInterface } from "node:readline"
 import { dirname, join } from "node:path"
@@ -27,7 +27,16 @@ async function worker() {
     // In RPC mode Pi redirects extension logging to stderr. This is the worker's
     // actual transport, not a log message.
     const message = Buffer.from(JSON.stringify(reply) + "\n")
-    for (let n = 0; n < message.length; ) n += writeSync(1, message, n, message.length - n)
+    for (let n = 0; n < message.length; ) {
+      try {
+        n += writeSync(1, message, n, message.length - n)
+      } catch (error) {
+        // Pi opens stdout in nonblocking mode. A long result can fill the
+        // socket while the reader is busy with other events.
+        if (error.code !== "EAGAIN") throw error
+        await new Promise(resolve => setTimeout(resolve, 1))
+      }
+    }
   }
   process.exit(0)
 }
@@ -37,45 +46,20 @@ export default async function (pi) {
   const root = dirname(fileURLToPath(import.meta.url))
   const socket = createConnection(join(root, "socket"))
   const answers = createInterface({ input: socket, crlfDelay: Infinity })[Symbol.asyncIterator]()
-  let pending = Promise.resolve()
+  pi.on("agent_settled", () => socket.end())
   for (const tool of tools) {
     pi.registerTool({
       ...tool,
-      execute(id, params) {
-        const call = pending.then(async () => {
-          socket.write(JSON.stringify({ name: tool.name, id, params }) + "\n")
-          const line = await answers.next()
-          if (line.done) throw new Error("Pi workspace disconnected")
-          const reply = JSON.parse(line.value)
-          if (reply.id !== id) throw new Error("Out of order Pi workspace reply")
-          if (reply.error) throw new Error(reply.error)
-          return reply.value
-        })
-        pending = call.catch(() => {})
-        return call
+      executionMode: "sequential",
+      async execute(id, params) {
+        socket.write(JSON.stringify({ name: tool.name, id, params }) + "\n")
+        const line = await answers.next()
+        if (line.done) throw new Error("Pi workspace disconnected")
+        const reply = JSON.parse(line.value)
+        if (reply.id !== id) throw new Error("Out of order Pi workspace reply")
+        if (reply.error) throw new Error(reply.error)
+        return reply.value
       },
     })
   }
-  // Enforce the observer's cutoffs inside Pi too, before an over-budget
-  // call can modify the file. Invalid requests still count as calls.
-  const { max_calls, max_output } = JSON.parse(readFileSync(join(root, "limits.json"), "utf8"))
-  let calls = 0, output = 0
-  const allowed = new Set()
-  pi.on("message_end", ({ message }) => {
-    if (message.role === "assistant") output += message.usage?.output ?? 0
-  })
-  pi.on("tool_execution_start", ({ toolCallId }) => {
-    if (++calls <= max_calls && output <= max_output) allowed.add(toolCallId)
-  })
-  pi.on("tool_call", ({ toolCallId }) => {
-    if (!allowed.delete(toolCallId)) return { block: true, reason: "Session budget exhausted" }
-  })
-  let previous
-  pi.on("before_provider_request", () => {
-    const names = pi.getActiveTools()
-    const current = JSON.stringify(names)
-    if (current !== previous) console.error("EMEND_PI_TOOLS=" + current)
-    previous = current
-  })
-  pi.on("agent_settled", () => { socket.end() })
 }

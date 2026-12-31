@@ -42,11 +42,14 @@ def test_native_pi_stream_uses_a_verified_menu_and_no_duplicate_edits(tmp_path):
     tools = list(menu("refactor"))
     row = dict(status="ok", calls=[dict(tool="edit")], tools=tools)
     check_menu(row, "refactor")
+    # An invented tool that Pi rejected is still a model attempt.
+    check_menu(dict(row, calls=[dict(tool="unavailable", error=True)]), "refactor")
     for altered in (None, tools[:-1], [*tools, "mcp__emend__write"], [*tools, "write"]):
         with pytest.raises(ValueError):
             check_menu(dict(row, tools=altered), "refactor")
     with pytest.raises(ValueError):
         check_menu(dict(row, calls=[dict(tool="mcp__emend__read")]), "refactor")
+
 
 def test_native_pi_only_grades_the_target_and_preserves_the_original_task(tmp_path):
     from benchmarks.agent.pi_study import submission

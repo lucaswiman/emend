@@ -144,9 +144,9 @@ def sample(task, condition, model, thinking):
     with TemporaryDirectory(prefix="pi-sample-") as tmp:
         path = Path(tmp) / "project"
         write_sources(path, task.files)
-        flags = agent_args(model, thinking, system, prompt, native=True)
-        with workspace(*boxes(path, task, condition), max_calls=BUDGET["max_calls"],
-                       max_output=BUDGET["max_output"]) as prefix:
+        flags = agent_args(model, thinking, system, prompt)
+        with workspace(*boxes(path, task, condition), condition=condition,
+                       max_calls=BUDGET["max_calls"], max_output=BUDGET["max_output"]) as prefix:
             row = run_agent([*prefix, *flags], **BUDGET)
         if row["status"] == "error":
             return row

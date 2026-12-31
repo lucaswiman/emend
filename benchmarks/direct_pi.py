@@ -30,9 +30,7 @@ def request(task, model=DEFAULT_MODEL, *, no_guardian=False):
     # Use the exact direct-answer messages. Pi has no server-side JSON grammar.
     initial = dict(prompt=task_prompt(task, "raw"), remaining={"proofs": 1} if task.language == "lean" else {})
     policy = Policy(initial, "direct", model, SEEDS[task.split])
-    flags = agent_args(model, "low", *(m["content"] for m in policy.messages), native=False)
-    i = flags.index("--tools")
-    flags[i:i + 2] = ["--no-tools"]
+    flags = agent_args(model, "low", *(m["content"] for m in policy.messages), "--no-tools")
     sandbox = ["pi-sandbox"]
     if no_guardian:
         sandbox.append("--no-guardian")

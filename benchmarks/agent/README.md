@@ -165,7 +165,7 @@ the original proofs, broken clients and reference migrations without Pi.
 
 ## One agent with Pi
 
-Install `emend[mcp]` or use the virtual environment above. Provide the standalone Pi 1.12 binary, the local `pi-sandbox` launcher with `--ro`, `--rw` and `--no-guardian` support, and Pi's `openai-codex` login with model access. Focused workflows use `/usr/bin/nc.openbsd` to connect to a private MCP socket. These external executables are separate from emend.
+Install `emend[mcp]` or use the virtual environment above. Provide the standalone Pi 1.12 binary, the local `pi-sandbox` launcher with `--ro`, `--rw` and `--no-guardian` support, and Pi's `openai-codex` login with model access. The launcher loads only its own Pi extensions and connects to the focused workers over private Unix sockets. Install Pi and `pi-sandbox` separately.
 
 ```bash
 example=$(mktemp -d)
