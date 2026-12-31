@@ -22,6 +22,17 @@ fn clean_prefix(parent: Node, child: Node) -> bool {
 }
 
 impl Declaration<'_> {
+    fn name_at(self, head: Node<'_>) -> Declaration<'_> {
+        Declaration {
+            outer: head,
+            inner: head,
+            path: self.path,
+            kind: self.kind,
+            is_public: self.is_public,
+            ambiguous: true,
+        }
+    }
+
     // Only recover names when we can identify the entire header. An
     // unsupported tactic after the start of the body is harmless here.
     fn has_header(&self, cfg: &SymbolsSection) -> bool {
@@ -116,13 +127,14 @@ fn command_heads<'a>(
     })
 }
 
+#[derive(Clone)]
 struct Scope {
     depth: usize,
     named: bool,
     private_by_default: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scopes {
     path: Vec<String>,
     stack: Vec<Scope>,
@@ -226,16 +238,24 @@ impl Scopes {
                 self.recover_scope(node, &source[start..], &cfg.symbols, ns);
             }
             let prior = prefix.take();
+            // A term inside an ERROR can lex a command keyword as an identifier.
+            let mislexed = node.kind() == cfg.pattern_matching.identifier && ns.is_keyword(token);
             if !in_decl
                 || start != node.start_byte()
                 || start == outer.start_byte()
-                || !ns.starts_command(node.kind())
+                || !(ns.starts_command(node.kind()) || mislexed)
             {
                 continue;
             }
             // Try consecutive modifiers together, including comments. If
             // that fragment is malformed, still try the current header.
-            if node.parent().is_some_and(|n| n.is_error()) {
+            let mut p = node.parent();
+            if mislexed {
+                while let Some(n) = p.filter(|n| *n != outer && !n.is_error()) {
+                    p = n.parent();
+                }
+            }
+            if p.is_some_and(|n| n.is_error()) {
                 let end = margin
                     .peek()
                     .map_or(outer.end_byte(), |(offset, _)| *offset);
@@ -303,14 +323,7 @@ impl Scopes {
         // Only the keyword belongs to the original tree. Retain its
         // location and the canonical kind (e.g. a lemma is a theorem).
         // Do not offer a byte range or component edit from a fragment.
-        Some(Declaration {
-            outer: head,
-            inner: head,
-            path: d.path,
-            kind: d.kind,
-            is_public: d.is_public,
-            ambiguous: true,
-        })
+        Some(d.name_at(head))
     }
 
     fn declaration<'a>(
@@ -363,23 +376,18 @@ fn reparse(node: Node, source: &[u8]) -> Option<tree_sitter::Tree> {
 
 type PathIndex = rustc_hash::FxHashMap<Vec<String>, usize>;
 
-fn declarations<'a>(
+/// Also remember the scope at the last intact command boundary when a
+/// parser error swallowed the rest of the module.
+fn walk_commands<'a>(
     root: Node<'a>,
     source: &'a [u8],
     config: &'a LanguageConfig,
     ns: &'a NamespaceConfig,
-) -> (Vec<Declaration<'a>>, PathIndex) {
+    mut scopes: Scopes,
+    mut record: impl FnMut(Declaration<'a>),
+) -> Option<(Node<'a>, Scopes)> {
     let cfg = &config.symbols;
-    let mut out: Vec<Declaration> = Vec::new();
-    let mut by_path = PathIndex::default();
-    let mut scopes = Scopes::default();
-    let mut record = |mut d: Declaration<'a>| {
-        if let Some(i) = by_path.insert(d.path.clone(), out.len()) {
-            out[i].ambiguous = true;
-            d.ambiguous = true;
-        }
-        out.push(d);
-    };
+    let mut last = None;
     for outer in root.named_children(&mut root.walk()) {
         // "open … in", "set_option … in" and similar commands can wrap
         // a declaration or a scope opener. Its end is still a sibling.
@@ -394,6 +402,9 @@ fn declarations<'a>(
             cmd = inner;
         }
         if cfg.definition_wrappers.iter().any(|n| n == cmd.kind()) {
+            if root.is_error() && outer.start_byte() > 0 && outer.start_position().column == 0 {
+                last = Some((outer, scopes.clone()));
+            }
             if let Some(mut d) = scopes.declaration(cmd, source, cfg, ns) {
                 // A nested declaration doesn't own its scope modifier.
                 d.ambiguous = cmd != outer;
@@ -406,6 +417,48 @@ fn declarations<'a>(
             scopes.recover(cmd, source, config, ns, &mut record);
         } else {
             scopes.update(cmd, source, cfg, ns);
+        }
+    }
+    last
+}
+
+fn declarations<'a>(
+    root: Node<'a>,
+    source: &'a [u8],
+    config: &'a LanguageConfig,
+    ns: &'a NamespaceConfig,
+) -> (Vec<Declaration<'a>>, PathIndex) {
+    let mut out: Vec<Declaration> = Vec::new();
+    let mut by_path = PathIndex::default();
+    let mut record = |mut d: Declaration<'a>| {
+        if let Some(i) = by_path.insert(d.path.clone(), out.len()) {
+            out[i].ambiguous = true;
+            d.ambiguous = true;
+        }
+        out.push(d);
+    };
+    let retry = walk_commands(root, source, config, ns, Scopes::default(), &mut record);
+    // Reparse once from a known declaration, retaining comments, strings
+    // and namespace context. Require agreement at the same byte in the
+    // original tree before reporting a name. Do not grant an edit range.
+    if let Some((anchor, scopes)) = retry {
+        let offset = anchor.start_byte();
+        let part = &source[offset..];
+        if let Some(tree) = parse_fragment(anchor, part).filter(|t| !t.root_node().is_error()) {
+            walk_commands(tree.root_node(), part, config, ns, scopes, |d| {
+                let pos = offset + d.outer.start_byte();
+                let Some(head) = root.descendant_for_byte_range(pos, pos + 1) else {
+                    return;
+                };
+                if head.start_byte() == pos
+                    && head.start_position().column == 0
+                    && head.parent() == Some(root)
+                    && !head.is_named()
+                    && ns.starts_command(head.kind())
+                {
+                    record(d.name_at(head));
+                }
+            });
         }
     }
     (out, by_path)

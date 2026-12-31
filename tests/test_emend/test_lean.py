@@ -1098,3 +1098,58 @@ end Foo
         (["Foo", "fromGiven"], False, None),
         (["Foo", "always"], True, None),
     ]
+
+
+def test_command_keyword_misparsed_as_an_identifier(tmp_path):
+    # The mathematical notation puts the following "def" in an application
+    # inside ERROR. Recover the name only, keeping the earlier range closed.
+    code = "namespace N\ndef f (n : Int) := |n|\ndef next := 1\nend N\n"
+    f, nxt = emend_core.collect_symbols_from_str(code, ext="lean")
+    assert [f["path"], nxt["path"]] == [["N", "f"], ["N", "next"]]
+    assert f["end_byte"] is nxt["end_byte"] is None
+    assert nxt["line"] == 3
+    path = tmp_path / "Abs.lean"
+    path.write_text(code)
+    with pytest.raises(ValueError):
+        set_component(selector(f"{path}::N.next[body]"), "2", apply=True)
+    assert path.read_text() == code
+
+
+def test_recover_names_from_a_damaged_module_tail():
+    # Valid Lean with Mathlib. The static grammar loses all declarations
+    # after a tactic with nested norm and absolute value notation.
+    code = '''namespace N
+theorem first : True := by
+  have h (x : ℝ) : ‖x‖ ≤ ‖x‖ := (le_refl _).trans (le_refl _)
+  trivial
+theorem second (x : ℝ) (p q : ℕ) : True := by
+  have H : True := by
+    exact (by trivial)
+  have z : ¬|‖x‖ ^ p| ≤ ‖x‖ ^ q → 1 ≤ ‖x‖ → True := by
+    have h : 0 ≤ ‖x‖ ^ p := by positivity
+    simp
+  trivial
+
+/-
+def bogusComment := 0
+-/
+def label := "line
+def bogusString := 0
+"
+def outer : Nat :=
+  helper
+where
+  helper := 1
+end N
+namespace S
+def found : Inhabited Nat where
+  default := 0
+end S
+'''
+    items = emend_core.collect_symbols_from_str(code, ext="lean")
+    assert [item["path"] for item in items] == [
+        ["N", "first"], ["N", "second"], ["N", "label"], ["N", "outer"], ["S", "found"],
+    ]
+    assert [item["line"] for item in items[-3:]] == [16, 19, 25]
+    for item in emend_core.declaration_ranges(code, "body", "lean")[-3:]:
+        assert item["declaration"] is None and item["component"] is None
