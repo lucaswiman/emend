@@ -125,7 +125,7 @@ def test_proof_subset_preserves_the_order_and_locks_its_sources(monkeypatch):
     challenge = study.schedule(study.tasks_for("challenge"), h["seed"])
     assert h["schedule"] == [block for block in challenge if block[0] in h["prompts"]]
     assert h["release"] == release("challenge")
-    assert h["mathlib_mount"] == "/mathlib"
+    assert h["mathlib_mount"] == "/mathlib/Mathlib"
     programs = study.tasks_for("functions")
     assert study.manifest(programs, "functions", "test", "low", 1, 2, 3, False)["mathlib_mount"] is None
 
@@ -246,14 +246,15 @@ def test_pi_proof_shares_only_dependency_sources(tmp_path, monkeypatch, layout):
     monkeypatch.setattr(pi_lean, "run_agent", lambda flags, **kw: dict(status="timeout", flags=flags))
     result = pi_lean.solve(args, "prove it", None)
     system = result["flags"][result["flags"].index("--system-prompt") + 1]
-    assert ("/mathlib/Topology/Basic.lean" in system) == (layout == "dependency")
+    assert ("/mathlib/Mathlib/Topology/Basic.lean" in system) == (layout == "dependency")
     assert len(workers) == 2
     for cmd in workers:
+        assert "/mathlib" not in cmd
         if layout == "dependency":
-            i = cmd.index("/mathlib")
+            i = cmd.index("/mathlib/Mathlib")
             assert cmd[i - 2:i] == ["--ro-bind", str(sources)]
         else:
-            assert "/mathlib" not in cmd
+            assert "/mathlib/Mathlib" not in cmd
 
 
 def test_lean_workers_share_one_read_only_library(tmp_path, monkeypatch):
@@ -270,5 +271,5 @@ def test_lean_workers_share_one_read_only_library(tmp_path, monkeypatch):
         native, server = study.boxes(tmp_path, task, condition)
         assert (server is None) == (condition == "pi")
         for cmd in (native, server) if server else (native,):
-            i = cmd.index("/mathlib")
+            i = cmd.index("/mathlib/Mathlib")
             assert cmd[i - 2:i] == ["--ro-bind", str(sources)]

@@ -16,7 +16,8 @@ from emend.pi_sandbox import compiler_box, python_command, read_staged
 from emend.project_config import LAKEFILES
 
 
-MATHLIB_MOUNT = "/mathlib"
+# Preserve the module path from the Lake package without exposing the checkout.
+MATHLIB_MOUNT = "/mathlib/Mathlib"
 
 
 PROOF_PROMPT = """Fill the selected proof using the available Lean tools.

@@ -550,7 +550,8 @@ proof before publication.
 
 When a Lake dependency provides both compiled Mathlib and its source tree,
 ``--proof`` mounts that tree read-only at ``/mathlib`` for Pi and emend.
-For example, ``Mathlib.Topology.Basic`` is ``/mathlib/Topology/Basic.lean``.
+The source directory keeps its module prefix, so ``Mathlib.Topology.Basic`` is
+``/mathlib/Mathlib/Topology/Basic.lean``.
 Use ``search(query="isOpen_iUnion", path="/mathlib")`` to find a definition
 without building an index. A source match can come from a module outside
 the current imports. Use ``signatures`` to check exact names in Lean and

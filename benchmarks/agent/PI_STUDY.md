@@ -155,8 +155,8 @@ directory immediately below its root. Compare the two layouts below with
 fresh sessions throughout. Mount only the same read-only source tree,
 without the rest of the dependency checkout.
 
-* Directly under `/mathlib`, e.g. `/mathlib/Topology/Basic.lean`.
-* With the module prefix, e.g. `/mathlib/Mathlib/Topology/Basic.lean`.
+* [Directly under `/mathlib`](https://github.com/lucaswiman/emend/tree/55c0c20bbbdac2e8ea6a06f2b45d77b2b725dc51), e.g. `/mathlib/Topology/Basic.lean`.
+* With the module prefix (the default in this revision), e.g. `/mathlib/Mathlib/Topology/Basic.lean`.
 
 Run the two schedules concurrently with GPT-6 Luna at low reasoning, no
 guide and seed 121920. Use the same instructions, tasks, tool order and
