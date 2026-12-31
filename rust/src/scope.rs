@@ -649,6 +649,14 @@ pub struct NamespaceConfig {
     pub modifiers: String,
     pub private: String,
     #[serde(default)]
+    pub private_header: String,
+    #[serde(default)]
+    pub public: String,
+    #[serde(default)]
+    pub command_wrappers: Vec<String>,
+    #[serde(default)]
+    pub command_prefixes: Vec<String>,
+    #[serde(default)]
     pub recovery_commands: Vec<String>,
     #[serde(default)]
     pub continuation_node: String,

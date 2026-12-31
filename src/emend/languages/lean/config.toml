@@ -117,5 +117,10 @@ block_placeholders = { by = "?_" }
 contextual_keywords = { using = "simpa" }
 modifiers = "decl_modifiers"
 private = "private"
+# With a module header, declarations are private unless made public individually or by section.
+private_header = "moduleTk"
+public = "public"
+command_wrappers = ["open", "set_option", "variable", "omit"]
+command_prefixes = ["@", "@[", "private", "public", "protected", "noncomputable", "partial", "unsafe"]
 # Column-zero tokens that start commands after a broken declaration.
-recovery_commands = ["#", "@", "private", "protected", "noncomputable", "partial", "unsafe", "theorem", "lemma", "example", "def", "abbrev", "instance", "structure", "class", "inductive", "opaque", "axiom"]
+recovery_commands = ["#", "theorem", "lemma", "example", "def", "abbrev", "instance", "structure", "class", "inductive", "opaque", "axiom"]

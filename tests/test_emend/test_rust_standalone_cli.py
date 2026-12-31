@@ -1992,6 +1992,29 @@ def test_mcp_check_refuses_noqa_and_rejects_negative_limit(tmp_path: Path) -> No
     assert "limit" in lines[1]["result"]["content"][0]["text"]
 
 
+def test_lean_wrapped_mutual_scope_matches_python_cli(tmp_path):
+    root = _project(tmp_path / "proj", {"Scoped.lean": """module
+public import Init.Data.Nat
+namespace A
+public section
+set_option pp.universes true in
+mutual
+def one := 1
+def two := 2
+end
+def visible := one + two
+end
+def hidden := 3
+end A
+"""})
+    for query in ("Scoped.lean", "Scoped.lean::A.visible", "Scoped.lean::A.hidden"):
+        args = ["find", query]
+        rust, py = _run(args, root), _py(args, root)
+        assert rust.returncode == py.returncode == 0
+        assert rust.stdout == py.stdout
+        assert ("hidden" if query.endswith("hidden") else "visible") in rust.stdout
+
+
 def test_lean_patterns_and_proof_edit(tmp_path):
     files = {"Demo.lean": "namespace N\ndef f := 1\ndef f? := f\ndef cons (x : Nat) (xs : List Nat) := x :: xs\ntheorem t : f = 1 := by rfl\nend N\n"}
     root = _project(tmp_path / "proj", files)
