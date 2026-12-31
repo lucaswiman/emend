@@ -57,6 +57,14 @@ def test_one_pi_answer_no_tool_context_or_extensions_added(language, monkeypatch
     assert direct_pi.ask(task)["answer"] is None and len(calls) == 2
     result.update(text=reply, status="output_limit")
     assert direct_pi.ask(task)["answer"] is None and len(calls) == 3
+    # Pi can emit two assistant messages for a single command. Never let
+    # the last one through, even when it contains a well-formed answer.
+    result.update(status="ok", turns=2, reported_turns=2, provider_levels={"low": 2})
+    extra = direct_pi.ask(task)
+    assert extra["total_tokens"] == 32 and len(calls) == 4
+    assert direct_pi.validate(task, extra) is None
+    with pytest.raises(ValueError):
+        direct_pi.validate(task, dict(extra, reported_turns=1))
     result.update(status="ok", calls=[{"tool": "read"}])
     with pytest.raises(ValueError, match="tool"):
         direct_pi.ask(task)
@@ -123,6 +131,15 @@ def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypa
         audit()
     row["request"] = digest(direct_pi.request(task, header["model"])[1])
     assert audit()["groups"]["all"] == dict(tasks=1, solved=0, tokens=5)
+    multiple = dict(row, turns=2, reported_turns=2, provider_levels={"low": 2})
+    previous = row
+    row = multiple
+    with pytest.raises(ValueError):
+        audit()
+    summary = audit(steps=[trace["steps"][1]])
+    assert summary["multiple_replies"] == 1
+    assert summary["groups"]["all"] == dict(tasks=1, solved=0, tokens=5)
+    row = previous
     for change in (dict(format="bad"), dict(steps=[dict(trace["steps"][0], terminated=True, reward=1)]),
                    dict(steps=[dict(trace["steps"][0], reward=1), trace["steps"][1]]),
                    dict(runtime={"implementation": "different"})):

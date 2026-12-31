@@ -4,8 +4,8 @@ There are five entry points for agents and policies.
 
 * `emend-pi` runs one agent in a trusted project, optionally limited to a proof or file.
 * `benchmarks.agent.rl` gives a policy an isolated task, tool observations and a terminal reward. It runs offline without Pi, model weights or an API key.
-* [`benchmarks.local_mcp`](LOCAL.md) compares a local model with no tools, basic tools and the focused emend MCP. It runs against a private llama.cpp socket.
-* [`benchmarks.direct_pi`](MCP_PROTOCOL.md#one-luna-response-without-tools) measures what Luna can solve in one response on those same tasks. The [results](MCP_RESULTS.md#a-single-answer-without-tools) include the individual traces.
+* [`benchmarks.local_mcp`](LOCAL.md) compares a single answer with two sets of [emend tools](#which-tools-can-the-model-use). It runs against a private llama.cpp socket.
+* [`benchmarks.direct_pi`](MCP_PROTOCOL.md#one-luna-response-without-tools) measures what a Pi model can solve in one response without tools. It defaults to Luna. Use [`--model`](MCP_PROTOCOL.md#repeating-the-comparisons-with-another-pi-model) to match the interactive runs.
 * `benchmarks.agent.run` compares two tool sets on the same tasks using Pi. [Results](RESULTS.md) includes the hard Topology by Example cases and the solver-only controls. The [MCP study](MCP_RESULTS.md) compares frozen revisions and provider reasoning levels.
 
 Run the Python examples from the repository root. The benchmarks and data are repository tools. Only `emend-pi` and its support modules ship as part of the Python package.
@@ -75,19 +75,26 @@ Program changes run two public tests automatically. A failed check leaves the ch
 
 A proof may use local facts inside the term. Extra declarations are rejected. For a conjunction, the initial goal display can preview the two branches of `constructor`. A preview leaves the theorem untouched. After a failed proposal, `goals` requests the full available proof state, including hypotheses omitted from the shorter error response.
 
-### What counts as basic tools?
+<a id="what-counts-as-basic-tools"></a>
 
-Both interactive arms use the emend MCP. **Basic tools** (`raw`) give the
-agent a working editor or proof checker. **Assisted tools** (`emend`) add
-task-specific help. In the separate one-answer control (`direct`) the
-model sees the starter, replies once and gets no tools or feedback.
+### Which tools can the model use?
 
-| Task | Basic tools | What assistance adds |
+Both `raw` and `emend` run the emend MCP server. Only the separate
+`direct` condition has no tools. The model sees the task and starter,
+replies once and gets no feedback. The controller then grades its answer.
+
+| Task | Available in both interactive conditions | Additions in `emend` |
 |---|---|---|
-| Python, Rust or TypeScript file edit | `read`, literal `edit`, `write`, `undo` and two public checks on changes | Structural `rewrite` and hints about repeated calls |
-| Standard input and output | `write` and two public checks on changes | Nothing. The arms have the same interface. |
-| Lean with project imports | `prove` with compiler feedback and `lookup` over the supplied catalog | `goals` with proof state and candidate premises |
-| Lean with Mathlib only | `prove`, catalog `lookup` and `signatures` for exact names | `goals` and an expanded `lookup` that also searches imports |
+| Python, Rust or TypeScript file edit | `read(offset=0)`, literal `edit(old, new, all_matches=false)`, `write(source)`, `undo()` | Structural `rewrite(pattern, replacement)` and hints about repeated calls |
+| Standard input and output | `write(source)` | None |
+| Lean with project imports | `prove(proof)` with compiler feedback and `lookup(query)` over the supplied catalog | `goals()` with proof state and candidate premises |
+| Lean with Mathlib only | `prove(proof)`, catalog `lookup(query)` and `signatures(names)` for 1–8 exact names | `goals()` and a wider `lookup` that also searches imports |
+
+On programming tasks a change by `edit`, `write` or `rewrite` runs two
+public checks automatically. Undo restores the previous file without
+running them. On both kinds of Lean task, `emend` also condenses repeated
+hypotheses and includes the first remaining goal when available after
+a rejected proof. Neither condition has a shell.
 
 Both RL arms include `finish` and use the same independent grader. In Pi,
 ending the conversation serves as `finish`. A verified proof ends either

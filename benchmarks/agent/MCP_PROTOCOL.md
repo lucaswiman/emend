@@ -1,4 +1,4 @@
-# Comparing MCP revisions on Luna
+# Comparing emend tools and Pi models
 
 The question is whether a small coding policy can solve the same tasks with less context or lower reasoning. See [results](MCP_RESULTS.md) for the measured effects and limitations. The [environment guide](README.md) covers running your own policy.
 
@@ -286,6 +286,74 @@ saved. A finished archive cannot be overwritten. Each archive stores a
 digest of every Pi command, anonymized session IDs, usage and RL traces.
 The offline check reconstructs the requests. Add `--replay` on the pinned
 build to verify every tool observation and reward.
+
+#### Repeating the comparisons with another Pi model
+
+Use an exact Pi model ID for all three conditions. For the two
+[interactive tool sets](README.md#which-tools-can-the-model-use), run
+`release-control` and `challenge-control` at low reasoning. Each changes
+the tools within one revision. For the separate single answer, use the
+same gym as the Luna control and copy only the model-selectable driver.
+Use the [snapshot builder](#rebuild-and-replay-both-sides), the pinned
+compiler environment and a new output directory per model.
+
+```bash
+# Run once from this checkout. Reuse snapshots already built.
+build_mcp_snapshot 780b469
+build_mcp_snapshot 84d36df
+cp benchmarks/direct_pi.py "$base/84d36df/benchmarks/direct_pi.py"
+
+model=gpt-6.2-sol
+out="$base/$model"
+mkdir "$out"
+for study in release challenge; do
+    if [[ "$study" == release ]]; then
+        rev=0905cb3 split=all seed=837421
+    else
+        rev=780b469 split=challenge seed=932641
+    fi
+    (
+        cd "$base/$rev"
+        source .venv-rl/bin/activate
+        python -m benchmarks.compare_mcp --before "$PWD" --after "$PWD" \
+            --before-env raw --model "$model" --thinking low --jobs 5 \
+            --retries 2 --split "$split" --seed "$seed" --out "$out/$study"
+    )
+    (
+        # This controller reproduces both sets of prompts. It also keeps
+        # calls interrupted before dispatch out of the replay.
+        cd "$base/84d36df"
+        source .venv-rl/bin/activate
+        python -m benchmarks.compare_results "$out/$study.jsonl.gz" --export "$out/$study"
+    )
+done
+(
+    cd "$base/84d36df"
+    source .venv-rl/bin/activate
+    for split in challenge dev test train; do
+        study=release
+        if [[ "$split" == challenge ]]; then study=challenge; fi
+        python -m benchmarks.direct_pi run --model "$model" --split "$split" \
+            --jobs 2 --out "$out/direct-$split"
+        python -m benchmarks.direct_pi check "$out/direct-$split/episodes.jsonl.gz" \
+            --replay --against "$out/$study.jsonl.gz" --arm after
+        python -m benchmarks.direct_pi check "$out/direct-$split/episodes.jsonl.gz" \
+            --against "$out/$study.jsonl.gz" --arm before
+    done
+)
+```
+
+Compare all three on the intersection of task IDs in each split. The
+single-answer driver checks the model reported by Pi during generation.
+The offline check reconstructs every request including the model flag and
+rejects a paired archive for a different model. Keep the two interactive
+sessions even if one loses. Only a qualifying infrastructure failure
+allows the paired runner to replace a pair. Single answers get no retry.
+If Pi returns multiple assistant messages for one invocation, the driver
+cannot recover the first answer from the final text alone. Count those
+sessions in `multiple_replies`, charge all reported tokens and submit
+nothing to the grader. A missing or inconsistent usage record still
+stops the audit.
 
 #### Trying a single program first
 

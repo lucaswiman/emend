@@ -63,11 +63,12 @@ def validate(task, row, model=DEFAULT_MODEL):
     if row["id"] != task.id or row["request"] != digest(cmd):
         raise ValueError("Wrong task or request")
     status = row["status"]
-    if status not in ("ok", "error", "output_limit", "timeout") or row["turns"] not in (0, 1):
-        raise ValueError("Expected at most one reply")
-    if status == "ok" and (row["turns"] != 1 or not row["session"] or row["output"] > LONG["max_output"]):
+    turns = row["turns"]
+    if status not in ("ok", "error", "output_limit", "timeout") or type(turns) is not int or turns < 0:
+        raise ValueError("Invalid Pi status or turn count")
+    if status == "ok" and (not turns or not row["session"] or row["output"] > LONG["max_output"]):
         raise ValueError("Missing session, missing reply or output over budget")
-    if row["turns"]:
+    if turns:
         validate_meter(row, "low")
     elif row["total_tokens"]:
         raise ValueError("Usage without a turn")
@@ -75,7 +76,11 @@ def validate(task, row, model=DEFAULT_MODEL):
     if answer is not None:
         if status != "ok" or not valid_reply(policy.request(), answer):
             raise ValueError("Unexpected answer")
-        return policy.action(answer)
+        # Pi sometimes emits multiple assistant messages for one invocation.
+        # Its final text cannot establish what the first response contained.
+        # Keep the full usage and grade an empty submission in that case.
+        if turns == 1:
+            return policy.action(answer)
     return None
 
 
@@ -172,7 +177,9 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
             for _ in pool.map(replay, (r["trace"] for r in rows)):
                 pass
     result = dict(statuses=Counter(r["status"] for r in rows),
-                  invalid=sum(r["status"] == "ok" and r["answer"] is None for r in rows), groups={})
+                  multiple_replies=sum(r["turns"] > 1 for r in rows),
+                  invalid=sum(r["status"] == "ok" and r["turns"] == 1 and r["answer"] is None for r in rows),
+                  groups={})
     for key, pairs in groups.items():
         stats = dict(tasks=len(pairs), solved=sum(p["before"]["verified"] for p in pairs),
                      tokens=sum(p["before"]["total_tokens"] for p in pairs))
