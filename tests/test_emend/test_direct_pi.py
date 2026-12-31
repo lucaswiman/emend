@@ -1,0 +1,107 @@
+"""No tools during sampling. Only a finished answer may reach the grading adapter."""
+import json
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def repo(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+
+
+def test_direct_luna_schedule_matches_the_local_model():
+    from benchmarks import direct_pi
+    from benchmarks.agent.curriculum import digest
+
+    for split, size in (("dev", 17), ("test", 194), ("challenge", 73), ("train", 56)):
+        tasks = direct_pi.tasks(split)
+        assert len({t.id for t in tasks}) == len(tasks) == size
+    assert digest(sorted(t.id for t in tasks)) == "8b5cf27af640f57b46c36e98df634ec1763b8dbf95dd133f24b1c9962e72f853"
+
+
+@pytest.mark.parametrize("language", ["lean", "python", "rust", "typescript"])
+def test_one_pi_answer_no_tool_context_or_extensions_added(language, monkeypatch):
+    from benchmarks import direct_pi
+    from benchmarks.agent.run import task_prompt
+
+    task = next(t for t in direct_pi.tasks("dev") if t.language == language)
+    field = "proof" if language == "lean" else "source"
+    reply = json.dumps({field: "by trivial" if field == "proof" else "pass\n"})
+    calls = []
+    result = dict(status="ok", model=direct_pi.DEFAULT_MODEL, session="example", calls=[], text=reply,
+                  input=20, cache_read=3, cache_write=0, output=9, reasoning=6, total_tokens=32,
+                  turns=1, reported_turns=1, provider_levels={"low": 1}, seconds=2.5,
+                  private="do not export")
+
+    def sample(cmd, **limits):
+        calls.append(cmd)
+        assert cmd[:2] == ["pi-sandbox", "--"]
+        assert "--no-tools" in cmd and "--tools" not in cmd and "--mcp" not in cmd
+        assert "--no-context-files" in cmd and "--no-session" in cmd
+        assert cmd[-1] == task_prompt(task, "raw")
+        assert limits["max_output"] == 12000
+        return result
+
+    monkeypatch.setattr(direct_pi, "run_agent", sample)
+    row = direct_pi.ask(task)
+    assert len(calls) == 1
+    assert row["answer"] == json.loads(reply)
+    assert "private" not in row and row["session"] != result["session"]
+    direct_pi.validate(task, row)
+    for change in (dict(turns=2), dict(total_tokens=31), dict(request="bad"), dict(session=None),
+                   dict(status="timeout"), dict(answer={"other": "x"})):
+        with pytest.raises(ValueError):
+            direct_pi.validate(task, dict(row, **change))
+    result.update(text="invalid JSON")
+    assert direct_pi.ask(task)["answer"] is None and len(calls) == 2
+    result.update(text=reply, status="output_limit")
+    assert direct_pi.ask(task)["answer"] is None and len(calls) == 3
+    result.update(status="ok", calls=[{"tool": "read"}])
+    with pytest.raises(ValueError, match="tool"):
+        direct_pi.ask(task)
+
+
+def test_no_redraw_after_grader_interruption(tmp_path, monkeypatch):
+    from benchmarks import direct_pi
+
+    task = direct_pi.tasks("dev")[0]
+    sampled = []
+    monkeypatch.setattr(direct_pi, "ask", lambda t: sampled.append(t.id) or {"id": t.id})
+    monkeypatch.setattr(direct_pi, "validate", lambda *_: None)
+    monkeypatch.setattr(direct_pi, "grade", lambda *_: pytest.fail("interruption"))
+    with pytest.raises(pytest.fail.Exception):
+        direct_pi.trial(tmp_path, 0, task)
+    monkeypatch.setattr(direct_pi, "grade", lambda *_: {"ok": True})
+    assert direct_pi.trial(tmp_path, 0, task)["trace"] == {"ok": True}
+    assert sampled == [task.id]
+
+
+def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypatch):
+    from benchmarks import direct_pi
+    from benchmarks.agent.curriculum import digest, release
+    from benchmarks.agent.rl import FORMAT
+
+    task = next(t for t in direct_pi.tasks("dev") if t.language == "python")
+    monkeypatch.setattr(direct_pi, "tasks", lambda split: [task])
+    action = {"name": "write", "arguments": {"source": "pass"}}
+    trace = dict(info={"id": task.id}, format=FORMAT, runtime={"implementation": "abc"},
+                 config=direct_pi.config(task), release=release("dev"),
+                 steps=[dict(action=action, terminated=False, truncated=False, reward=0),
+                        dict(action={"name": "finish"}, terminated=True, truncated=False, reward=0)])
+    row = dict(id=task.id, request=digest(direct_pi.request(task)[1]), status="ok",
+               session="id", answer=action["arguments"], input=2, output=3, reasoning=2, cache_read=0, cache_write=0,
+               total_tokens=5, reported_turns=1, turns=1, provider_levels={"low": 1}, trace=trace)
+    header = dict(split="dev", seed=direct_pi.SEEDS["dev"], model=direct_pi.DEFAULT_MODEL, thinking="low",
+                  budget=direct_pi.LONG, release=trace["release"], implementation="abc")
+
+    def audit(**changes):
+        rows = [dict(row, trace=dict(trace, **changes))]
+        return direct_pi.audit(dict(header, records_hash=digest(rows)), rows)
+
+    assert audit()["groups"]["all"] == dict(tasks=1, solved=0, tokens=5)
+    for change in (dict(format="bad"), dict(steps=[dict(trace["steps"][0], terminated=True, reward=1)]),
+                   dict(steps=[dict(trace["steps"][0], reward=1), trace["steps"][1]]),
+                   dict(runtime={"implementation": "different"})):
+        with pytest.raises(ValueError):
+            audit(**change)

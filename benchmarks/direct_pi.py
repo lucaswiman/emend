@@ -1,0 +1,225 @@
+"""A single no-tools Luna reply on the same problems as the local-policy comparison."""
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from emend.pi import DEFAULT_MODEL, agent_args, run_agent
+from benchmarks.agent.curriculum import digest, release
+from benchmarks.agent.isolate import _implementation
+from benchmarks.agent.public_data import canonical
+from benchmarks.agent.rl import EmendEnv, FORMAT, replay
+from benchmarks.agent.run import LONG, task_prompt
+from benchmarks.compare_mcp import launcher, validate_meter
+from benchmarks.compare_results import METRICS, intervals, load
+from benchmarks.local_mcp import Policy, publish, schedule, subset, valid_reply
+
+SEEDS = dict(dev=413321, test=437197, challenge=437453, train=420283)
+
+
+def tasks(split):
+    seed = SEEDS[split]
+    by_id = {t.id: t for t in subset(dict(split=split, seed=seed, per_suite=4 if split == "train" else None))}
+    return [by_id[r["id"]] for r in schedule(by_id.values(), seed)]
+
+
+def request(task):
+    # Use the exact direct-answer messages. Pi has no server-side JSON grammar.
+    initial = dict(prompt=task_prompt(task, "raw"), remaining={"proofs": 1} if task.language == "lean" else {})
+    policy = Policy(initial, "direct", DEFAULT_MODEL, SEEDS[task.split])
+    flags = agent_args(DEFAULT_MODEL, "low", *(m["content"] for m in policy.messages))
+    i = flags.index("--tools")
+    flags[i:i + 2] = ["--no-tools"]
+    return policy, ["pi-sandbox", "--", *flags]
+
+
+def ask(task):
+    policy, cmd = request(task)
+    result = run_agent(cmd, timeout=LONG["timeout"], max_output=LONG["max_output"])
+    if result["calls"] or result.get("model", DEFAULT_MODEL) != DEFAULT_MODEL:
+        raise ValueError("Unexpected tool call or model")
+    answer = None
+    if result["status"] == "ok":
+        try:
+            data = json.loads(result["text"])
+            if valid_reply(policy.request(), data):
+                canonical(data).encode()
+                answer = data
+        except (ValueError, RecursionError):
+            pass
+    usage = {k: result[k] for k in METRICS if k != "verified"}
+    return dict(id=task.id, request=digest(cmd), answer=answer,
+                session=digest(result["session"]) if result["session"] else None, **usage)
+
+
+def validate(task, row):
+    policy, cmd = request(task)
+    if row["id"] != task.id or row["request"] != digest(cmd):
+        raise ValueError("Wrong task or request")
+    status = row["status"]
+    if status not in ("ok", "error", "output_limit", "timeout") or row["turns"] not in (0, 1):
+        raise ValueError("Expected at most one reply")
+    if status == "ok" and (row["turns"] != 1 or not row["session"] or row["output"] > LONG["max_output"]):
+        raise ValueError("Missing session, missing reply or output over budget")
+    if row["turns"]:
+        validate_meter(row, "low")
+    elif row["total_tokens"]:
+        raise ValueError("Usage without a turn")
+    answer = row["answer"]
+    if answer is not None:
+        if status != "ok" or not valid_reply(policy.request(), answer):
+            raise ValueError("Unexpected answer")
+        return policy.action(answer)
+    return None
+
+
+def config(task):
+    return dict(split=task.split, language=task.language, suite=task.suite, arm="raw", seed=SEEDS[task.split],
+                level=None, max_calls=LONG["max_calls"], attempts=LONG["attempts"])
+
+
+def grade(task, action):
+    # The model process has already exited. No feedback can reach it.
+    with EmendEnv(**config(task)) as env:
+        env.reset(options={"id": task.id})
+        if action is None or not env.step(action)[2]:
+            env.step({"name": "finish"})
+        return env.trace()
+
+
+def trial(folder, index, task):
+    path = folder / str(index)
+    answer = path / "answer.json"
+    if not answer.exists():
+        path.mkdir()  # An interrupted request with no saved answer cannot be silently repeated.
+        publish(answer, canonical(ask(task)).encode())
+    row = json.loads(answer.read_bytes())
+    action = validate(task, row)
+    trace = path / "trace.json"
+    if not trace.exists():
+        publish(trace, canonical(grade(task, action)).encode())
+    row["trace"] = json.loads(trace.read_bytes())
+    return row
+
+
+def audit(header, rows, *, jobs=0, against=None, arm="after"):
+    split = header["split"]
+    if header["release"] != release(split) or header["budget"] != LONG or header["seed"] != SEEDS[split]:
+        raise ValueError("Wrong release, budget or seed")
+    if header["model"] != DEFAULT_MODEL or header["thinking"] != "low" or header["records_hash"] != digest(rows):
+        raise ValueError("Changed archive or model")
+    sessions, partners, runtimes = set(), {}, {}
+    if against:
+        other, _, pairs, excluded = load(against)
+        if (split not in other["splits"] or
+                any(other[k] != header[k] for k in ("model", "thinking", "budget", "launcher"))):
+            raise ValueError("Incompatible comparison")
+        partners = {p["id"]: p[arm] for p in pairs}
+        sessions.update(p[a]["session"] for p in pairs + excluded for a in ("before", "after"))
+    groups = defaultdict(list)
+    families = {}
+    for task, row in zip(tasks(split), rows, strict=True):
+        action = validate(task, row)
+        if row["session"]:
+            if row["session"] in sessions:
+                raise ValueError("Repeated Pi session")
+            sessions.add(row["session"])
+        trace = row["trace"]
+        steps = trace["steps"]
+        key = task.language, task.mathlib_only
+        if (trace["format"] != FORMAT or trace["info"]["id"] != task.id or trace["config"] != config(task)
+                or trace["release"] != header["release"] or not steps
+                or trace["runtime"]["implementation"] != header["implementation"]
+                or trace["runtime"] != runtimes.setdefault(key, trace["runtime"])):
+            raise ValueError("Different task or grading environment")
+        actions = [action] if action else []
+        reward = steps[-1]["reward"]
+        if task.language != "lean" or not reward:
+            actions.append({"name": "finish"})
+        if ([s["action"] for s in steps] != actions or not steps[-1]["terminated"] or steps[-1]["truncated"]
+                or any(s["terminated"] or s["truncated"] or s["reward"] for s in steps[:-1])
+                or reward not in (0, 1) or (not action and reward)):
+            raise ValueError("Unexpected submission or grade")
+        pair = dict(id=task.id, before=dict(verified=bool(reward), total_tokens=row["total_tokens"]))
+        if against:
+            pair["after"] = partners[task.id]
+        families[task.id] = (task.suite, task.family)
+        group = "programs"
+        if task.language == "lean":
+            group = "mathlib" if task.mathlib_only else "lean-project"
+        for key in ("all", task.language, task.suite, group):
+            groups[key].append(pair)
+    if jobs:
+        with ThreadPoolExecutor(jobs) as pool:
+            for _ in pool.map(replay, (r["trace"] for r in rows)):
+                pass
+    result = dict(statuses=Counter(r["status"] for r in rows),
+                  invalid=sum(r["status"] == "ok" and r["answer"] is None for r in rows), groups={})
+    for key, pairs in groups.items():
+        stats = dict(tasks=len(pairs), solved=sum(p["before"]["verified"] for p in pairs),
+                     tokens=sum(p["before"]["total_tokens"] for p in pairs))
+        if against:
+            common = sum(p["before"]["verified"] and p["after"]["verified"] for p in pairs)
+            solved = sum(p["after"]["verified"] for p in pairs)
+            stats.update(partner=solved, partner_tokens=sum(p["after"]["total_tokens"] for p in pairs),
+                         wins=solved - common, losses=stats["solved"] - common, ci95=intervals(pairs, families))
+        result["groups"][key] = stats
+    return result
+
+
+def run(args):
+    folder, split = args.out, args.split
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    plan = folder / "protocol.json"
+    path = folder / "episodes.jsonl.gz"
+    header = dict(split=split, seed=SEEDS[split], release=release(split), budget=LONG, model=DEFAULT_MODEL,
+                  thinking="low", implementation=_implementation(), launcher=launcher(),
+                  adapter=sha256(Path(__file__).read_bytes()).hexdigest())
+    if not plan.exists() and not any(folder.iterdir()):
+        publish(plan, canonical(header).encode())
+    if path.exists() or json.loads(plan.read_bytes()) != header:
+        raise ValueError("Complete or different study")
+
+    def one(pair):
+        i, task = pair
+        row = trial(folder, i, task)
+        print(i, task.id, row["status"], row["trace"]["steps"][-1]["reward"], flush=True)
+        return row
+
+    with ThreadPoolExecutor(args.jobs) as pool:
+        rows = list(pool.map(one, enumerate(tasks(split))))
+    header["records_hash"] = digest(rows)
+    result = audit(header, rows)
+    publish(path, gzip.compress("".join(canonical(r) + "\n" for r in [header, *rows]).encode(), mtime=0))
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True, dest="command")
+    sample = commands.add_parser("run")
+    sample.add_argument("--out", type=Path, required=True)
+    sample.add_argument("--split", choices=SEEDS, required=True)
+    sample.add_argument("--jobs", type=int, default=3)
+    check = commands.add_parser("check")
+    check.add_argument("archive", type=Path)
+    check.add_argument("--replay", action="store_true")
+    check.add_argument("--jobs", type=int, default=3)
+    check.add_argument("--against", type=Path)
+    check.add_argument("--arm", choices=("before", "after"), default="after")
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("Expected positive jobs")
+    if args.command == "run":
+        report = run(args)
+    else:
+        header, *rows = map(json.loads, gzip.decompress(args.archive.read_bytes()).splitlines())
+        report = audit(header, rows, jobs=args.jobs if args.replay else 0, against=args.against, arm=args.arm)
+    print(json.dumps(report, sort_keys=True, indent=2))
+
+
+if __name__ == "__main__":
+    main()

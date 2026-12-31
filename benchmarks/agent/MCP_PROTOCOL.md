@@ -191,6 +191,57 @@ the two fresh samples. The archive retains prefix turns, calls and usage.
 Offline replay checks the tool interactions and proofs. A fresh language
 model run is needed to observe a stop or decision to continue.
 
+### One Luna response without tools
+
+Use `benchmarks.direct_pi` for a separate no-tools control on the
+[same tasks as the local model](LOCAL.md). Freeze the prompts, splits and
+ordering before sampling. Use the 17 development tasks to check the
+adapter. Report the 194 original tests, 73 challenge tasks and the fixed
+56-task training sample separately. These are fresh Luna sessions on
+previously studied tasks. Compare the tests and training sample with
+the assisted arm of `completion-low`, and the challenge with both arms
+of `challenge-control`. Do not pick between the two challenge studies
+after seeing the no-tools results.
+
+Run Pi at low reasoning in a new sandbox with no workspace, no tools or
+session history. Give Luna the same system message and task as the
+local direct policy. Request a single JSON object containing the proof
+or complete source. Pi lacks the local server’s JSON constraint. Count
+invalid replies, timeouts, provider errors and output limits as failures.
+Do not retry. Keep the provider’s reported tokens. After the model
+process exits, submit any valid answer to a fresh basic gym environment.
+Run the same independent grader as in interactive sessions. The model
+never receives tool feedback.
+
+The seeds set membership and order, not the hosted model’s randomness.
+Match by task ID, check the same Pi binaries, model and reasoning level,
+and bootstrap whole families. The sessions were sampled at different
+times. They also differ in response format, number of turns, feedback
+and budget spent. This comparison estimates the value of the full loop.
+Use `challenge-control` to isolate the specialized tools.
+
+```bash
+for split in dev test challenge train; do
+    python -m benchmarks.direct_pi run --split "$split" --jobs 3 --out "$base/direct-$split"
+done
+python -m benchmarks.direct_pi check "$base/direct-dev/episodes.jsonl.gz" --replay
+for split in test train; do
+    python -m benchmarks.direct_pi check "$base/direct-$split/episodes.jsonl.gz" \
+        --replay --against "$d/completion-low.jsonl.gz"
+done
+for arm in before after; do
+    python -m benchmarks.direct_pi check "$base/direct-challenge/episodes.jsonl.gz" \
+        --replay --against "$d/challenge-control.jsonl.gz" --arm "$arm"
+done
+```
+
+A second invocation on the same unfinished output path reuses saved replies
+and completed grades. It refuses to redraw a request whose reply was never
+saved. A finished archive cannot be overwritten. Each archive stores a
+digest of every Pi command, anonymized session IDs, usage and RL traces.
+The offline check reconstructs the requests. Add `--replay` on the pinned
+build to verify every tool observation and reward.
+
 ### Building the challenge control
 
 The old runner predates the new split. To build the **before** side of
