@@ -75,7 +75,24 @@ Program changes run two public tests automatically. A failed check leaves the ch
 
 A proof may use local facts inside the term. Extra declarations are rejected. For a conjunction, the initial goal display can preview the two branches of `constructor`. A preview leaves the theorem untouched. After a failed proposal, `goals` requests the full available proof state, including hypotheses omitted from the shorter error response.
 
-The `raw` arm keeps the compiler, literal editing and public checks. It omits structural rewriting, repeated-call hints, goal retrieval and expanded search of imported theorem types. Both arms have the same actions on standalone input/output problems.
+### What counts as basic tools?
+
+Both interactive arms use the emend MCP. **Basic tools** (`raw`) give the
+agent a working editor or proof checker. **Assisted tools** (`emend`) add
+task-specific help. In the separate one-answer control (`direct`) the
+model sees the starter, replies once and gets no tools or feedback.
+
+| Task | Basic tools | What assistance adds |
+|---|---|---|
+| Python, Rust or TypeScript file edit | `read`, literal `edit`, `write`, `undo` and two public checks on changes | Structural `rewrite` and hints about repeated calls |
+| Standard input and output | `write` and two public checks on changes | Nothing. The arms have the same interface. |
+| Lean with project imports | `prove` with compiler feedback and `lookup` over the supplied catalog | `goals` with proof state and candidate premises |
+| Lean with Mathlib only | `prove`, catalog `lookup` and `signatures` for exact names | `goals` and an expanded `lookup` that also searches imports |
+
+Both RL arms include `finish` and use the same independent grader. In Pi,
+ending the conversation serves as `finish`. A verified proof ends either
+kind of episode immediately. See the [paired traces](examples/) for the
+initial prompts, tool schemas and observations.
 
 ## Curriculum
 

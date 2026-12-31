@@ -1,6 +1,6 @@
 # Luna and the emend MCP
 
-See the [comparison protocol](MCP_PROTOCOL.md) for the frozen revisions, reasoning levels, sampling, budgets, checks and commands. The [original gym study](RESULTS.md) covers the individual topology curricula and deterministic controls.
+See the [tool sets by task](README.md#what-counts-as-basic-tools) and the [comparison protocol](MCP_PROTOCOL.md) for frozen revisions, reasoning levels, sampling, budgets, checks and commands. The [original gym study](RESULTS.md) covers the individual topology curricula and deterministic controls.
 
 ## Choosing a configuration
 

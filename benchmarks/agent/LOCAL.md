@@ -11,8 +11,8 @@ Neither Pi nor a hosted model is involved.
 | Arm | Information and actions |
 |---|---|
 | `direct` | Task and starter, one JSON answer containing just the file or proof. No tool list or feedback. |
-| `raw` | The basic gym tools and feedback. Literal file editing or proof submission and basic name search. |
-| `emend` | The focused MCP. Adds structural rewrites and summaries of repeated calls, or goal-based retrieval and expanded lookup. |
+| `raw` | The [basic emend MCP tools](README.md#what-counts-as-basic-tools). Literal file editing and public checks, or proof submission, compiler feedback and catalog lookup. |
+| `emend` | The same MCP with structural rewrites and summaries of repeated calls, or goal-based retrieval and expanded lookup where available. |
 
 Every arm uses a fresh environment and the same independent grader. For
 `direct` the controller submits the answer through the basic environment
