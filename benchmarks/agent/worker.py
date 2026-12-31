@@ -11,7 +11,10 @@ def check_proof(proof):
     source = Path("Task.lean").read_text()
     if not source.endswith("by sorry\n"):
         raise ValueError("Corrupt fixture")
-    code = source.removesuffix("by sorry\n") + proof + "\n#print axioms trial\n"
+    # An open namespace can make Classical.choice and an unrelated axiom
+    # both print as "choice". Qualify names only after elaborating the proof.
+    audit_command = "\nset_option pp.fullNames true\n#print axioms trial\n"
+    code = source.removesuffix("by sorry\n") + proof + audit_command
     proc = subprocess.run(["lean", "--stdin", "--json"], input=code,
                           capture_output=True, timeout=55, text=True)
     diagnostics = [json.loads(s) for s in proc.stdout.split("\n") if s]

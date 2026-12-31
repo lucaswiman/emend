@@ -11,6 +11,22 @@ def repo(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
 
 
+@pytest.mark.parametrize("namespace,statement,proof,expected", [
+    ("open Classical", "(p : Prop) : p ∨ ¬ p", "by exact em p", "Classical.choice"),
+    ("axiom Extra.choice : False\nopen Extra", ": False", "by exact choice", "Extra.choice"),
+])
+def test_plain_lean_grader_uses_qualified_axioms(
+    lean, tmp_path, monkeypatch, namespace, statement, proof, expected
+):
+    from benchmarks.agent.worker import check_proof
+
+    monkeypatch.chdir(tmp_path)
+    Path("Task.lean").write_text(f"import Init\n{namespace}\ntheorem trial {statement} := by sorry\n")
+    result = check_proof(proof)
+    assert expected in result["axioms"]
+    assert result["verified"] is (expected == "Classical.choice")
+
+
 def test_goal_path_and_duplicate_namespaces():
     def premise(name, head, needs):
         return dict(name=name, head=head, type="public type", needs=needs)
