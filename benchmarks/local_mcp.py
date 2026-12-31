@@ -235,9 +235,11 @@ def decode(data, model):
     if choice["finish_reason"] != "stop":
         raise ValueError("Unexpected server stop")
     try:
-        reply = json.loads(choice["message"]["content"])
+        content = choice["message"]["content"]
+        reply = json.loads(content) if isinstance(content, str) else None
         canonical(reply).encode("utf-8")
-    except (json.JSONDecodeError, UnicodeEncodeError):
+    except (ValueError, RecursionError):
+        # JSON decoding also rejects oversized integers and nested containers.
         reply = None
     return reply, prompt, generated
 
@@ -357,6 +359,19 @@ def check(header, arm, name, trial):
     end = (status != "truncated", status == "truncated")
     if (final["terminated"], final["truncated"]) != end or final["reward"] not in (0, 1):
         raise ValueError("Unexpected rollout termination")
+    # A file write alone never ends an episode. Only a verified Lean proof
+    # can terminate before finish, even for the one-turn direct policy.
+    lean = trace["config"]["language"] == "lean"
+    tool = final["action"]["name"]
+    accepted = (lean and tool == "prove" and not final["observation"]["error"]
+                and final["observation"]["result"] == "VERIFIED")
+    if (final["terminated"] != (accepted or tool == "finish")
+            or lean and bool(final["reward"]) != accepted):
+        raise ValueError("Missing grade or inconsistent proof verdict")
+    if final["truncated"] and len(steps) != LONG["max_calls"]:
+        proofs = sum(s["action"]["name"] == "prove" and not s["observation"]["error"] for s in steps)
+        if not lean or proofs != LONG["attempts"]:
+            raise ValueError("Truncated before either gym limit")
     policy = _policy(header, trace["initial"], arm, name)
     total = 0
     for i, turn in enumerate(turns):

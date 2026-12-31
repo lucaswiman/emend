@@ -93,6 +93,35 @@ def test_local_reply_requires_unshared_context_and_consistent_usage():
     length = deepcopy(data)
     length["choices"][0].update(finish_reason="length", message={"content": "{"})
     assert decode(length, "tiny") == (None, 14, 8)
+    # Malformed model content must still be billed and never cause a redraw.
+    for content in (None, "[", '{"offset":' + "9" * 10000 + "}"):
+        data["choices"][0]["message"]["content"] = content
+        assert decode(data, "tiny") == (None, 14, 8)
+
+
+def test_local_archive_rejects_ungraded_writes_and_spurious_verified_proofs():
+    from benchmarks import local_mcp as local
+
+    for language in ("python", "lean"):
+        trace = example(language, "raw")
+        if language == "python":
+            trace["steps"] = trace["steps"][-2:]
+        name = trace["info"]["id"]
+        header = dict(seed=23, model="tiny", split="train", release=trace["release"])
+        policy = local._policy(header, trace["initial"], "direct", name)
+        turn = dict(prompt=17, generated=10, request=local.digest(policy.request()))
+        trial = dict(status="ok", turns=[turn], trace=trace)
+        assert local.check(header, "direct", name, trial)["verified"]
+        if language == "python":
+            trace["steps"].pop()
+            trace["steps"][0].update(terminated=True, reward=1)
+        else:
+            trace["steps"][0]["observation"]["result"] = "Rejected."
+        with pytest.raises(ValueError):
+            local.check(header, "direct", name, trial)
+        trace["steps"][0].update(terminated=False, truncated=True, reward=0)
+        with pytest.raises(ValueError):
+            local.check(header, "direct", name, dict(trial, status="truncated"))
 
 
 @pytest.mark.parametrize("outcome", ["reject", "late", "invalid", "budget"])
