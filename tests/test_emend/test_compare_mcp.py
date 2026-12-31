@@ -559,11 +559,57 @@ def test_client_preflight_never_skips_later_feedback_or_grading(monkeypatch):
     monkeypatch.setattr(replay_mcp, "EmendEnv", Env)
     with pytest.raises(ValueError, match="call 1"):
         replay_mcp.play(task, row, 1, budget, {})
-    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == (1, 0, False)
+    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == replay_mcp.Replay(preflight=1)
     with pytest.raises(ValueError, match="submission"):
         replay_mcp.play(task, dict(row, submission="y"), 1, budget, {}, pi_client=True)
     later["feedback"] = digest("Different")
     with pytest.raises(ValueError, match="call 2"):
+        replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
+
+
+@pytest.mark.parametrize("status", ["call_limit", "output_limit", "timeout"])
+def test_pi_program_limit_retains_zero_credit_and_checks_the_actual_file(monkeypatch, status):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from benchmarks import replay_mcp
+    from benchmarks.agent.curriculum import digest
+
+    task = SimpleNamespace(language="rust", id="i", suite="s", split="test", files={}, tests='{"file":"a.rs"}')
+    budget = dict(max_calls=1 if status == "call_limit" else 40, attempts=16)
+    event = dict(name="write", arguments={"source": "x"}, error=False, feedback=digest("OK"))
+    row = dict(actions=[event], verified=False, submission="x", status=status)
+    factory = MagicMock()
+    env = factory.return_value.__enter__.return_value
+    env._record = {"runtime": {}}
+    env.reset.return_value = (dict(tools=[]), {})
+    env.trace.return_value = dict(submission=digest([{"a.rs": "x"}, None]))
+    result = {"result": "OK", "error": False}
+
+    def step(action):
+        if action["name"] == "finish":
+            return {}, 1, True, False, {}
+        cut = budget["max_calls"] == 1
+        return result, float(cut), False, cut, {}
+
+    env.step.side_effect = step
+    monkeypatch.setattr(replay_mcp, "EmendEnv", factory)
+    with pytest.raises(ValueError, match="reward"):
+        replay_mcp.play(task, row, 1, budget, {})
+    replay = replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
+    assert replay.budget_pass and not row["verified"]
+    for changes in (dict(status="ok"), dict(status="other"), dict(verified=True), dict(submission="different")):
+        with pytest.raises(ValueError):
+            replay_mcp.play(task, dict(row, **changes), 1, budget, {}, pi_client=True)
+    # Ordinary failures still reproduce exactly, even at a limit.
+    env.step.side_effect = lambda action: (result, 0, action["name"] == "finish", status == "call_limit", {})
+    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == replay_mcp.Replay()
+    env.step.side_effect = step
+    if status == "call_limit":
+        budget["max_calls"] = 40
+        with pytest.raises(ValueError):
+            replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
+    event["feedback"] = digest("different")
+    with pytest.raises(ValueError, match="call 1"):
         replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
 
 
@@ -590,8 +636,11 @@ def test_interrupted_proposal_is_never_dispatched_and_only_the_prefix_is_checked
     monkeypatch.setattr(replay_mcp, "EmendEnv", factory)
     with pytest.raises(ValueError, match="interruption"):
         replay_mcp.play(task, row, 1, budget, {})
-    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == (0, 0, True)
+    assert replay_mcp.play(task, row, 1, budget, {}, pi_client=True) == replay_mcp.Replay(interrupted=True)
     assert [c.args[0]["name"] for c in env.step.call_args_list] == ["goals", "finish"]
+    env.step.side_effect = [({"result": "Goal", "error": False}, 0, False, False, {}), ({}, 1, True, False, {})]
+    with pytest.raises(ValueError, match="reward"):
+        replay_mcp.play(task, dict(row, actions=actions[:1], status="timeout"), 1, budget, {}, pi_client=True)
     actions[-1]["arguments"] = {}
     with pytest.raises(ValueError, match="interruption"):
         replay_mcp.play(task, row, 1, budget, {}, pi_client=True)
@@ -784,7 +833,8 @@ def test_pi_can_receive_a_refusal_after_the_last_gym_attempt_but_no_extra_grade(
     with pytest.raises(ValueError, match="after termination"):
         replay_mcp.play(task, row, 3, budget, {})
     env.step.reset_mock()
-    assert replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw") == (0, 1, False)
+    replay = replay_mcp.play(task, row, 3, budget, {}, pi_client=True, environment="raw")
+    assert replay == replay_mcp.Replay(extra=1)
     env.step.assert_called_once()
     assert calls == [("prove", {"proof": "by skip"})] * 2
     actions[1] = event("VERIFIED")
@@ -811,7 +861,7 @@ def test_cross_build_replay_pins_the_compared_build_and_keeps_every_other_runtim
 
     def play(task, row, seed, budget, runtime, **kwargs):
         checked.append(runtime)
-        return 0, 0, False
+        return replay_mcp.Replay()
 
     monkeypatch.setattr(replay_mcp, "play", play)
     monkeypatch.setattr(sys, "argv", args)

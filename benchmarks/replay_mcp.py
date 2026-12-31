@@ -1,6 +1,7 @@
 """Replay compact action archives against a pinned checkout, without model calls."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import gzip
 import json
 import os
@@ -67,6 +68,14 @@ def verify_pi_session(task, environment, budget, events, end, schemas):
         return preflight
 
 
+@dataclass(frozen=True)
+class Replay:
+    preflight: int = 0
+    extra: int = 0
+    interrupted: bool = False
+    budget_pass: bool = False
+
+
 def play(task, row, seed, budget, runtime, *, pi_client=False, environment="emend"):
     """No model calls. Pi's final text is the RL finish action."""
     done = cut = False
@@ -103,9 +112,21 @@ def play(task, row, seed, budget, runtime, *, pi_client=False, environment="emen
         if task.language != "lean":
             files[json.loads(task.tests)["file"]] = proof
             proof = None
-        if env.trace()["submission"] != digest([files, proof]) or reward != float(row["verified"]):
-            raise ValueError("different final submission or reward")
-    return preflight, extra, interrupted
+        if env.trace()["submission"] != digest([files, proof]):
+            raise ValueError("different final submission")
+        # Pi assigns zero to unfinished programming sessions. The gym still
+        # grades the last file. Account for this discrepancy without crediting it.
+        status = row.get("status")
+        limited = task.language != "lean" and status in {"call_limit", "output_limit", "timeout"}
+        if limited:
+            if row["verified"] is not False or interrupted or done:
+                raise ValueError("invalid budget-limited program")
+            if status == "call_limit" and (not cut or len(events) != budget["max_calls"]):
+                raise ValueError("call limit without the last permitted call")
+        budget_pass = pi_client and limited and reward == 1
+        if not budget_pass and reward != float(row["verified"]):
+            raise ValueError("different final reward")
+    return Replay(preflight, extra, interrupted, budget_pass)
 
 
 def main():
@@ -115,7 +136,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--task", action="append", help="Only these task IDs")
     parser.add_argument("--pi-client", action="store_true",
-                        help="Audit Pi field errors, post-terminal replies and interrupted prefixes separately")
+                        help="Audit Pi field errors, late replies, interruptions and budget scoring separately")
     parser.add_argument("--checkout", type=Path, help="Checkout with the matching native extension in src/emend")
     parser.add_argument("--compare-build", metavar="SHA256",
                         help="Compare behavior on this other pinned implementation. Keep all other checks.")
@@ -168,18 +189,21 @@ def main():
             print(task.id, exc, flush=True)
             return None
 
-    exact = client = errors = extra = interrupted = 0
+    exact = client = errors = extra = interrupted = budget_passes = 0
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for n, result in enumerate(pool.map(audit, active), 1):
-            if result == (0, 0, False):
+            if result == Replay():
                 exact += 1
-            elif result is not None and result[2]:
+            elif result is not None and result.interrupted:
                 interrupted += 1
                 print(active[n-1]["id"], "review unavailable before dispatch, checked preceding calls and grade")
+            elif result is not None and result.budget_pass:
+                budget_passes += 1
+                print(active[n-1]["id"], active[n-1][args.arm]["status"], "passing final file, zero Pi credit")
             elif result is not None:
                 client += 1
-                errors += result[0]
-                extra += result[1]
+                errors += result.preflight
+                extra += result.extra
             if n % 50 == 0:
                 print(f"{args.arm}: checked {n}/{len(active)}", flush=True)
     print(f"{args.arm}: {exact}/{len(active)} {label}")
@@ -188,7 +212,9 @@ def main():
               f"and {extra} post-terminal MCP replies")
     if interrupted:
         print(f"{interrupted} interrupted episodes checked only through the last dispatched action")
-    return int(exact + client + interrupted != len(active))
+    if budget_passes:
+        print(f"Excluded {budget_passes} passing file(s) at Pi budget limits from exact replays")
+    return int(exact + client + interrupted + budget_passes != len(active))
 
 
 if __name__ == "__main__":
