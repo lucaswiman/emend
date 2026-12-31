@@ -62,19 +62,37 @@ def test_one_pi_answer_no_tool_context_or_extensions_added(language, monkeypatch
         direct_pi.ask(task)
 
 
+def test_direct_model_is_bound_to_request_and_provider(monkeypatch):
+    from benchmarks import direct_pi
+
+    task = direct_pi.tasks("dev")[0]
+    model = "gpt-6.1-terra"
+    _, flags = direct_pi.request(task, model)
+    assert flags[flags.index("--model") + 1] == model
+    assert "--no-tools" in flags
+    assert flags[-1] == direct_pi.request(task)[1][-1]
+    result = dict(calls=[], turns=1, model="gpt-6.1-sol", status="ok")
+    monkeypatch.setattr(direct_pi, "run_agent", lambda *a, **kw: result)
+    with pytest.raises(ValueError, match="model"):
+        direct_pi.ask(task, model)
+    del result["model"]
+    with pytest.raises(ValueError, match="model"):
+        direct_pi.ask(task, model)
+
+
 def test_no_redraw_after_grader_interruption(tmp_path, monkeypatch):
     from benchmarks import direct_pi
 
     task = direct_pi.tasks("dev")[0]
     sampled = []
-    monkeypatch.setattr(direct_pi, "ask", lambda t: sampled.append(t.id) or {"id": t.id})
+    monkeypatch.setattr(direct_pi, "ask", lambda t, model: sampled.append((t.id, model)) or {"id": t.id})
     monkeypatch.setattr(direct_pi, "validate", lambda *_: None)
     monkeypatch.setattr(direct_pi, "grade", lambda *_: pytest.fail("interruption"))
     with pytest.raises(pytest.fail.Exception):
-        direct_pi.trial(tmp_path, 0, task)
+        direct_pi.trial(tmp_path, 0, task, "other")
     monkeypatch.setattr(direct_pi, "grade", lambda *_: {"ok": True})
-    assert direct_pi.trial(tmp_path, 0, task)["trace"] == {"ok": True}
-    assert sampled == [task.id]
+    assert direct_pi.trial(tmp_path, 0, task, "other")["trace"] == {"ok": True}
+    assert sampled == [(task.id, "other")]
 
 
 def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypatch):
@@ -99,6 +117,11 @@ def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypa
         rows = [dict(row, trace=dict(trace, **changes))]
         return direct_pi.audit(dict(header, records_hash=digest(rows)), rows)
 
+    assert audit()["groups"]["all"] == dict(tasks=1, solved=0, tokens=5)
+    header["model"] = "gpt-6.1-sol"
+    with pytest.raises(ValueError, match="request"):
+        audit()
+    row["request"] = digest(direct_pi.request(task, header["model"])[1])
     assert audit()["groups"]["all"] == dict(tasks=1, solved=0, tokens=5)
     for change in (dict(format="bad"), dict(steps=[dict(trace["steps"][0], terminated=True, reward=1)]),
                    dict(steps=[dict(trace["steps"][0], reward=1), trace["steps"][1]]),

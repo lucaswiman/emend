@@ -1,4 +1,4 @@
-"""A single no-tools Luna reply on the same problems as the local-policy comparison."""
+"""A single no-tools Pi reply on the same problems as the local-policy comparison."""
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -26,21 +26,24 @@ def tasks(split):
     return [by_id[r["id"]] for r in schedule(by_id.values(), seed)]
 
 
-def request(task):
+def request(task, model=DEFAULT_MODEL):
     # Use the exact direct-answer messages. Pi has no server-side JSON grammar.
     initial = dict(prompt=task_prompt(task, "raw"), remaining={"proofs": 1} if task.language == "lean" else {})
-    policy = Policy(initial, "direct", DEFAULT_MODEL, SEEDS[task.split])
-    flags = agent_args(DEFAULT_MODEL, "low", *(m["content"] for m in policy.messages))
+    policy = Policy(initial, "direct", model, SEEDS[task.split])
+    flags = agent_args(model, "low", *(m["content"] for m in policy.messages))
     i = flags.index("--tools")
     flags[i:i + 2] = ["--no-tools"]
     return policy, ["pi-sandbox", "--", *flags]
 
 
-def ask(task):
-    policy, cmd = request(task)
+def ask(task, model=DEFAULT_MODEL):
+    policy, cmd = request(task, model)
     result = run_agent(cmd, timeout=LONG["timeout"], max_output=LONG["max_output"])
-    if result["calls"] or result.get("model", DEFAULT_MODEL) != DEFAULT_MODEL:
-        raise ValueError("Unexpected tool call or model")
+    if result["calls"]:
+        raise ValueError("Unexpected tool call")
+    # A transport failure can end the session before any provider response.
+    if ("model" in result or result["turns"]) and result.get("model") != model:
+        raise ValueError("Unexpected or missing provider model")
     answer = None
     if result["status"] == "ok":
         try:
@@ -55,8 +58,8 @@ def ask(task):
                 session=digest(result["session"]) if result["session"] else None, **usage)
 
 
-def validate(task, row):
-    policy, cmd = request(task)
+def validate(task, row, model=DEFAULT_MODEL):
+    policy, cmd = request(task, model)
     if row["id"] != task.id or row["request"] != digest(cmd):
         raise ValueError("Wrong task or request")
     status = row["status"]
@@ -90,14 +93,14 @@ def grade(task, action):
         return env.trace()
 
 
-def trial(folder, index, task):
+def trial(folder, index, task, model=DEFAULT_MODEL):
     path = folder / str(index)
     answer = path / "answer.json"
     if not answer.exists():
         path.mkdir()  # An interrupted request with no saved answer cannot be silently repeated.
-        publish(answer, canonical(ask(task)).encode())
+        publish(answer, canonical(ask(task, model)).encode())
     row = json.loads(answer.read_bytes())
-    action = validate(task, row)
+    action = validate(task, row, model)
     trace = path / "trace.json"
     if not trace.exists():
         publish(trace, canonical(grade(task, action)).encode())
@@ -118,7 +121,9 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
     split = header["split"]
     if header["release"] != release(split) or header["budget"] != LONG or header["seed"] != SEEDS[split]:
         raise ValueError("Wrong release, budget or seed")
-    if header["model"] != DEFAULT_MODEL or header["thinking"] != "low" or header["records_hash"] != digest(rows):
+    model = header["model"]
+    if (not isinstance(model, str) or not model.strip() or header["thinking"] != "low"
+            or header["records_hash"] != digest(rows)):
         raise ValueError("Changed archive or model")
     sessions, partners, runtimes = set(), {}, {}
     if against:
@@ -131,7 +136,7 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
     groups = defaultdict(list)
     families = {}
     for task, row in zip(tasks(split), rows, strict=True):
-        action = validate(task, row)
+        action = validate(task, row, model)
         if row["session"]:
             if row["session"] in sessions:
                 raise ValueError("Repeated Pi session")
@@ -193,7 +198,7 @@ def run(args):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     plan = folder / "protocol.json"
     path = folder / "episodes.jsonl.gz"
-    header = dict(split=split, seed=SEEDS[split], release=release(split), budget=LONG, model=DEFAULT_MODEL,
+    header = dict(split=split, seed=SEEDS[split], release=release(split), budget=LONG, model=args.model,
                   thinking="low", implementation=_implementation(), launcher=launcher(),
                   adapter=sha256(Path(__file__).read_bytes()).hexdigest())
     if not plan.exists() and not any(folder.iterdir()):
@@ -203,7 +208,7 @@ def run(args):
 
     def one(pair):
         i, task = pair
-        row = trial(folder, i, task)
+        row = trial(folder, i, task, args.model)
         print(i, task.id, row["status"], row["trace"]["steps"][-1]["reward"], flush=True)
         return row
 
@@ -221,6 +226,7 @@ def main():
     sample = commands.add_parser("run")
     sample.add_argument("--out", type=Path, required=True)
     sample.add_argument("--split", choices=SEEDS, required=True)
+    sample.add_argument("--model", default=DEFAULT_MODEL, help="Exact Pi model ID, also checked during replay")
     sample.add_argument("--jobs", type=int, default=3)
     check = commands.add_parser("check")
     check.add_argument("archive", type=Path)
