@@ -93,6 +93,36 @@ was 14.76%. There were no retries. Independent grading confirmed all
 328 outcomes and 667 rejections. Replay matched 326 sessions directly
 and the remaining two with Pi argument checks.
 
+## A reminder to keep proving
+
+The [single reminder](MCP_PROTOCOL.md#one-reminder-after-a-voluntary-proof-stop)
+kept the same model, tasks, tools and cumulative budget. The extension
+could ask Luna to continue once after voluntarily stopping on a failed
+proof. In [56 pairs](MCP_PROTOCOL.md#export-and-verify-the-selected-comparisons), Luna solved
+28 → 26 with six gains and eight losses. Tokens rose from 3,707,121 to
+4,026,343. Across 33 families, the pass-rate change was −3.57 points
+(95% interval −15.09 to +11.43). Token use rose 8.61% (−8.97% to +27.93%).
+
+| Suite | Solves before → after | Observed continuations | Recovered |
+|---|---:|---:|---:|
+| Practice (24) | 18 → 15 | 4 | 0 |
+| Standalone (20) | 10 → 10 | 3 | 0 |
+| Checkpoints (12) | 0 → 1 | 7 | 0 |
+
+We can also compare each continued session with its own prefix. All
+14 continued after an open, rejected proof. They used 40 further calls,
+including 26 more proof proposals, and 384,845 extra provider tokens.
+**None of those proposals verified.** All six wins against the other
+arm came from sessions that had no observed continuation. We left the
+reminder out of the selected policy.
+
+Three interrupted pairs on two tasks were replaced. Scoring just the
+first attempts gives 28 → 25. Including superseded tokens gives a 6.54%
+increase. The independent grader confirmed all 112 outcomes and
+1,077 rejected proposals. Of the 112 sessions, 106 reproduced exactly
+in the gym. The remaining six matched when we included Pi's argument
+checks before tool dispatch.
+
 ## A single answer without tools
 
 We ran [the single-answer control](MCP_PROTOCOL.md#one-luna-response-without-tools)

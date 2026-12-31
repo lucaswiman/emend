@@ -159,6 +159,43 @@ python -m benchmarks.compare_mcp "${common[@]}" --before "$selected" --after-rem
   --seed 943127 --out "$base/reminder-low"
 ```
 
+### Export and verify the selected comparisons
+
+The published results for `completion-low` and `reminder-low` are
+aggregates. Their local archives contain model transcripts. To
+reproduce the analysis on a fresh sample, collect the runs above,
+then use the current controller from the repository root to export
+those two directories. Keep the archives outside the checkout. The
+checksums identify the original recordings. They pin replay, while
+fresh generation can vary.
+
+| Recording | SHA-256 of the gzip archive |
+|---|---|
+| `completion-low` | `2f9c7207e60e4539a38c0c2e0901f6a2d7669ff8ce8e07c315f58574a25e66d8` |
+| `reminder-low` | `da964adc8daa225377531cd326787f57fc43fb2e33083865c1277bffe1456f1b` |
+
+```bash
+umask 077
+samples="$base/paired-samples"
+mkdir "$samples"
+for study in completion-low reminder-low; do
+    file="$samples/$study.jsonl.gz"
+    python -m benchmarks.compare_results "$file" --export "$base/$study" --regrade --jobs 3
+    for arm in before after; do
+        snap=780b469
+        if [[ $study == completion-low && $arm == before ]]; then
+            snap=f410a29
+        fi
+        python -m benchmarks.replay_mcp "$file" --arm "$arm" --checkout "$base/$snap" --jobs 3 --pi-client
+    done
+done
+```
+
+The [challenge comparisons](MCP_RESULTS.md#harder-challenges) have
+published archives. To include your own fresh comparisons in the
+one-answer analysis instead, also export those directories with
+`compare_results` and set `d="$samples"` in the following commands.
+
 ### One reminder after a voluntary proof stop
 
 Six of the twelve unverified assisted sessions in `feedback-train` ended
@@ -224,6 +261,7 @@ Use `challenge-control` to isolate the specialized tools.
 
 ```bash
 d=$(realpath benchmarks/agent/results/mcp)
+samples="$base/paired-samples"
 (
 cd "$base/2f0c999"
 source .venv-rl/bin/activate
@@ -233,7 +271,7 @@ done
 python -m benchmarks.direct_pi check "$base/direct-dev/episodes.jsonl.gz" --replay
 for split in test train; do
     python -m benchmarks.direct_pi check "$base/direct-$split/episodes.jsonl.gz" \
-        --replay --against "$d/completion-low.jsonl.gz"
+        --replay --against "$samples/completion-low.jsonl.gz"
 done
 for arm in before after; do
     python -m benchmarks.direct_pi check "$base/direct-challenge/episodes.jsonl.gz" \
