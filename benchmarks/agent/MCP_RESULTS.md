@@ -1,6 +1,8 @@
-# Luna and the emend MCP
+# Coding agents and the emend MCP
 
-See the [tool sets by task](README.md#what-counts-as-basic-tools) and the [comparison protocol](MCP_PROTOCOL.md) for frozen revisions, reasoning levels, sampling, budgets, checks and commands. The [original gym study](RESULTS.md) covers the individual topology curricula and deterministic controls.
+See the [tool sets by task](README.md#which-tools-can-the-model-use) and the [comparison protocol](MCP_PROTOCOL.md) for frozen revisions, reasoning levels, sampling, budgets, checks and commands. The [original gym study](RESULTS.md) covers the individual topology curricula and deterministic controls.
+
+Both interactive conditions use emend. The archives call the editor or proof checker `raw` and the version with `rewrite` or `goals` and expanded feedback `emend`. Only the single answer has no tools. The results below are for GPT-6 Luna except in the [comparison across models](#repeating-the-main-comparisons-with-terra-and-sol).
 
 ## Choosing a configuration
 
@@ -12,12 +14,12 @@ Start with [`emend-pi --thinking low`](README.md#one-agent-with-pi). For an RL e
 
 For a new project, check the [results by language](#results-by-language). For experiments on hard mathematics, report the [original Topology by Example tests](#low-reasoning) separately. Constructed routes and transfers account for 86% of the token saving in the low specialized-tools comparison. A deterministic planner can already solve all the test routes and transfers.
 
-The most recent [full comparison](#completion-on-the-original-curriculum)
+The most recent Luna [full comparison](#completion-on-the-original-curriculum)
 used specialized tools in both arms. The revised file instructions helped
 on editing tasks. We saw fewer Lean successes in that sample. For a
 comparison that changes only the tools, see the
-[73 harder tasks](#same-model-and-prompt-with-basic-or-specialized-tools).
-On the 36 programs specialized assistance raised the count from 17 to 33,
+[73 harder tasks](#adding-rewrite-or-goals-with-the-same-model-and-prompt).
+On the 36 programs adding `rewrite` raised the count from 17 to 33,
 with a 5.04% token saving. On the 37 proofs both policies solved six.
 
 ### Where the gains came from
@@ -26,7 +28,7 @@ The earlier [low-reasoning control](results/mcp/release-control.jsonl.gz)
 used one revision and system prompt on both sides. The effect differed
 sharply by which lemmas the worker could access.
 
-| Task group | Verified with raw → assisted tools | Total tokens saved | Tokens per verified task |
+| Task group | Verified with `raw` → `emend` | Total tokens saved | Tokens per verified task |
 |---|---:|---:|---:|
 | Lean with project imports (125) | 110 → 125 | 90.40% | 48,190 → 4,072 |
 | Lean with Mathlib only (196) | 156 → 162 | 3.09% | 24,261 → 22,641 |
@@ -137,7 +139,7 @@ We ran [the single-answer control](MCP_PROTOCOL.md#one-luna-response-without-too
 on exactly the tasks in the local-model comparison. Luna received a task
 and a starter file or theorem at low reasoning in a fresh Pi sandbox.
 It could not inspect a workspace or call tools. We waited for it to exit
-before submitting its JSON answer to the basic gym for grading.
+before submitting its JSON answer to the grader.
 
 | Sample | Lean | Python | Rust | TypeScript | Solved | Total tokens |
 |---|---:|---:|---:|---:|---:|---:|
@@ -163,42 +165,44 @@ This is a useful baseline for the cost of interactive programming.
 We [fixed the rule](MCP_PROTOCOL.md#trying-a-single-program-first) after
 looking at the challenge, before joining the original tests and the
 training sample. We took the one-answer program if its public checks
-passed. Otherwise we used a fresh emend episode on the original starter,
+passed. Otherwise we started a fresh episode with `rewrite` on the original file,
 counting both sessions' tokens. The interactive data comes from the
 selected arm of [the full comparison](#completion-on-the-original-curriculum).
 
-| Programs | One answer | Always emend | Fallbacks | One answer then emend | Tokens saved over always emend |
+| Programs | One answer | Editor with `rewrite` | Fallbacks | One answer then editor if needed | Tokens saved vs. starting with the editor |
 |---|---:|---:|---:|---:|---:|
 | Original tests (48) | 40 · 47,840 | 47 · 248,592 | 8 | 47 · 155,661 | 37.38% (15.76% to 69.76%) |
 | Training sample (44) | 43 · 17,287 | 44 · 88,335 | 1 | 44 · 18,760 | 78.76% (72.26% to 83.54%) |
 
 Each policy cell shows solves and total tokens. Every direct answer
 accepted by the public gate passed the private tests in these samples.
-The two-stage policy solved exactly the same programs as always using
-emend. A wrong public pass would prevent a recovery. This retrospective
+The two-stage policy solved exactly the same programs as starting with
+the editor. A wrong public pass would prevent a recovery. This retrospective
 estimate gives the fallback a second budget. It also reuses sessions
 collected at different times.
 
 On the same original test split Luna went from 2 to 112 out of 114 Lean
 tasks with project imports and from 0 to 9 out of 32 Mathlib-only tasks
-when moving from one answer to the assisted loop. The loop cost 3,169,835
+when moving from one answer to the session with `goals`. The loop cost 3,169,835
 tokens across the 146 proofs, compared with 143,970 for single responses.
 There is no corresponding public test gate for these proofs. Lean can
 check a submitted proof directly.
 
 ## Harder challenges
 
-### Same model and prompt with basic or specialized tools
+<a id="same-model-and-prompt-with-basic-or-specialized-tools"></a>
+
+### Adding `rewrite` or `goals` with the same model and prompt
 
 We ran [another 73 pairs](results/mcp/challenge-control.jsonl.gz) with
 the selected revision and low reasoning on both sides. The `raw` arm
-already had public checks, literal edits, proof submission and basic
-search. The `emend` arm added structural rewrites, repeated-call summaries
+already had public checks, literal edits, proof submission, name lookup
+and `signatures`. The `emend` arm added structural rewrites, repeated-call summaries
 and the specialized Lean retrieval tools. The separate
 [one-answer run](results/one-answer/direct-challenge.jsonl.gz) used the
 same tasks and launcher at a different time.
 
-| Task group | No tools | Basic tools | emend | Basic → emend wins / losses |
+| Task group | One answer, no tools | Editor or proof checker | Add `rewrite` or `goals` | Wins / losses from adding tools |
 |---|---:|---:|---:|---:|
 | Mathlib only (37) | 0 | 6 | 6 | 2 / 2 |
 | Python (12) | 10 | 6 | 11 | 6 / 1 |
@@ -207,25 +211,25 @@ same tasks and launcher at a different time.
 | **All (73)** | **25** | **23** | **39** | **21 / 5** |
 | **Tokens** | **95,848** | **3,588,735** | **3,988,284** | |
 
-**The net gain came entirely from programs.** Compared with basic tools,
-emend gained 21.92 percentage points overall (95% family interval 4.62 to
+**The net gain came entirely from programs.** Adding tools to the editor
+or proof checker gained 21.92 percentage points overall (95% family interval 4.62 to
 37.33). Usage rose by 11.13% (−10.26% to 36.31%), and tokens per verified
 solution fell from 156,032 to 102,264. On the programs alone, 17 → 33 of
 36 solved, a gain of 44.44 points (13.89 to 72.22). Total programming
 tokens fell from 385,392 to 365,969, a 5.04% saving with considerable
-uncertainty (−57.55% to 44.55%). All 36 assisted sessions tried a
-structural rewrite. The basic arm submitted 68 whole-file writes.
+uncertainty (−57.55% to 44.55%). All 36 agents with `rewrite` tried it.
+With the literal editor, Luna submitted 68 whole-file writes.
 
 **Hard Lean proofs remain hard.** Each tool arm solved six tasks, four
 in common. The solve-rate interval for the difference is −10.81 to
-10.81 points. The selected assisted policy missed 28 statements in both
-of its runs. Across all four interactive arms 27 statements went unsolved.
+10.81 points. The policy with `goals` missed 28 statements in both
+of its runs. Across all four Luna sessions per theorem 27 statements went unsolved.
 For example, the [dense discrete embedding theorem](https://github.com/DRMacIver/topology-by-example/blob/de360b1492ced1ef4763ee28d87023365a06d488/lean/TopologyByExample/Theorems/BanachCK/DiscreteBoundary.lean#L34)
 asks whether the image of a dense embedding from a discrete space into
 a T₁ space is precisely the set of isolated points. The four retained
 sessions tried 64 distinct proofs. Lean rejected all of them.
 
-**Cost matters.** Across the challenge, interactive emend had 15 wins
+**Cost matters.** Across the challenge, the larger tool set had 15 wins
 and one loss against a single answer, using 41.6 times the tokens. A
 [retrospective test](MCP_PROTOCOL.md#trying-a-single-program-first) on
 programs kept the direct answer when public checks passed and otherwise
@@ -234,12 +238,12 @@ used a fresh tool session. The same 11 failures triggered either fallback.
 | Challenge programs (36) | Solved | Total tokens |
 |---|---:|---:|
 | One answer | 25 | 61,089 |
-| Always basic tools | 17 | 385,392 |
-| Always emend | 33 | 365,969 |
-| One answer, then basic tools if needed | 30 | 216,944 |
-| One answer, then emend if needed | 34 | 138,802 |
+| Always use the literal editor | 17 | 385,392 |
+| Always use the editor with `rewrite` | 33 | 365,969 |
+| One answer, then the literal editor if needed | 30 | 216,944 |
+| One answer, then the editor with `rewrite` if needed | 34 | 138,802 |
 
-The emend fallback saved 62.07% over always running emend. No accepted
+Starting the editor with `rewrite` only after a failed check saved 62.07%. No accepted
 public pass failed a hidden check here. This is where we chose the rule.
 The fallback receives a second budget and starts from a clean copy,
 without the first answer. Treat it separately from the single-session scores.
@@ -271,7 +275,7 @@ Across 49 families the solve rate rose by 21.92 percentage points
 (95% family bootstrap interval 11.27 to 32.47). Total tokens fell by
 21.67% (0.63% to 39.39%). The 23 shared successes used 46.76% fewer
 tokens. Five interrupted pairs on four tasks were replaced in full.
-Scoring only the first attempts gives 25 → 42. Including all metered
+Scoring only the first attempts gives 25 → 42. Including all reported
 tokens from the superseded pairs gives a 20.26% saving.
 
 **File editing.** Luna attempted structural rewrites on 29 → 36 tasks
@@ -311,9 +315,48 @@ to 161. Hidden grades improved from 33 to 34, with no losses here.
 Public checks can miss errors. We kept the original scores and left
 the stop out of the policy.
 
-## CarveLean paper control
+## Repeating the main comparisons with Terra and Sol
 
-We ran **GPT-6 Luna at low reasoning** on three CarveLean notes. For
+We [repeated the two tool comparisons](MCP_PROTOCOL.md#repeating-the-comparisons-with-another-pi-model)
+at low reasoning, keeping the task order, worker builds, prompts and
+budgets fixed across models. Each arrow goes from the editor or proof
+checker to the same tools with `rewrite` or `goals` and the accompanying
+changes to hints, lookup and diagnostics. Both sides use emend. The
+token saving covers all 855 original tasks, including failures.
+
+| GPT model | Original 855 | Tokens saved | Harder migrations (36) | Harder proofs (37) |
+|---|---:|---:|---:|---:|
+| 6 Luna | 786 → 815 | 50.87% | 17 → 33 | 6 → 6 |
+| 6.1 Terra | 854 → 854 | 36.14% | 36 → 36 | 31 → 36 |
+| 6.1 Sol | 855 → 854 | 34.16% | 36 → 36 | 36 → 37 |
+| 6.2 Sol | 855 → 854 | 36.76% | 36 → 36 | 37 → 37 |
+
+On the harder migrations, Terra made 36 calls to `write` in one condition
+and 36 to `rewrite` in the other. Those were all its tool calls. Its output
+went from 33,121 to 2,743 tokens. Counting inputs too, it used 144,992
+and 90,550 tokens respectively. On the harder proofs GPT-6.2 Sol used
+`goals` just twice. The extra tools saved 19.6% across its 73 tasks.
+
+One Terra proof session ended before emend received the first call
+because Pi's Guardian extension lost its connection. The original count
+was 30 → 36. The table uses an [isolated repeat](MCP_PROTOCOL.md#repeating-an-interrupted-pair)
+of both sides in the same order, with Guardian off inside the sandbox.
+Both passed. All five remaining disagreements favor the extra tools.
+We have one retained pair per problem. Terra and both Sol versions
+already solve almost all of these exercises with the smaller menu.
+
+We ran the note experiment below on the same models. Both versions of Sol
+proved all eleven fixed statements and formalized all three notes in
+both interactive conditions, with and without proof sketches. In one
+whole-note session Terra's second `write` never reached Lean. A fresh
+attempt with Guardian off passed in four writes. Including that repeat,
+Terra formalized just the mediant note in each interactive condition.
+We kept the original and replacement measurements separately. The
+newer studies are reported in aggregate.
+
+## Formalizing three short mathematical notes
+
+We ran **GPT-6 Luna at low reasoning** on three short notes. For
 each, we asked Luna to formalize the whole note from an empty Lean
 file. Separately we supplied definitions and fixed theorem statements,
 one per session, and asked for proofs. We repeated both tests with the
@@ -332,58 +375,52 @@ and the [Qwen3-1.7B comparison](LOCAL.md).
 | Input | Tools | Verified / 11 | Closed / 11 | Tool calls | Total tokens |
 |---|---|---:|---:|---:|---:|
 | Proof blocks removed | None | 2 | 1 | 0 | 17,155 |
-| Proof blocks removed | Basic | 6 | 4 | 90 | 482,244 |
-| Proof blocks removed | Assisted | 6 | 4 | 118 | 538,344 |
+| Proof blocks removed | `prove`, `lookup`, `signatures` | 6 | 4 | 90 | 482,244 |
+| Proof blocks removed | Also `goals` and imported search | 6 | 4 | 118 | 538,344 |
 | Full paper | None | 2 | 1 | 0 | 18,501 |
-| Full paper | Basic | 7 | 5 | 70 | 327,600 |
-| Full paper | Assisted | 8 | 7 | 74 | 293,297 |
+| Full paper | `prove`, `lookup`, `signatures` | 7 | 5 | 70 | 327,600 |
+| Full paper | Also `goals` and imported search | 8 | 7 | 74 | 293,297 |
 
 A **verified** proof can use earlier claims as hypotheses. A **closed**
 result also requires proofs of all prerequisites from the same arm and
 input. We recompiled the terms in dependency order with Lean 4.37.1 and
 `Init` only. Independently checked reference proofs were hidden from the
-agent. CarveLean's 15 automation attempts per goal solved one of the 11
+agent. Trying 15 automated proofs per goal solved one of the 11
 goals. Some tactics were unavailable under these imports.
 
 The one-answer control had no tools or feedback. Both interactive
-arms used the emend MCP with the same system prompt. Basic tools
-provided `prove` with Lean diagnostics and `signatures` to check exact
-names. Its `lookup` had an empty project catalog. Assistance added
+sessions used the emend MCP with the same system prompt. They provided `prove` with Lean diagnostics and `signatures` to check exact
+names. The supplied catalog was empty. The second menu added
 `goals` and extended `lookup` to search imported declarations.
 
 Eight claims had their own informal proof blocks. Showing the full
 paper changed results on those eight from 0 → 0 in one answer,
-4 → 5 with basic tools and 4 → 6 with assistance. No arm solved either
-cardinality bound. Across both views, basic tools led 9 to 6 by call
-four. By call 16 and at the end, assisted tools led 14 to 13. Three
+4 → 5 without `goals` and 4 → 6 with it. No arm solved either
+cardinality bound. Across both views, the arm without `goals` led 9 to 6 by
+call four. By call 16 and at the end, the arm with `goals` led 14 to 13. Three
 related notes and one sample per condition give little evidence of a
 general advantage from a single extra solve.
 
 ### Whole papers
 
 **None of 18 whole-paper attempts** faithfully formalized every result.
-Basic tools could replace the file and receive Lean diagnostics.
-Assistance added reading, literal editing, undo and structural rewrites.
+Both interactive conditions offered `write(source)` with Lean diagnostics.
+The second added `read`, `edit`, `undo` and `rewrite`.
 Three final files compiled. Manual review found that two had no
 declarations and one proved only part of a note.
 
-With statements supplied, assisted Luna proved all four mediant-tree
+Given the statements and `goals`, Luna proved all four mediant-tree
 claims. The assembled file passed Lean with standard axioms. The four
 sessions used 31 calls, 25 proof proposals and 119,837 tokens in total.
 A whole-paper session had one budget and had to choose representations
 and statements. A comparison under a matched total budget remains open.
-
-CarveLean's earlier whole-paper experiment used a different controller
-and four 3,072-token steps per note. Its carved 48×768 model and its
-uncarved teacher each finished with empty files on all three notes.
-Neither has a score here on the fixed statements.
 
 ### Accounting
 
 We ran 84 fresh sessions without retries, each limited to 900 seconds,
 12,000 output tokens checked per message and up to 40 calls. Fixed
 proof tasks allowed 16 proposals. Two output stops and one session
-error counted as failures. Total metered usage was 2,065,035 tokens.
+error counted as failures. Pi reported 2,065,035 tokens in total.
 All 398 tool calls replayed. A fresh Lean process confirmed all 285
 rejected proposals. We report only aggregates for this evaluation.
 
@@ -445,7 +482,7 @@ unchanged when scoring just the first attempts.
 
 ## Complete comparisons
 
-Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The fourth changes the file guidance and Lean lookup at low. The last five use the earlier assisted harness at low as the baseline.
+Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The fourth changes the file guidance and Lean lookup at low. The last five use the earlier harness with `rewrite` and `goals` at low as the baseline.
 
 | Study | Comparison | Verified | Solve change in points (95% interval) | Total tokens saved (95% interval) |
 |---|---|---:|---:|---:|
@@ -463,7 +500,7 @@ The intervals use 10,000 paired bootstrap draws of the 149 task families. Transl
 
 ### Time to a verified proof
 
-Counting only four calls would change the conclusion about the size of the effect. In `release-control`, the assisted agent led by 89 proofs after four calls and by 21 at the end. The raw agent verified 111 additional proofs after call four. Even with specialized tools, 43 more successes came later.
+Counting only four calls would change the conclusion about the size of the effect. In `release-control`, the agent with `goals` led by 89 proofs after four calls and by 21 at the end. The raw agent verified 111 additional proofs after call four. Even with specialized tools, 43 more successes came later.
 
 | Study | By call 4 | By call 8 | By call 16 | Full budget | After call 4 |
 |---|---:|---:|---:|---:|---:|
@@ -532,7 +569,7 @@ In [`final-low`](results/mcp/final-low.jsonl.gz) the revised harness saved **33.
 
 Savings were spread across the gym. The new agent used fewer tokens on 795 pairs, with a median saving of 1,165 tokens. It made 2,143 calls versus 2,576. Cache reads fell by 1,634,380 tokens, other input by 846,805 and output by 14,683. The [652 tasks outside the constructed routes, transfers and SDK migrations](MCP_PROTOCOL.md#where-the-savings-come-from) went from 623 to 617 verified with 33.00% savings (22.29% to 41.77%).
 
-On the 32 original Topology by Example test theorems, verification went from 12 to 11 with 29.46% savings (9.96% to 44.05%). The 12 hardest checkpoints went from one to two verified. The Pi review service interrupted the seventh call of the revised session on `lean/standalone/open_multiplicity`. Both sides failed that task. Keeping it in the primary table and then omitting the whole pair as a sensitivity check gives the same solve counts and 32.13% savings on the other 854 tasks (23.33% to 39.68%).
+On the 32 original Topology by Example test theorems, verification went from 12 to 11 with 29.46% savings (9.96% to 44.05%). The 12 hardest checkpoints went from one to two verified. The Pi review service interrupted the seventh call of the revised session on `lean/standalone/open_multiplicity`. Both sides failed that task. We repeated the pair with the original worker versions and Guardian disabled in fresh sandboxes. Lean rejected all 15 proof attempts in the first session and all 16 in the second. Substituting those sessions keeps the same solve counts and gives 32.70% savings. The table keeps the original counts.
 
 The 111 SDK migrations went from 108 to 106 verified. All 63 other file edits passed on both sides. The revised agent also missed two complete programs. It resubmitted identical TypeScript after a public example failed. A Rust program passed the examples and failed a separate grading case. Neither session hit a limit.
 
@@ -554,7 +591,7 @@ In [`final-off`](results/mcp/final-off.jsonl.gz), **Luna lost 14 solves**. It ga
 
 The 111 SDK migrations account for all 13 revised programming misses. They went from 109 to 98 verified. The other 63 file edits went from 62 to 63. Both sides solved all 360 complete programs. Across the 32 original test theorems each side solved 12, including zero and two hard project checkpoints respectively.
 
-Two Rust tasks reached the 40-call cap. On `descending` Luna swapped the size and index, then kept wrapping earlier edits in new arithmetic. On `retries` it missed the initial attempt and cycled through several versions. The two runs used 403,080 tokens in total. The Pi protocol already counted these as failures. We also ran both final submissions through the grader separately. Both compiled and failed the first public case. In a separate offline check we replayed the first four calls of each, used `undo` to recover the original file and supplied the [reference template](#a-deterministic-check-of-the-migration-failures). Both recovered episodes passed and replayed exactly. These assisted recoveries earned no study credit.
+Two Rust tasks reached the 40-call cap. On `descending` Luna swapped the size and index, then kept wrapping earlier edits in new arithmetic. On `retries` it missed the initial attempt and cycled through several versions. The two runs used 403,080 tokens in total. The Pi protocol already counted these as failures. We also ran both final submissions through the grader separately. Both compiled and failed the first public case. In a separate offline check we replayed the first four calls of each, used `undo` to recover the original file and supplied the [reference template](#a-deterministic-check-of-the-migration-failures). Both recovered episodes passed and replayed exactly. These reference-guided recoveries earned no study credit.
 
 ## Isolating the reasoning setting
 
@@ -652,11 +689,11 @@ these answer-key runs from every model score.
 
 ## What the specialized tools add
 
-The active controls keep the harness revision, prompts, grading and reasoning setting fixed. Both agents have working tools. The assisted one also has goal-directed Lean retrieval, expanded imported search where available, structural rewriting and repeated-call hints. The 360 complete programs have identical inputs on both sides. See the [protocol](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning).
+The active controls keep the harness revision, prompts, grading and reasoning setting fixed. Both agents have working tools. The `emend` condition also has goal-directed Lean retrieval, expanded imported search where available, structural rewriting and repeated-call hints. The 360 complete programs have identical inputs on both sides. See the [protocol](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning).
 
 ### Reasoning off
 
-In [`control-off`](results/mcp/control-off.jsonl.gz) at `06766bf`, assistance saved **44.13%** of tokens (95% family interval 30.47% to 56.79%) and gained 18 verified tasks (+2.11 percentage points, +0.89 to +3.82). Luna gained 24 and lost six. On the 789 common successes it saved 59.10% (44.05% to 71.06%). The median paired saving was only one token. A small set of expensive task families accounts for much of the aggregate effect.
+In [`control-off`](results/mcp/control-off.jsonl.gz) at `06766bf`, the added tools saved **44.13%** of tokens (95% family interval 30.47% to 56.79%) and gained 18 verified tasks (+2.11 percentage points, +0.89 to +3.82). Luna gained 24 and lost six. On the 789 common successes it saved 59.10% (44.05% to 71.06%). The median paired saving was only one token. A small set of expensive task families accounts for much of the aggregate effect.
 
 | Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
 |---|---:|---:|---:|---:|---:|
@@ -670,15 +707,15 @@ In [`control-off`](results/mcp/control-off.jsonl.gz) at `06766bf`, assistance sa
 | File edits | 174 | 160 → 162 | 1,961,557 → 685,701 | 65.04% | 66.51% |
 | Complete programs | 360 | 360 → 360 | 552,776 → 551,193 | 0.29% | 0.29% |
 
-The 92 routes and transfers went from 82 to 91 verified and saved 4,752,139 tokens. The 111 SDK migrations went from 98 to 100 and saved 1,272,917. Luna used `rewrite` on 109 of those migrations. On the remaining 652 tasks the assisted agent solved 622 versus 615 and used **4.47% more** tokens. This [breakdown](MCP_PROTOCOL.md#where-the-savings-come-from) is exploratory.
+The 92 routes and transfers went from 82 to 91 verified and saved 4,752,139 tokens. The 111 SDK migrations went from 98 to 100 and saved 1,272,917. Luna used `rewrite` on 109 of those migrations. On the remaining 652 tasks the agent with the added tools solved 622 versus 615 and used **4.47% more** tokens. This [breakdown](MCP_PROTOCOL.md#where-the-savings-come-from) is exploratory.
 
 On the 32 original test theorems from Topology by Example, solves rose from nine to ten and tokens rose 21.86%. Each side solved just one of the 12 hard checkpoints, and they solved different ones. On the identical complete programs the token interval ran from −1.63% to +2.07%, with 360 verified in each arm.
 
-In the assisted session on `lean/practice/isTotallyDisconnected_of_injective`, Pi's review service was unavailable for the eighth call. The recorded failure remains in the totals. Dropping the whole pair gives 794 → 813 verified on 854 tasks and 44.16% savings (30.52% to 56.80%). The unassisted Rust `units` and TypeScript `descending` sessions exhausted a call or output budget. Both final files compiled and failed the first case when graded [separately](MCP_PROTOCOL.md#inspect-budget-stops).
+In the session with `goals` on `lean/practice/isTotallyDisconnected_of_injective`, Pi's review service was unavailable for the eighth call. We repeated both sessions in fresh sandboxes with Guardian disabled. Both proofs passed, changing 795 → 813 to 795 → 814 if we substitute the rerun. The table keeps the original counts. With the literal editor, the Rust `units` and TypeScript `descending` sessions exhausted a call or output budget. Both final files compiled and failed the first case when graded [separately](MCP_PROTOCOL.md#inspect-budget-stops).
 
 ### Low reasoning
 
-In [`release-control`](results/mcp/release-control.jsonl.gz) both agents used low reasoning on `0905cb3`. Adding specialized help saved **50.87%** of tokens (95% family interval 37.16% to 63.10%) and improved verification by 3.39 percentage points (1.80 to 5.78). Luna gained 41 tasks and lost 12. It made 2,165 tool calls versus 3,657. On 774 common successes the saving was 61.63% (51.83% to 69.70%). Across the full gym the median saving per task was zero. The assisted agent used fewer tokens on 420 tasks.
+In [`release-control`](results/mcp/release-control.jsonl.gz) both agents used low reasoning on `0905cb3`. Adding specialized help saved **50.87%** of tokens (95% family interval 37.16% to 63.10%) and improved verification by 3.39 percentage points (1.80 to 5.78). Luna gained 41 tasks and lost 12. It made 2,165 tool calls versus 3,657. On 774 common successes the saving was 61.63% (51.83% to 69.70%). Across the full gym the median saving per task was zero. The agent with the added tools used fewer tokens on 420 tasks.
 
 | Scope | Tasks | Verified before → after | Total tokens before → after | Saved overall | Saved on common successes |
 |---|---:|---:|---:|---:|---:|
@@ -694,14 +731,14 @@ In [`release-control`](results/mcp/release-control.jsonl.gz) both agents used lo
 
 The [exploratory breakdown](MCP_PROTOCOL.md#where-the-savings-come-from) shows how much the choice of exercises matters.
 
-* On the 92 constructed routes and transfers Luna went from 77 to 92 verified. This group contributed 4,636,855 tokens, **86% of the net saving**. All six unassisted sessions that ran out of calls were in this group.
+* On the 92 constructed routes and transfers Luna went from 77 to 92 verified. This group contributed 4,636,855 tokens, **86% of the net saving**. All six sessions without `goals` that ran out of calls were in this group.
 * On the 111 SDK migrations Luna went from 98 to 105 verified and saved 487,901 tokens. It used `rewrite` on 108. Across all 174 file edits, savings were 49.80% (32.34% to 61.62%). On the 360 programs with identical tools the two sides were just 254 tokens apart, with an interval from −0.41% to +0.29%.
 * On the remaining 652 exercises outside routes, transfers and SDK migrations, Luna went from 611 to 618 verified. The 5.65% saving had an interval of −10.08% to 18.85%. Looking just at the 229 Lean tasks outside routes and transfers, solves went from 189 to 195 with a 6.66% saving (−10.72% to 22.10%).
 * On 32 original Topology by Example test theorems, solves rose from eight to 11. The verification interval for the change was −6.45 to +25.71 percentage points. The 20 standalone theorems went from eight to ten, and the 12 hard checkpoints from zero to one (`disjoint_of_open_extensions`). Token savings on these 32 were 2.45% (−26.96% to 24.11%). These data leave substantial uncertainty about transfer to difficult new mathematics.
 
 #### Concurrent edits in two sessions
 
-Five edits in the unassisted Rust `width` session and one in the unassisted Python `dev_order` session returned generic errors. Luna repeated each failed call with the same arguments and succeeded. Both arms earned the reward on both tasks. The two raw sessions used 32,105 and 21,690 tokens respectively. Both pairs stay in the table. Excluding them changes the result to 784 → 813 on 853 tasks with 50.68% savings.
+With the literal editor, five edits in the Rust `width` session and one in the Python `dev_order` session returned generic errors. Luna repeated each failed call with the same arguments and succeeded. Both arms earned the reward on both tasks. The two raw sessions used 32,105 and 21,690 tokens respectively. Both pairs stay in the table. Excluding them changes the result to 784 → 813 on 853 tasks with 50.68% savings.
 
 For Rust we sent the first edit and read, then submitted the next 11 edits concurrently to a fresh copy of the same task. In four runs on `05c94c1`, four to eight edits failed per run. The server reported 23 stale writes and three file lock conflicts. Sequential delivery passed. The server now orders actions within each workspace, including checks and undo. All 12 repeat batches on the revised code passed every intermediate check and the hidden grade. Three further repetitions on the clean `fb6c7fb` install also passed.
 
@@ -713,14 +750,14 @@ For Python we sent two initial edits and then the ten remaining distinct edits t
 
 The starting states were identical on all 855 tasks on `3b1552f`, `0905cb3` and `f410a29`. The [reset check](MCP_PROTOCOL.md#isolate-the-reasoning-setting) produced the same `initial.jsonl` SHA-256 on each build, `c97284810068652cdf6832f97b11f49980645a9e75b3ec6dda70b4fed04a71f5`.
 
-On `0905cb3` and `f410a29` the [active control check](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning) found identical observations on all 360 complete programs. The assisted policy gained `goals` on the 321 Lean tasks and `rewrite` on the 174 file edits. It also saw repeated-call hints on 112 files, including all 111 SDK migrations. The full `observations.jsonl` files matched byte for byte, with SHA-256 `c782eb151d5a6ee446f3cac5b8c69a66c128daf23e12d03e7fca8c1d7c001858`. The earlier `06766bf` had the same counts and all 855 Pi system prompts agreed. Its standalone gym instructions predate the guidance on `finish`, giving SHA-256 `4d4217a47de956f84051bd392f5858d21b967112c369ab584ac4ef0f0a542476`.
+On `0905cb3` and `f410a29` the [active control check](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning) found identical observations on all 360 complete programs. The `emend` policy gained `goals` on the 321 Lean tasks and `rewrite` on the 174 file edits. It also saw repeated-call hints on 112 files, including all 111 SDK migrations. The full `observations.jsonl` files matched byte for byte, with SHA-256 `c782eb151d5a6ee446f3cac5b8c69a66c128daf23e12d03e7fca8c1d7c001858`. The earlier `06766bf` had the same counts and all 855 Pi system prompts agreed. Its standalone gym instructions predate the guidance on `finish`, giving SHA-256 `4d4217a47de956f84051bd392f5858d21b967112c369ab584ac4ef0f0a542476`.
 
 On `0905cb3` the [fixture checks](REPRODUCE.md) covered all 855 tasks. They establish that each task has at least one accepted submission.
 
 * All 534 programming reference solutions passed. Every unchanged starter failed. We also checked old clients against their old SDK when supplied.
 * Lean checked all 176 public reference proofs, including 56 statements from Topology by Example. Re-extraction reproduced the three pinned project datasets and six signature catalogs byte for byte.
 * All four constructed books compiled. All 142 reference proofs passed separately in their individual exercises. The model-free planner solved all 40 test routes and all 44 test transfers. This is an important limitation on what Luna's success on these tasks implies.
-* The three remaining Lean development tasks have no packaged reference proof. We independently graded the three accepted `direct-low` assisted submissions instead.
+* The three remaining Lean development tasks have no packaged reference proof. We independently graded the three accepted `direct-low` submissions with `goals` instead.
 
 One historical solver result differed. On `paths_biconnected` the [earlier control](results/controls.json) records a miss for `exact?`. It succeeded in this run and in ten fresh checks each on `3211595` and `0905cb3`. Plain Lean suggested `BiconnectedSpace.totallyPathDisconnectedSpace`. The original cause is unknown. The historical record is unchanged. This auxiliary solver check is separate from replaying the agents' recorded proofs.
 

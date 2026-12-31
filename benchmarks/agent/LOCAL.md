@@ -11,18 +11,19 @@ Neither Pi nor a hosted model is involved.
 | Arm | Information and actions |
 |---|---|
 | `direct` | Task and starter, one JSON answer containing just the file or proof. No tool list or feedback. |
-| `raw` | The [basic emend MCP tools](README.md#what-counts-as-basic-tools). Literal file editing and public checks, or proof submission, compiler feedback and catalog lookup. |
-| `emend` | The same MCP with structural rewrites and summaries of repeated calls, or goal-based retrieval and expanded lookup where available. |
+| `raw` | File editor and public checks, or proof checker and name lookup. |
+| `emend` | File edits add `rewrite` and repeated-call summaries. Proofs add `goals` and expand lookup where available. |
 
+Both `raw` and `emend` run the [emend MCP server](README.md#which-tools-can-the-model-use).
+The names match the archive fields. Both have just `write` on standard I/O problems.
 Every arm uses a fresh environment and the same independent grader. For
-`direct` the controller submits the answer through the basic environment
+`direct` the controller submits the answer through the `raw` environment
 **after** generation, using `write` or `prove` and then `finish` if needed.
 The model gets no further turn. For the interactive arms the grammar
 comes from the live MCP listing. Only observations go to the model.
-The two interactive arms share instructions. The richer interface can
-also include repeated call patterns with a file. The comparisons measure
-the value of the whole interaction loop over one answer, then of the
-extra assistance over basic tools.
+The two interactive arms share instructions. We compare the full loop
+with one answer. Then we measure what adding `rewrite` or `goals` to
+the loop does.
 
 Use the original 40 calls, 16 proofs, 12,000 total output tokens and
 900 seconds per episode. Each request uses the remaining output budget.
@@ -63,15 +64,15 @@ topology exercise both interactive arms used their output allowance
 without completing a JSON action. A client timeout later interrupted
 the run. The 240-second socket timeout could expire while three long
 responses queued behind one GPU slot. The interrupted run yielded 12
-complete triples and one basic-tools episode on a thirteenth task.
-All 37 saved episodes replayed exactly. They included one success with
-basic tools and 1,474,888 tokens across all arms. The interrupted request
-had no meter. These observations are excluded from selection and scoring.
+complete triples and one `raw` episode on a thirteenth task.
+All 37 saved episodes replayed exactly. They included one success in
+`raw` and 1,474,888 tokens across all arms. The interrupted request
+returned no token counts. These observations are excluded from selection and scoring.
 
 At `abfcff0`, a sampled proof with over 100 errors triggered Lean's
 command-line diagnostic cap. Lean exited before the helper could return
 the rejection. This interrupted the run after 28 saved episodes, including
-one basic and one assisted success, using 2,256,125 tokens. All 28 replayed
+one success each in `raw` and `emend`, using 2,256,125 tokens. All 28 replayed
 exactly. The partial episode is missing from that count. This second
 interrupted study is also excluded. The verifier now lets Lean report
 all diagnostics and always requires the normal verification receipt.
@@ -97,8 +98,8 @@ Use fresh output paths and retain every completed comparison.
 
 ### Guided actions
 
-In the greedy pilot, one basic Rust session repeated 36 unsuccessful
-literal edits. The assisted session tried to undo 33 times with no edit
+In the greedy pilot, one Rust session with the literal editor repeated 36 unsuccessful
+literal edits. The session with `rewrite` tried to undo 33 times with no edit
 left. Neither that migration nor its TypeScript translation elicited a
 structural rewrite. Test one further policy with `--guided` on the 17
 development tasks. Use the selected sampler, its original seed and fresh
@@ -110,7 +111,7 @@ observation and tool history. The policy must generate each action and
 its arguments. Each costs a turn and a gym step.
 
 * When available, start a proof with `goals`. Follow each retrieval with
-  a proof proposal. The basic arm can open with lookup, signatures or a
+  a proof proposal. The `raw` arm can open with lookup, signatures or a
   proof. Both can stop after trying a proof.
 * When the initial file includes a repeated-call summary, first try
   `rewrite`. Start other files with a change. Withhold read, undo and
@@ -136,7 +137,7 @@ The model still has to choose a working rewrite or construct a proof.
 After development, freeze one policy for all three sets. Use three
 workers feeding a single GPU slot. Each row starts in a new directory.
 For each set report verified tasks and all tokens for every arm, and
-paired changes for assisted versus direct and assisted versus basic.
+paired changes for `emend` vs. `direct` and `emend` vs. `raw`.
 Report language and suite results separately. In particular, separate
 the Lean tasks that can access project lemmas from those with only Mathlib.
 
@@ -189,7 +190,7 @@ include every failure. The model ran in a single GPU slot on an 8 GB RTX
 The server offloaded all layers. We observed 5,556 MiB total device memory
 in use during generation. We needed no expert swapping.
 
-| Policy | Solves, direct / basic / emend | Tokens, direct / basic / emend | Incomplete replies |
+| Policy | Solves, `direct` / `raw` / `emend` | Tokens, `direct` / `raw` / `emend` | Incomplete replies |
 |---|---:|---:|---:|
 | Greedy | 0 / 2 / 0 | 94,086 / 1,224,738 / 645,185 | 19 |
 | Sampled | 0 / 1 / 1 | 91,446 / 2,483,488 / 1,799,456 | 11 |
@@ -215,60 +216,59 @@ their token counts.
 
 On programs the guided results were 0 / 2 / 5. On all three translations
 of the argument swap, the guide required a structural rewrite in the
-assisted arm. Qwen generated a correct pattern and replacement in one
+`emend` arm. Qwen generated a correct pattern and replacement in one
 call for Python, Rust and TypeScript. These are three observations on one
 family. On proofs the scores were 0 / 0 / 1. On `lean/topology/kc-t1`,
 the first call returned two project lemmas for passing from a KC space
 to uniqueness of sequential limits and then to T₁. Qwen used both in a
 `simp only` proof on its next call.
 
-The guided policy had four gains and no losses against basic tools.
+The guided policy had four gains and no losses against `raw`.
 Across these development tasks it used 59.11% fewer tokens. Development
 scores are for selection. The guide can require a specific tool when one
 is available, so its effect is part of the measured policy.
 
 Stopping the guided pilot after four replies or on a third identical
 cycle preserved all eight interactive solves. Those cutoffs used
-93,696 / 80,069 and 362,425 / 128,032 tokens respectively for basic /
-assisted. These are retrospective results on a small development set.
+93,696 / 80,069 and 362,425 / 128,032 tokens respectively for `raw` /
+`emend`. These are retrospective results on a small development set.
 We kept the full budget for the locked comparison.
 
 All 153 completed pilot episodes reproduced on replay. We also compared
 the earlier interrupted attempts with their fresh counterparts on the
 corrected verifier, ignoring the changed build ID. All 28 sampled
 episodes and 36 of 37 greedy episodes matched. In the other case a
-basic proof session exceeded its wall clock allowance in the fresh run.
+`raw` proof session exceeded its wall clock allowance in the fresh run.
 The first eight request hashes and usage counts matched. Only the first
 seven replies reached the tools before the deadline. Both sessions failed.
 
 ## Evaluation results
 
-The selected policy solved **0 / 2 / 1** of the 194 primary tasks with
-one answer, basic tools and assistance respectively. The development
-advantage did not carry over. The assisted arm saved 17.56% of the basic
-arm's tokens overall. It saved 4.08 million on Lean and spent an extra
-1.70 million on programs. Both paired intervals against basic tools
+On the 194 primary tasks, one answer solved **none**. The editor or proof
+checker solved **two**, and adding `rewrite` or `goals` gave **one**.
+The development advantage did not carry over. The `emend` arm used 17.56% fewer tokens
+than `raw` overall. It saved 4.08 million on Lean and spent an extra
+1.70 million on programs. Both paired intervals against `raw`
 include zero change.
 
-The two basic successes were a Python edit and a TypeScript edit. Each
-took one literal change and a finish. Assistance solved one topology
-proof with goal inspection followed by a proof. No task passed under two
-policies. There were too few successes here to rank the interfaces.
+Qwen used one literal edit and a finish on each success, one in Python
+and one in TypeScript. With the extra tools it solved one topology problem
+by calling `goals` and then `prove`. No task passed under two policies. There were too few successes here to rank the interfaces.
 
-* The assisted agent tried a structural rewrite on 47 of 48 programs.
+* The agent with `rewrite` tried a structural rewrite on 47 of 48 programs.
   At least one rewrite changed the file on 22 tasks. None of the 316
   changes from 443 rewrite calls passed the public checks. This counts
   changes that the editor applied, including repeated work after an undo.
-* All 146 assisted Lean sessions inspected the goal. Only 96 submitted
-  a proof. Basic tools got to a proof submission on 105 tasks. In the
+* All 146 Lean sessions with `goals` inspected the goal. Only 96 submitted
+  a proof. Without `goals`, Qwen submitted a proof on 105 tasks. In the
   single-answer arm, 86 of 146 proof tasks ended without a complete
   schema-valid answer. All 48 program answers fit the schema.
 
 ### A formatting problem on the challenge
 
-All three policies scored **0 / 73**. Assistance used 2.87 times as many
-tokens as basic tools. Most of the extra cost came from programming.
-On 35 of 36 migrations the assisted arm exhausted its 12,000 generated
+All three policies scored **0 / 73**. Qwen used 2.87 times as many
+tokens in `emend` as in `raw`. Most of the extra cost came from programming.
+On 35 of 36 migrations the `emend` arm exhausted its 12,000 generated
 tokens partway through a reply. All 36 had attempted a rewrite.
 
 The interface on the [recorded build](REPRODUCE.md#pinned-local-build)
@@ -289,7 +289,7 @@ starter every time. This checks the interface only. We have no model
 scores for the new format.
 
 We checked whether dropping the count would have fixed the first
-proposed change. We took the assisted sessions whose first action used
+proposed change. We took the sessions with `rewrite` whose first action used
 a complete suggestion line as its pattern, including the count. We
 removed just the prefix, kept the proposed replacement and graded the
 result immediately on a fresh starter. On the primary test, 6 of 14
@@ -302,10 +302,10 @@ actions.
 
 We kept this sample separate from both evaluations. On 56 training
 tasks Qwen solved **7 / 9 / 6**. All successes came from programs.
-Every assisted success was on a migration. On the 12 migrations,
-assistance gained three solves over basic tools and lost five. On
-Exercism one answer solved three, basic tools solved one and assistance
-solved none. The sample has just 32 families.
+Every success in `emend` was on a migration. On the 12 migrations,
+adding `rewrite` gained three solves and lost five. On
+Exercism one answer solved three, the literal editor solved one and the
+editor with `rewrite` solved none. The sample has just 32 families.
 
 On the 12 standard I/O tasks, both interactive arms had identical
 tools, prompts and paired seeds. All 37 requests matched by digest
@@ -315,20 +315,20 @@ of the 12.
 
 ### Matched comparisons
 
-A win means only the assisted arm passed in that pair. A loss means
+A win means only the `emend` arm passed in that pair. A loss means
 only the named alternative passed. The 95% intervals resample whole
-families. Positive savings mean fewer total tokens with assistance.
+families. Positive savings mean fewer total tokens in `emend`.
 With very few successes the empirical intervals can collapse to zero.
 They describe sensitivity to the sampled families at fixed generations.
 
 | Sample | Comparison | Families | Wins / losses | Pass change, pp (95% interval) | Token saving (95% interval) |
 |---|---|---:|---:|---:|---:|
-| Test | vs direct | 99 | 1 / 0 | +0.52 [0, +1.62] | -844.51% [-1173.96, -592.23] |
-| Test | vs basic | 99 | 1 / 2 | -0.52 [-2.42, +1.08] | +17.56% [-5.29, +34.68] |
-| Challenge | vs direct | 49 | 0 / 0 | 0 [0, 0] | -2284.11% [-3741.87, -1253.93] |
-| Challenge | vs basic | 49 | 0 / 0 | 0 [0, 0] | -186.71% [-333.37, -84.08] |
-| Training sample | vs direct | 32 | 3 / 4 | -1.79 [-9.52, +6] | -1448.16% [-4738.2, -464.46] |
-| Training sample | vs basic | 32 | 3 / 6 | -5.36 [-17.31, +5.71] | -99.4% [-413.15, +25.4] |
+| Test | vs `direct` | 99 | 1 / 0 | +0.52 [0, +1.62] | -844.51% [-1173.96, -592.23] |
+| Test | vs `raw` | 99 | 1 / 2 | -0.52 [-2.42, +1.08] | +17.56% [-5.29, +34.68] |
+| Challenge | vs `direct` | 49 | 0 / 0 | 0 [0, 0] | -2284.11% [-3741.87, -1253.93] |
+| Challenge | vs `raw` | 49 | 0 / 0 | 0 [0, 0] | -186.71% [-333.37, -84.08] |
+| Training sample | vs `direct` | 32 | 3 / 4 | -1.79 [-9.52, +6] | -1448.16% [-4738.2, -464.46] |
+| Training sample | vs `raw` | 32 | 3 / 6 | -5.36 [-17.31, +5.71] | -99.4% [-413.15, +25.4] |
 
 ### Languages and suites
 
@@ -337,7 +337,7 @@ overlap. The program rows on test and challenge are all file edits.
 The challenge proofs all come from the standalone suite and have only
 Mathlib. The training sample includes other programming suites.
 
-| Test | Tasks | Solves, direct / basic / assisted | Tokens, direct / basic / assisted | Wins / losses vs direct | Wins / losses vs basic |
+| Test | Tasks | Solves, `direct` / `raw` / `emend` | Tokens, `direct` / `raw` / `emend` | Wins / losses vs `direct` | Wins / losses vs `raw` |
 |---|---:|---:|---:|---:|---:|
 | All | 194 | 0 / 2 / 1 | 1,184,590 / 13,571,026 / 11,188,613 | 1 / 0 | 1 / 2 |
 | Programs | 48 | 0 / 2 / 0 | 40,777 / 3,525,666 / 5,224,542 | 0 / 0 | 0 / 2 |
@@ -353,7 +353,7 @@ Mathlib. The training sample includes other programming suites.
 | Standalone | 20 | 0 / 0 / 0 | 170,975 / 857,233 / 458,239 | 0 / 0 | 0 / 0 |
 | Checkpoints | 12 | 0 / 0 / 0 | 65,021 / 777,401 / 272,728 | 0 / 0 | 0 / 0 |
 
-| Challenge | Tasks | Solves, direct / basic / assisted | Tokens, direct / basic / assisted | Wins / losses vs direct | Wins / losses vs basic |
+| Challenge | Tasks | Solves, `direct` / `raw` / `emend` | Tokens, `direct` / `raw` / `emend` | Wins / losses vs `direct` | Wins / losses vs `raw` |
 |---|---:|---:|---:|---:|---:|
 | All | 73 | 0 / 0 / 0 | 335,781 / 2,792,204 / 8,005,393 | 0 / 0 | 0 / 0 |
 | Programs | 36 | 0 / 0 / 0 | 56,306 / 1,265,939 / 6,886,288 | 0 / 0 | 0 / 0 |
@@ -362,7 +362,7 @@ Mathlib. The training sample includes other programming suites.
 | TypeScript | 12 | 0 / 0 / 0 | 26,513 / 703,416 / 2,275,251 | 0 / 0 | 0 / 0 |
 | Lean | 37 | 0 / 0 / 0 | 279,475 / 1,526,265 / 1,119,105 | 0 / 0 | 0 / 0 |
 
-| Training sample | Tasks | Solves, direct / basic / assisted | Tokens, direct / basic / assisted | Wins / losses vs direct | Wins / losses vs basic |
+| Training sample | Tasks | Solves, `direct` / `raw` / `emend` | Tokens, `direct` / `raw` / `emend` | Wins / losses vs `direct` | Wins / losses vs `raw` |
 |---|---:|---:|---:|---:|---:|
 | All | 56 | 7 / 9 / 6 | 102,409 / 795,106 / 1,585,451 | 3 / 4 | 3 / 6 |
 | Programs | 44 | 7 / 9 / 6 | 15,100 / 500,986 / 1,292,646 | 3 / 4 | 3 / 6 |
@@ -388,21 +388,21 @@ allowance for another reply.
 
 | Sample | Policy | Normal | Tool or proof limit | Incomplete | Late | Budget | Context |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Test | Direct | 108 | 0 | 86 | 0 | 0 | 0 |
-| Test | Basic | 43 | 101 | 49 | 1 | 0 | 0 |
-| Test | Assisted | 38 | 90 | 62 | 3 | 1 | 0 |
-| Challenge | Direct | 50 | 0 | 23 | 0 | 0 | 0 |
-| Challenge | Basic | 38 | 9 | 26 | 0 | 0 | 0 |
-| Challenge | Assisted | 5 | 16 | 52 | 0 | 0 | 0 |
-| Training sample | Direct | 49 | 0 | 7 | 0 | 0 | 0 |
-| Training sample | Basic | 42 | 6 | 8 | 0 | 0 | 0 |
-| Training sample | Assisted | 35 | 14 | 7 | 0 | 0 | 0 |
+| Test | `direct` | 108 | 0 | 86 | 0 | 0 | 0 |
+| Test | `raw` | 43 | 101 | 49 | 1 | 0 | 0 |
+| Test | `emend` | 38 | 90 | 62 | 3 | 1 | 0 |
+| Challenge | `direct` | 50 | 0 | 23 | 0 | 0 | 0 |
+| Challenge | `raw` | 38 | 9 | 26 | 0 | 0 | 0 |
+| Challenge | `emend` | 5 | 16 | 52 | 0 | 0 | 0 |
+| Training sample | `direct` | 49 | 0 | 7 | 0 | 0 | 0 |
+| Training sample | `raw` | 42 | 6 | 8 | 0 | 0 | 0 |
+| Training sample | `emend` | 35 | 14 | 7 | 0 | 0 | 0 |
 
 ### Replaying shorter sessions
 
 Regrading at the [two silent cutoffs](#shorter-sessions) kept all three
-primary successes. A four-reply cutoff saved 89.7% of basic tokens
-and 86.7% of assisted tokens on that set. It lost one assisted success
+primary successes. A four-reply cutoff saved 89.7% of tokens in `raw`
+and 86.7% in `emend` on that set. It lost one success in `emend`
 on the training sample. The repeat cutoff preserved every grade on all
 three sets and saved between 56.6% and 85.4% of tokens. These cutoffs
 use the recorded choices. A model told to expect a short session might
@@ -410,18 +410,18 @@ behave differently. Each comparison uses its own full run as the base.
 
 | Sample | Policy | Stop | Shortened | Gained / lost | Solved | Tokens | Saved |
 |---|---|---|---:|---:|---:|---:|---:|
-| Test | Basic | Four | 135 | 0 / 0 | 2 | 1,398,073 | 89.7% |
-| Test | Basic | Repeats | 119 | 0 / 0 | 2 | 2,873,767 | 78.8% |
-| Test | Assisted | Four | 132 | 0 / 0 | 1 | 1,485,617 | 86.7% |
-| Test | Assisted | Repeats | 109 | 0 / 0 | 1 | 2,585,979 | 76.9% |
-| Challenge | Basic | Four | 47 | 0 / 0 | 0 | 650,328 | 76.7% |
-| Challenge | Basic | Repeats | 19 | 0 / 0 | 0 | 1,210,583 | 56.6% |
-| Challenge | Assisted | Four | 56 | 0 / 0 | 0 | 533,912 | 93.3% |
-| Challenge | Assisted | Repeats | 53 | 0 / 0 | 0 | 1,167,862 | 85.4% |
-| Training sample | Basic | Four | 14 | 0 / 0 | 9 | 252,621 | 68.2% |
-| Training sample | Basic | Repeats | 7 | 0 / 0 | 9 | 325,627 | 59.0% |
-| Training sample | Assisted | Four | 28 | 0 / 1 | 5 | 221,190 | 86.0% |
-| Training sample | Assisted | Repeats | 14 | 0 / 0 | 6 | 450,813 | 71.6% |
+| Test | `raw` | Four | 135 | 0 / 0 | 2 | 1,398,073 | 89.7% |
+| Test | `raw` | Repeats | 119 | 0 / 0 | 2 | 2,873,767 | 78.8% |
+| Test | `emend` | Four | 132 | 0 / 0 | 1 | 1,485,617 | 86.7% |
+| Test | `emend` | Repeats | 109 | 0 / 0 | 1 | 2,585,979 | 76.9% |
+| Challenge | `raw` | Four | 47 | 0 / 0 | 0 | 650,328 | 76.7% |
+| Challenge | `raw` | Repeats | 19 | 0 / 0 | 0 | 1,210,583 | 56.6% |
+| Challenge | `emend` | Four | 56 | 0 / 0 | 0 | 533,912 | 93.3% |
+| Challenge | `emend` | Repeats | 53 | 0 / 0 | 0 | 1,167,862 | 85.4% |
+| Training sample | `raw` | Four | 14 | 0 / 0 | 9 | 252,621 | 68.2% |
+| Training sample | `raw` | Repeats | 7 | 0 / 0 | 9 | 325,627 | 59.0% |
+| Training sample | `emend` | Four | 28 | 0 / 1 | 5 | 221,190 | 86.0% |
+| Training sample | `emend` | Repeats | 14 | 0 / 0 | 6 | 450,813 | 71.6% |
 
 ### Verification
 
