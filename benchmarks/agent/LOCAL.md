@@ -298,6 +298,21 @@ the public checks or the independent grader. Both builds gave the
 same result in this diagnostic. The scored sessions retain all original
 actions.
 
+### Training sample and identical-tool control
+
+We kept this sample separate from both evaluations. On 56 training
+tasks Qwen solved **7 / 9 / 6**. All successes came from programs.
+Every assisted success was on a migration. On the 12 migrations,
+assistance gained three solves over basic tools and lost five. On
+Exercism one answer solved three, basic tools solved one and assistance
+solved none. The sample has just 32 families.
+
+On the 12 standard I/O tasks, both interactive arms had identical
+tools, prompts and paired seeds. All 37 requests matched by digest
+and token count. All recorded actions, observations, submissions and
+grades matched, using 39,009 tokens per arm. Neither arm solved any
+of the 12.
+
 ### Matched comparisons
 
 A win means only the assisted arm passed in that pair. A loss means
@@ -312,13 +327,15 @@ They describe sensitivity to the sampled families at fixed generations.
 | Test | vs basic | 99 | 1 / 2 | -0.52 [-2.42, +1.08] | +17.56% [-5.29, +34.68] |
 | Challenge | vs direct | 49 | 0 / 0 | 0 [0, 0] | -2284.11% [-3741.87, -1253.93] |
 | Challenge | vs basic | 49 | 0 / 0 | 0 [0, 0] | -186.71% [-333.37, -84.08] |
+| Training sample | vs direct | 32 | 3 / 4 | -1.79 [-9.52, +6] | -1448.16% [-4738.2, -464.46] |
+| Training sample | vs basic | 32 | 3 / 6 | -5.36 [-17.31, +5.71] | -99.4% [-413.15, +25.4] |
 
 ### Languages and suites
 
 The counts include failures, incomplete replies and late turns. Rows
 overlap. The program rows on test and challenge are all file edits.
 The challenge proofs all come from the standalone suite and have only
-Mathlib.
+Mathlib. The training sample includes other programming suites.
 
 | Test | Tasks | Solves, direct / basic / assisted | Tokens, direct / basic / assisted | Wins / losses vs direct | Wins / losses vs basic |
 |---|---:|---:|---:|---:|---:|
@@ -345,6 +362,22 @@ Mathlib.
 | TypeScript | 12 | 0 / 0 / 0 | 26,513 / 703,416 / 2,275,251 | 0 / 0 | 0 / 0 |
 | Lean | 37 | 0 / 0 / 0 | 279,475 / 1,526,265 / 1,119,105 | 0 / 0 | 0 / 0 |
 
+| Training sample | Tasks | Solves, direct / basic / assisted | Tokens, direct / basic / assisted | Wins / losses vs direct | Wins / losses vs basic |
+|---|---:|---:|---:|---:|---:|
+| All | 56 | 7 / 9 / 6 | 102,409 / 795,106 / 1,585,451 | 3 / 4 | 3 / 6 |
+| Programs | 44 | 7 / 9 / 6 | 15,100 / 500,986 / 1,292,646 | 3 / 4 | 3 / 6 |
+| Python | 12 | 0 / 2 / 1 | 3,879 / 273,353 / 666,143 | 1 / 0 | 1 / 2 |
+| Rust | 16 | 3 / 3 / 3 | 5,723 / 77,091 / 268,373 | 2 / 2 | 2 / 2 |
+| TypeScript | 16 | 4 / 4 / 2 | 5,498 / 150,542 / 358,130 | 0 / 2 | 0 / 2 |
+| Migrations | 12 | 4 / 8 / 6 | 4,726 / 192,131 / 866,424 | 3 / 1 | 3 / 5 |
+| Exercism | 12 | 3 / 1 / 0 | 2,292 / 141,917 / 269,055 | 0 / 3 | 0 / 1 |
+| Multi-SWE | 8 | 0 / 0 / 0 | 1,748 / 127,929 / 118,158 | 0 / 0 | 0 / 0 |
+| Standard I/O | 12 | 0 / 0 / 0 | 6,334 / 39,009 / 39,009 | 0 / 0 | 0 / 0 |
+| Lean | 12 | 0 / 0 / 0 | 87,309 / 294,120 / 292,805 | 0 / 0 | 0 / 0 |
+| Workbook | 4 | 0 / 0 / 0 | 24,717 / 110,403 / 82,889 | 0 / 0 | 0 / 0 |
+| Bridges | 4 | 0 / 0 / 0 | 37,052 / 69,386 / 74,154 | 0 / 0 | 0 / 0 |
+| Practice | 4 | 0 / 0 / 0 | 25,540 / 114,331 / 135,762 | 0 / 0 | 0 / 0 |
+
 ### How the sessions ended
 
 A normal exit can still fail the grader. An incomplete reply failed to
@@ -361,13 +394,19 @@ allowance for another reply.
 | Challenge | Direct | 50 | 0 | 23 | 0 | 0 | 0 |
 | Challenge | Basic | 38 | 9 | 26 | 0 | 0 | 0 |
 | Challenge | Assisted | 5 | 16 | 52 | 0 | 0 | 0 |
+| Training sample | Direct | 49 | 0 | 7 | 0 | 0 | 0 |
+| Training sample | Basic | 42 | 6 | 8 | 0 | 0 | 0 |
+| Training sample | Assisted | 35 | 14 | 7 | 0 | 0 | 0 |
 
 ### Replaying shorter sessions
 
 Regrading at the [two silent cutoffs](#shorter-sessions) kept all three
 primary successes. A four-reply cutoff saved 89.7% of basic tokens
-and 86.7% of assisted tokens on that set.
-The savings below compare each arm with its own full run.
+and 86.7% of assisted tokens on that set. It lost one assisted success
+on the training sample. The repeat cutoff preserved every grade on all
+three sets and saved between 56.6% and 85.4% of tokens. These cutoffs
+use the recorded choices. A model told to expect a short session might
+behave differently. Each comparison uses its own full run as the base.
 
 | Sample | Policy | Stop | Shortened | Gained / lost | Solved | Tokens | Saved |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -379,10 +418,14 @@ The savings below compare each arm with its own full run.
 | Challenge | Basic | Repeats | 19 | 0 / 0 | 0 | 1,210,583 | 56.6% |
 | Challenge | Assisted | Four | 56 | 0 / 0 | 0 | 533,912 | 93.3% |
 | Challenge | Assisted | Repeats | 53 | 0 / 0 | 0 | 1,167,862 | 85.4% |
+| Training sample | Basic | Four | 14 | 0 / 0 | 9 | 252,621 | 68.2% |
+| Training sample | Basic | Repeats | 7 | 0 / 0 | 9 | 325,627 | 59.0% |
+| Training sample | Assisted | Four | 28 | 0 / 1 | 5 | 221,190 | 86.0% |
+| Training sample | Assisted | Repeats | 14 | 0 / 0 | 6 | 450,813 | 71.6% |
 
 ### Verification
 
-All 801 evaluation episodes in the tables above replayed in fresh
+All 969 evaluation episodes in the tables above replayed in fresh
 sandboxes without model calls. All observations, grader decisions and
 full-run totals matched. The digests identify the private archives.
 
@@ -390,6 +433,7 @@ full-run totals matched. The digests identify the private archives.
 |---|---|
 | Test | `d9a91d39a286f377eee5fa51a1af8d5e4c99ba07e9aad20415af055e1556dbca` |
 | Challenge | `0c7012aa0e7054c4e9cfcaef829c4bced33fe039514f92f66bdae1d99e1e09d5` |
+| Training sample | `361bef187499efcf5289ea24bae80804886e882e71abb23c7d2ac4057e4e81cb` |
 
 ## Inference host
 
