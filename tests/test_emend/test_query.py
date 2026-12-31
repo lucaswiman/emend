@@ -884,6 +884,33 @@ def test_lookup_prefilters_only_literal_names_and_still_checks_declarations(tmp_
     assert len(lookup("matchName", "other_name").splitlines()) == 2
 
 
+def test_lookup_reuses_one_cache_per_project_in_a_directory(tmp_path, monkeypatch):
+    from emend.analysis_store import AnalysisStore
+    from emend.transform.dispatch import cmd_lookup
+
+    root = tmp_path / "library"
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("EMEND_ANALYSIS_CACHE_DIR", str(cache))
+    paths = []
+    for relative in ("a", "b", "nested/src", "nested/tests", "z"):
+        folder = root / relative
+        folder.mkdir(parents=True)
+        path = folder / "item.lean"
+        path.write_text("theorem needle : True := by trivial\n")
+        paths.append(path)
+    (root / "nested" / "lean-toolchain").touch()
+    try:
+        assert not cmd_lookup(str(root), name=["absent"], paths_only=True)
+        assert not cache.exists()
+        assert len(cmd_lookup(str(root), name=["needle"], paths_only=True).splitlines()) == 5
+        owners = [AnalysisStore.existing_for_path(p).project_root for p in paths]
+        assert owners == [root, root, root / "nested", root / "nested", root]
+        assert len(list(cache.iterdir())) == 2
+        assert not list(root.rglob(".emend"))
+    finally:
+        AnalysisStore.close_under(root)
+
+
 def test_literal_lookup_reads_pending_batch_source(tmp_path):
     from emend.edit_session import EditSession, write_source
     from emend.transform.dispatch import cmd_lookup

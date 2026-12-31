@@ -119,9 +119,12 @@ def _canonical_paths(paths: Iterable[str]) -> Iterator[str]:
         yield os.path.realpath(candidate) if os.path.islink(candidate) else candidate
 
 
-def collect_symbol_info(filepath: Path, source: str, *, language: str | None = None) -> list[SymbolInfo]:
+def collect_symbol_info(
+    filepath: Path, source: str, *, language: str | None = None, store: AnalysisStore | None = None,
+) -> list[SymbolInfo]:
     """Project exact source into fresh, caller-owned lookup/index results."""
-    store = AnalysisStore.existing_for_path(filepath) or AnalysisStore.open(filepath.parent)
+    if store is None:
+        store = AnalysisStore.existing_for_path(filepath) or AnalysisStore.open(filepath.parent)
     from emend.language_registry import detect_language, grammar_extension, load_config
     cfg = load_config(language or detect_language(filepath) or "python")
     return _symbol_info_view(

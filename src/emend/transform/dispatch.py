@@ -2,6 +2,7 @@
 from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from functools import cache
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -159,10 +160,15 @@ def cmd_lookup(
     if metadata or (target and target.line_start is not None):
         query_declarations = False
     if query_declarations or has_filters or (matching and target is None):
+        from emend.analysis_store import AnalysisStore
+        from emend.project_config import find_project_root, project_workspace
+
+        workspace = None
         if Path(file_or_pattern).is_dir():
             from emend.file_collection import collect_all_source_files
-            files_to_query = sorted(collect_all_source_files(str(Path(file_or_pattern).resolve()),
-                                                           [language] if language else None))
+            root = Path(file_or_pattern).resolve()
+            workspace = find_project_root(root)
+            files_to_query = sorted(collect_all_source_files(str(root), [language] if language else None))
         elif '*' in file_or_pattern or '?' in file_or_pattern:
             files_to_query = ExtendedSelector(file_or_pattern, []).expand_file_glob(language)
         else:
@@ -174,6 +180,21 @@ def cmd_lookup(
             depths=depth or [], params=has_param or [],
             case_insensitive=case_insensitive, smart_case=smart_case,
         )
+
+        @cache
+        def store_for(parent: Path) -> AnalysisStore | None:
+            # Without a project marker a mounted source tree would otherwise
+            # get one SQLite writer per subdirectory. Keep nested projects separate.
+            if workspace is None:
+                return None
+            with project_workspace(workspace):
+                return AnalysisStore.open(parent)
+
+        def symbols_in(file, source):
+            path = Path(file)
+            return query_symbols(path, filters, type_oracle, source=source, language=language,
+                                 store=store_for(path.parent))
+
         if declaration_component and target:
             from .components import declaration_components
 
@@ -183,7 +204,7 @@ def cmd_lookup(
                 source = read_source(file)
                 allowed = None
                 if has_filters:
-                    symbols = query_symbols(Path(file), filters, type_oracle, source=source, language=language)
+                    symbols = symbols_in(file, source)
                     allowed = {s.path_parts for s in symbols}
                 for symbol, value in declaration_components(target.with_file_path(file), source, allowed, matching):
                     row = {"symbol": symbol, "value": value}
@@ -215,7 +236,7 @@ def cmd_lookup(
         else:
             sources = ((path, read_source(path)) for path in files_to_query)
         for fpath, source in sources:
-            symbols = query_symbols(Path(fpath), filters, type_oracle, source=source, language=language)
+            symbols = symbols_in(fpath, source)
             # A bare "file::*" query lists nested symbols too.
             if target and target.symbol_path and (
                     namespaced or matching or target.symbol_path != ["*"]):
