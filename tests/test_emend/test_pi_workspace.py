@@ -113,6 +113,23 @@ def test_balanced_pi_blocks_are_deterministic_across_languages_and_orders():
         assert max(tally.values()) - min(tally.values()) <= 1
 
 
+def test_proof_subset_preserves_the_order_and_locks_its_sources(monkeypatch):
+    from benchmarks.agent import pi_study as study
+    from benchmarks.agent.curriculum import release
+
+    proofs = study.tasks_for("proofs")
+    assert len(proofs) == 37 and all(t.language == "lean" for t in proofs)
+    monkeypatch.setattr(study, "runtime", lambda _: "lean")
+    monkeypatch.setattr(study, "launcher", lambda: {})
+    h = study.manifest(proofs, "proofs", "test", "low", 121920, 2, 3, False)
+    challenge = study.schedule(study.tasks_for("challenge"), h["seed"])
+    assert h["schedule"] == [block for block in challenge if block[0] in h["prompts"]]
+    assert h["release"] == release("challenge")
+    assert h["mathlib_mount"] == "/mathlib"
+    programs = study.tasks_for("functions")
+    assert study.manifest(programs, "functions", "test", "low", 1, 2, 3, False)["mathlib_mount"] is None
+
+
 def test_pi_guidance_keeps_the_task_and_limits_fixed():
     from benchmarks.agent.pi_study import instructions, tasks_for
 

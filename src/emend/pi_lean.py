@@ -16,6 +16,9 @@ from emend.pi_sandbox import compiler_box, python_command, read_staged
 from emend.project_config import LAKEFILES
 
 
+MATHLIB_MOUNT = "/mathlib"
+
+
 PROOF_PROMPT = """Fill the selected proof using the available Lean tools.
 Inspect goals first. Prefer imported results to re-proving them. Use lookup to
 search imports by fragments of theorem names and constants in their types.
@@ -146,9 +149,9 @@ def solve(args, task: str, prompt: str | None):
     sources = mathlib_sources(lean[1])
     mounts = []
     if sources and sources != project / "Mathlib" and not target.path.is_relative_to(sources):
-        mounts.append((sources, "/mathlib"))
+        mounts.append((sources, MATHLIB_MOUNT))
         system += (" Mathlib sources are read-only under /mathlib (e.g. Mathlib.Topology.Basic"
-                   " is /mathlib/Topology/Basic.lean). Use search for definitions, rg for text"
+                   f" is {MATHLIB_MOUNT}/Topology/Basic.lean). Use search for definitions, rg for text"
                    " and signatures to check exact names against the imports.")
     flags = agent_args(args.model, args.thinking, system, task + "\n\n" + target.statement + " by sorry")
     with tempfile.TemporaryDirectory(prefix="emend-proof-") as tmp:

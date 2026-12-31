@@ -141,3 +141,42 @@ wait "$guide_pid"
 python -m benchmarks.agent.pi_study verify ../luna-repeat --jobs 3
 python -m benchmarks.agent.pi_study verify ../luna-guide --jobs 3
 ```
+
+## Lean source layout
+
+The `proofs` group selects the 37 Lean problems in `challenge`. For a given
+seed, the order and tool assignments are identical to filtering the full
+schedule. The manifest records the source mount used by both workers.
+
+A separate test asks whether the location of the same source files affects
+how well Luna can use the tools. An earlier sample suggested that agents
+often search below `/mathlib/Mathlib`. A checkout normally has a `Mathlib`
+directory immediately below its root. Compare the two layouts below with
+fresh sessions throughout. Mount only the same read-only source tree,
+without the rest of the dependency checkout.
+
+* Directly under `/mathlib`, e.g. `/mathlib/Topology/Basic.lean`.
+* With the module prefix, e.g. `/mathlib/Mathlib/Topology/Basic.lean`.
+
+Run the two schedules concurrently with GPT-6 Luna at low reasoning, no
+guide and seed 121920. Use the same instructions, tasks, tool order and
+budgets. The prompt in both cases just gives the root `/mathlib`. This is
+a separate experiment with 222 retained sessions. Use the same three
+conditions per problem and the same complete-block retry rule as above.
+
+For each layout report passes, total and output tokens, and paired gains
+from adding tools. For each tool set compare passes and token use across
+layouts on the same problems. Estimate the change in the paired gains as in
+the prompt experiment. Use the same family resampling as above. Count
+sessions with an unsuccessful path request mentioning `/mathlib/Mathlib`
+in `bash`, `read` or `search` as a check that the intervention worked.
+Include all retained sessions in the analysis regardless of path or tool use.
+Keep the earlier runs separate.
+
+Use each pinned checkout and a distinct results directory. Run once per
+layout, then verify each directory with the checkout that produced it.
+
+```bash
+python -m benchmarks.agent.pi_study run "$out" --group proofs --model gpt-6-luna --seed 121920 --jobs 3
+python -m benchmarks.agent.pi_study verify "$out" --jobs 3
+```

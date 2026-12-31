@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 
 from emend.pi import DEFAULT_MODEL, agent_args, run_agent
-from emend.pi_lean import mathlib_sources
+from emend.pi_lean import MATHLIB_MOUNT, mathlib_sources
 from emend.pi_workspace import check_menu, menu, project_server, tool_worker, workspace
 from benchmarks.compare_mcp import THINKING, launcher, run_pair, validate_meter
 
@@ -22,7 +22,8 @@ from .run import DIR, LONG, grade
 
 BUDGET = {k: LONG[k] for k in ("max_calls", "max_output", "timeout")}
 SEED = 121917
-GROUPS = ("challenge", "functions")
+FORMAT = "pi-workspace-v3"
+GROUPS = ("challenge", "functions", "proofs")
 
 
 def conditions(task):
@@ -32,6 +33,8 @@ def conditions(task):
 def tasks_for(group):
     if group == "challenge":
         return select(split="challenge")
+    if group == "proofs":
+        return select(split="challenge", language="lean")
     if group == "functions":
         return [t for split in BASE_SPLITS for t in select(split=split)
                 if t.language != "lean" and not json.loads(t.tests).get("old_api")
@@ -106,7 +109,7 @@ def boxes(folder, task, condition):
         source = mathlib_sources(_lean_paths(False))
         if source is None:
             raise ValueError("Use the pinned Mathlib checkout with sources and compiled libraries")
-        shared = ["--ro-bind", str(source), "/mathlib"]
+        shared = ["--ro-bind", str(source), MATHLIB_MOUNT]
 
     def box(emend):
         args = offline(folder, task.language, writable=True, mathlib_only=task.mathlib_only, emend=emend)
@@ -233,10 +236,11 @@ def sample(task, condition, model, thinking, *, guided=False):
 def manifest(tasks, group, model, thinking, seed, retries, jobs, guided):
     versions = {lang: runtime(next(t for t in tasks if t.language == lang))
                 for lang in sorted({t.language for t in tasks})}
-    return dict(format="pi-workspace-v2", group=group, model=model, thinking=thinking,
+    return dict(format=FORMAT, group=group, model=model, thinking=thinking,
+                mathlib_mount=MATHLIB_MOUNT if "lean" in versions else None,
                 jobs=jobs, guided=guided, observer=digest((DIR.parent / "compare_mcp.py").read_text()),
                 runtimes=versions, launcher=launcher(), seed=seed, retries=retries,
-                budget=BUDGET, no_guardian=True, release=release("challenge" if group == "challenge" else "test"),
+                budget=BUDGET, no_guardian=True, release=release("test" if group == "functions" else "challenge"),
                 prompts={t.id: digest([t.files, *instructions(t, guided=guided)]) for t in tasks},
                 conditions={k: list(menu(k)) for k in ("pi", "refactor", "lean")},
                 schedule=schedule(tasks, seed))
@@ -366,7 +370,7 @@ def main():
     else:
         h = json.loads(path.read_bytes())
         tasks = tasks_for(h["group"])
-        if h.get("format") != "pi-workspace-v2":
+        if h.get("format") != FORMAT:
             p.error("Use the original revision to verify this archive")
         expected = manifest(tasks, h["group"], h["model"], h["thinking"], h["seed"], h["retries"],
                             h["jobs"], h["guided"])
