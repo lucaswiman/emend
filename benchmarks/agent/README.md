@@ -1,6 +1,8 @@
 # Emend as a coding environment
 
-There are five entry points for agents and policies.
+[Compare Pi with and without emend](PI_STUDY.md) with `benchmarks.agent.pi_study`.
+It keeps Pi's native file editing and shell tools in every condition. The
+agent sees each emend tool under its short name, such as `rewrite` or `goals`.
 
 * `emend-pi` runs one agent in a trusted project, optionally limited to a proof or file.
 * `benchmarks.agent.rl` gives a policy an isolated task, tool observations and a terminal reward. It runs offline without Pi, model weights or an API key.
@@ -78,6 +80,10 @@ A proof may use local facts inside the term. Extra declarations are rejected. Fo
 <a id="what-counts-as-basic-tools"></a>
 
 ### Which tools can the model use?
+
+The following menus belong to the **standalone RL environment**. Its
+policies have no host editor. The file actions live in [the benchmark](file_actions.py).
+They are absent from the packaged emend MCP and the [native Pi comparison](PI_STUDY.md).
 
 Both `raw` and `emend` run the emend MCP server. Only the separate
 `direct` condition has no tools. The model sees the task and starter,
@@ -159,7 +165,7 @@ the original proofs, broken clients and reference migrations without Pi.
 
 ## One agent with Pi
 
-Install `emend[mcp]` or use the virtual environment above. Provide the local `pi-sandbox` launcher with `--ro`, `--rw` and `--mcp` support, Pi's `openai-codex` login and model access. Focused workflows and the paired runner use `/usr/bin/nc.openbsd` to connect to one private MCP socket. These external executables are separate from emend.
+Install `emend[mcp]` or use the virtual environment above. Provide the standalone Pi 1.12 binary, the local `pi-sandbox` launcher with `--ro`, `--rw` and `--no-guardian` support, and Pi's `openai-codex` login with model access. Focused workflows use `/usr/bin/nc.openbsd` to connect to a private MCP socket. These external executables are separate from emend.
 
 ```bash
 example=$(mktemp -d)
@@ -177,17 +183,16 @@ emend-pi --project "$TBE" \
   --thinking off --json 'Prove the selected theorem.'
 ```
 
-The first two examples use only the temporary TypeScript files. The first restricts the agent to search. The second returns a staged diff. The third uses the [pinned Topology by Example checkout](REPRODUCE.md#lean-dependencies) and masks the existing proof. All three leave the original source unchanged. Use `--system-file prompt.txt` to read custom instructions from a file or `-` for a task on stdin. Choose a project whose source you can share with the model provider.
+The first two examples use only the temporary TypeScript files. The first adds only emend's `search` to Pi. The second returns a staged diff. The third uses the [pinned Topology by Example checkout](REPRODUCE.md#lean-dependencies) and masks the existing proof. All three leave the original source unchanged. Use `--system-file prompt.txt` to read custom instructions from a file or `-` for a task on stdin. Choose a project whose source you can share with the model provider.
 
 Defaults are `--model gpt-6-luna --thinking low --max-calls 40 --attempts 16 --max-output 12000 --timeout 900`. Output tokens are checked at message boundaries. A final message can exceed the cap.
 
-One MCP server handles requests in arrival order. Each edit and check completes before the next action starts, even when a model proposes several changes in one turn. For exact replay, send one action at a time with `EmendEnv.step` or `rl serve`. Parallelize across independent environments. A Pi client can start calls in a different order from the one in which the server receives them.
+Pi supplies `read`, `bash`, `edit` and `write`. The wrapper connects to emend over MCP and registers its tools without server prefixes. The server receives structural requests in order. Wait for a result before issuing a dependent call, especially when combining shell and MCP operations.
 
-* General mode mounts the project read-only and starts the `agent` profile. It exposes `read`, `search`, `references`, `check`, `edit`, `rewrite`, `set_component` and `rename`. Analysis uses a temporary cache. Narrow the set with `--tools read,search,check`. Shared tool names use the compact schemas by default. Choose `--profile core` for the standard schemas. A selection such as `--tools search,transform` that requires the standard server still selects it automatically.
-* **General `--apply` grants direct write access to the project** throughout the run. The `agent` editing tools require `apply=true` to save a change. Use a disposable worktree and inspect the diff. A normal Pi exit alone does not establish task success.
-* `--file` stages one supported file and returns a diff. The default prompt includes the source up to 4,096 bytes. For larger inputs or custom prompts, use `read` and follow any continuation offset. The agent can `edit`, `rewrite`, `write` or `undo`. `--apply` publishes a changed file after normal completion and a successful Tree-sitter parse. This covers Python, TypeScript and JavaScript variants, Rust, Lean, HTML, CSS, SQL, Jinja2 and Datalog. Run the project's tests afterward. For Lean proof checking use `--proof`.
-* `--proof` masks one exact Lean proof. Use a trusted project with built dependencies. The agent gets a statement, search of imported signatures, goals, premise suggestions, exact name checks and proposal feedback. It returns the first verified term after rechecking it on a fresh snapshot. `--apply` publishes only that proof. Both focused modes refuse publication if the original source changed.
-* With Pi 1.12 the proof session ends at verifier acceptance or final rejection. A temporary extension stops the turn and records `proof_stop_requests`. This count must match the number of metered provider turns. The [comparison protocol](MCP_PROTOCOL.md) describes how the runner distinguishes the local cancellation from a new provider turn. File and project agents can continue checking their edits.
+* General mode adds `search`, `references`, `rewrite`, `set_component`, `rename` and `check` with a temporary analysis cache. `--tools search,check` restricts the additions. Shared tool names use the agent schemas by default. Choose `--profile core` for the standard schemas or request a set such as `--tools search,transform` that requires them.
+* **General `--apply` grants direct write access to the project** throughout the run. Pi's file and shell tools write directly. The emend operations preview by default and need `apply=true` to save. Use a disposable worktree and inspect the diff. General mode otherwise mounts the project read-only.
+* `--file` stages one supported file and returns a diff. A short file (up to 4,096 bytes) accompanies the default prompt. Use `read` for larger files and custom prompts. `--apply` publishes on normal completion after a successful Tree-sitter parse. This covers Python, TypeScript and JavaScript variants, Rust, Lean, HTML, CSS, SQL, Jinja2 and Datalog. Verify behavior with the project's tests.
+* `--proof` masks one exact Lean proof in a trusted project with built dependencies. It adds `goals`, `lookup`, `signatures` and `prove`. A successful `prove` saves the term in the staged file. The agent can also use Pi's editor and invoke Lean directly. A fresh verifier rechecks the final proof against the original theorem. `--apply` publishes only that proof. Both focused modes refuse publication if the original source changed.
 * `--json` includes public calls, their arguments and outputs, timing and usage. `total_tokens` includes input, cache reads, cache writes and output. Reasoning is already part of output. Check `provider_levels` and `reported_turns` before comparing budgets. Treat logs and saved traces like source code. Keep them private if they contain private code.
 
 Pi can reach the provider and shares launcher settings and access credentials. The focused MCP workers and evaluators have separate, offline Bubblewrap namespaces with runtime mounts and a disposable task directory. Task isolation prevents accidental reuse across retries. Treat the setup as a research harness for controlled tasks. For hostile submissions, use separately provisioned workers with stronger resource and credential isolation.

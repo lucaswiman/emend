@@ -65,8 +65,8 @@ The optional extra installs MCP SDK v2 (`mcp>=2.0`).
 On Linux, the experimental [Pi wrapper and RL environment](benchmarks/agent/README.md)
 can run a one-off agent with `emend-pi`, or run and replay isolated MCP
 episodes for Lean, Python, Rust and TypeScript. Offline training and replay
-work without Pi or model credentials. See the [Luna comparisons](benchmarks/agent/MCP_RESULTS.md)
-for token usage, verified outcomes and limitations.
+work without Pi or model credentials. The [Pi comparison](benchmarks/agent/PI_STUDY.md)
+keeps Pi's built-in tools in every session and adds refactorings or Lean tools.
 
 #### Adding emend to Claude Code
 
@@ -171,15 +171,15 @@ Append `--schema` to inspect the tools without starting a server.
 
 | Task | Agent tools |
 |---|---|
-| Read source, find code or a symbol | `read`, `search` |
+| Find symbols and structural patterns | `search` |
 | Inspect uses or check rules (syntax only without a rules file) | `references`, `check` |
-| Replace exact text or all matches of a pattern | `edit`, `rewrite` |
+| Replace structural matches across a file or directory | `rewrite` |
 | Edit a symbol component or rename a symbol | `set_component`, `rename` |
 
 Project edits preview by default. Repeat a request with `apply=true` to save.
 Searching for a name returns definitions first. In their absence, it finds
 code occurrences in the given scope. Use `mode="symbol"` for declarations
-only, `mode="code"` to match code, or `mode="text"` to include strings and comments.
+only or `mode="code"` to match code. Use the host editor for literal text.
 For example, use `search(query="old($X)", path="src")` and inspect
 `rewrite(path="src", pattern="old($X)", replacement="modern($X, 1)")`
 before applying a migration to a single-language directory.
@@ -189,7 +189,9 @@ The default `core` profile and its `refactor` alias expose `search`,
 `grammar_and_cookbook`. Both `expert` and `full` add `mappings`.
 Use these profiles for [advanced analysis and transformations](src/emend/grammar_and_cookbook.rst).
 The [Pi wrapper](benchmarks/agent/README.md#one-agent-with-pi) defaults to
-`agent` and has focused modes for a single file or a Lean proof.
+`agent`. Pi keeps `read`, `bash`, `edit` and `write`. The six emend tools use
+the short names in the table. Focused modes stage a single file or a Lean
+proof. For proofs, `goals`, `lookup`, `signatures` and `prove` are also available.
 
 ## Usage
 

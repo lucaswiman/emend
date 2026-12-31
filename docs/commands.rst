@@ -398,7 +398,7 @@ standard and free-threaded Python versions as the core CLI.
    emend tool mcp --transport sse --port 8080
    emend tool mcp --profile agent
    emend tool mcp --profile agent --schema
-   emend tool mcp --profile agent --tools read,search,references,check
+   emend tool mcp --profile agent --tools search,references,check
 
 Choose a profile
 ~~~~~~~~~~~~~~~~
@@ -409,7 +409,7 @@ and ``grammar_and_cookbook``. Both ``expert`` and ``full`` add ``mappings``.
 Use ``--tools`` to request specific tool names. The ``agent`` profile uses
 a separate set of smaller actions, with different arguments even for shared
 names. Both commands infer a compatible profile for ``--tools``. For example,
-``--tools read,edit`` selects agent and ``--tools search,transform`` selects
+``--tools search,rewrite`` selects agent and ``--tools search,transform`` selects
 core. If every name is shared, ``emend tool mcp`` defaults to core and
 ``emend-pi`` defaults to agent. An explicit ``--profile`` limits which tools
 can be selected. Inspect ``--schema`` for the selected profile.
@@ -447,17 +447,15 @@ with ``language`` or ``files``. Check the resulting diff after ``fix=true``.
 Work with the agent profile
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-* ``read(path)`` returns source text. For a long file, continue at the
-  suggested character offset. Newlines are normalized on read.
+Use the host editor for file reads and literal edits. In Pi, ``edit``
+can batch several distinct replacements in the original file.
+
 * ``search(query, path=".")`` accepts a name, selector, file, directory
   or pattern. A bare name returns definition selectors. If none are in
   scope, it returns structural matches as ``file:line`` locations. Use
   ``mode="symbol"`` or ``::name`` for declarations only. Both ``old(2)``
   and ``old($X)`` match code. Use ``mode="code"`` to search for occurrences
   even if a definition exists or to preserve a leading ``::`` in a pattern.
-  Use ``mode="text"`` for case-sensitive literal text, including comments,
-  strings and mixed HTML in templates. It reports one excerpt per matching
-  line. Read the file for more context and use ``edit`` for literal changes.
 * ``references(selector)`` lists resolved uses of one symbol. Dynamic calls
   can be missed. Lean references need current compiler indexes. References
   and symbol renames require readable UTF-8 sources for the selected language.
@@ -470,11 +468,7 @@ Work with the agent profile
   project it checks whole-file Tree-sitter syntax and reports the first
   problem per file with one-based line and character column. Requesting a
   specific rule still requires a rules file. Neither mode runs tests.
-* ``edit(path, old, new)`` requires a unique match. For example, ``aba``
-  has two possible starts in ``ababa``. Include more context to pick one.
-  With ``all_matches=true`` replacements run left to right without overlap.
-  This includes text inside strings, comments and longer identifiers.
-  ``rewrite(path, pattern, replacement)`` changes every structural match
+* ``rewrite(path, pattern, replacement)`` changes every structural match
   in a file, glob or single-language directory.
 * ``set_component(selector, value)`` takes a selector such as
   ``src/client.py::send[body]`` and just the new component contents.
@@ -523,7 +517,7 @@ pattern for the ``rewrite`` preview.
      - ``old($X).``
      - ``current($X).``
 
-All four editing actions return a preview by default. Repeat with
+The three emend editing actions return a preview by default. Repeat with
 ``apply=true`` to save. Previews of large changes can be truncated.
 Narrow the path to inspect the full diff before saving. A multi-file
 rewrite validates all proposed edits before publishing them. Inspect
@@ -531,23 +525,21 @@ the working tree if a write is interrupted. For a read-only checkout,
 set ``EMEND_ANALYSIS_CACHE_DIR`` to a writable directory for the analysis
 store. It separates different project roots automatically.
 
-In a trusted Linux project, ``emend-pi`` starts a fresh agent with this
-profile and a private analysis cache. Pass ``--tools read,search,check`` to
-limit the tools. For standard schemas, use ``--profile core`` or a list
-that requires them, such as ``--tools search,transform``. Every tool must
-belong to one vocabulary. The project is mounted read-only
-unless ``--apply`` is given. Use ``--file`` for a staged syntax-checked
-edit or ``--proof`` for compiler verification of a single Lean proof.
-These focused modes supply their own tool sets.
+In a trusted Linux project, ``emend-pi`` starts a fresh Pi session with a
+private analysis cache. It registers the six emend tools by their MCP names
+alongside Pi's ``read``, ``bash``, ``edit`` and ``write``. For example,
+``--tools search,check`` restricts the additions to two. For standard
+schemas, pass ``--profile core`` or a list that requires them, such as
+``--tools search,transform``. The project is read-only unless ``--apply``
+is given. With write access, Pi's native tools can change files directly.
 
-In ``--file`` mode, a short file can include suggestions below
-``--- End of source ---``. The repeated calls list shows the most frequent
-patterns first. Each line can go directly into the ``pattern`` argument
-of ``rewrite``. You can also rename the captures to describe their roles.
-For example, to migrate a call from end coordinates to lengths,
-rewrite ``interval($START, $END)`` as
-``span($START, ($END) - ($START))`` if the end is exclusive and the
-arguments have no side effects. Inspect the diff for duplicated evaluation.
-When an identifier also appears in literal text, the source view can
-show the separate match counts. Treat the suggestions as guidance.
-Only the text above the marker belongs in a whole-file write.
+Use ``--file`` for a staged syntax-checked edit or ``--proof`` for one
+Lean proof. Both focused modes use disposable workspaces. The latter adds
+``goals``, ``lookup``, ``signatures`` and ``prove``. A successful ``prove``
+saves the proof in the staged file. A fresh verifier checks the final
+proof before publication.
+
+For example, to migrate a call from end coordinates to lengths, rewrite
+``interval($START, $END)`` as ``span($START, ($END) - ($START))`` if the end
+is exclusive and the arguments have no side effects. Inspect the diff
+for duplicated evaluation.
