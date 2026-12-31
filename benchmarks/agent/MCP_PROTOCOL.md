@@ -249,6 +249,26 @@ digest of every Pi command, anonymized session IDs, usage and RL traces.
 The offline check reconstructs the requests. Add `--replay` on the pinned
 build to verify every tool observation and reward.
 
+#### Trying a single program first
+
+After studying the challenge we defined a second analysis for the original
+48 test programs and the 44 programs in the training sample. The individual
+sessions already existed. Keep all programs in each sample. Accept the
+one-answer program if its public `write` response is exactly
+`File updated.\nPublic checks passed.` without an error. Otherwise use the
+separate interactive session from the same starter. Count both token bills
+when falling back. The choice uses no hidden test, test score, tool-call
+count or output from the interactive session. This is an offline estimate
+of a policy that can spend a second model budget on a failed public check.
+It does not represent a single run under the original limit.
+
+Run `check --against` with the current comparison script to see
+`groups.programs.program_first` and the language breakdown. Its
+`public_only` count tracks accepted programs that failed the hidden tests.
+The interval under `vs_partner` compares this two-stage policy with always
+running the selected tool arm. Sampling and replay still use the pinned
+snapshot above.
+
 ### Building the challenge control
 
 The old runner predates the new split. To build the **before** side of

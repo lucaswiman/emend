@@ -105,3 +105,21 @@ def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypa
                    dict(runtime={"implementation": "different"})):
         with pytest.raises(ValueError):
             audit(**change)
+
+
+def test_program_fallback_uses_only_the_public_check_and_charges_both_sessions():
+    from benchmarks.direct_pi import program_first
+
+    direct = dict(verified=False, total_tokens=60)
+    tools = dict(verified=True, total_tokens=200)
+    passed = dict(name="write", error=False, result="File updated.\nPublic checks passed.")
+    # A public pass concealing a hidden failure must not trigger another attempt.
+    assert program_first(passed, direct, tools) == dict(verified=False, total_tokens=60, fallback=False)
+    for changes in (dict(name="finish"), dict(error=True), dict(result="Test failed."),
+                    dict(result="File updated.\nOutput mismatched\nPublic checks passed.")):
+        failed = dict(passed, **changes)
+        for verified in (True, False):
+            second = dict(tools, verified=verified)
+            assert program_first(failed, direct, second) == dict(verified=verified, total_tokens=260, fallback=True)
+            assert program_first(failed, dict(direct, verified=True), second)["verified"] == verified
+    assert direct == dict(verified=False, total_tokens=60)

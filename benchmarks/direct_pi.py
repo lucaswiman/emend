@@ -105,6 +105,15 @@ def trial(folder, index, task):
     return row
 
 
+def program_first(observation, direct, tools):
+    """Use an independently recorded tools session only if the public check failed."""
+    passed = (observation["name"] == "write" and not observation["error"]
+              and observation["result"] == "File updated.\nPublic checks passed.")
+    chosen = direct if passed else tools
+    return dict(verified=chosen["verified"], fallback=not passed,
+                total_tokens=direct["total_tokens"] + (0 if passed else tools["total_tokens"]))
+
+
 def audit(header, rows, *, jobs=0, against=None, arm="after"):
     split = header["split"]
     if header["release"] != release(split) or header["budget"] != LONG or header["seed"] != SEEDS[split]:
@@ -146,6 +155,8 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
         pair = dict(id=task.id, before=dict(verified=bool(reward), total_tokens=row["total_tokens"]))
         if against:
             pair["after"] = partners[task.id]
+            if task.language != "lean":
+                pair["first"] = program_first(steps[0]["observation"], pair["before"], pair["after"])
         families[task.id] = (task.suite, task.family)
         group = "programs"
         if task.language == "lean":
@@ -166,6 +177,14 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
             solved = sum(p["after"]["verified"] for p in pairs)
             stats.update(partner=solved, partner_tokens=sum(p["after"]["total_tokens"] for p in pairs),
                          wins=solved - common, losses=stats["solved"] - common, ci95=intervals(pairs, families))
+            if all("first" in p for p in pairs):
+                staged = [dict(id=p["id"], before=p["after"], after=p["first"]) for p in pairs]
+                stats["program_first"] = dict(
+                    solved=sum(p["first"]["verified"] for p in pairs),
+                    fallback=sum(p["first"]["fallback"] for p in pairs),
+                    tokens=sum(p["first"]["total_tokens"] for p in pairs),
+                    public_only=sum(not p["first"]["fallback"] and not p["first"]["verified"] for p in pairs),
+                    vs_partner=intervals(staged, families))
         result["groups"][key] = stats
     return result
 
