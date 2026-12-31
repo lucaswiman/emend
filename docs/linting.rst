@@ -10,7 +10,7 @@ The canonical entry point is ``emend check`` reading ``.emend/rules.yaml``. ``em
 
 - A **pattern** to search for (using emend's metavariable syntax)
 - A **message** to display when the pattern is found
-- An optional **scope constraint** to exclude certain contexts
+- Optional **scope constraints** on files, languages and enclosing code
 - An optional **replacement** for auto-fixing
 
 .. code-block:: bash
@@ -50,7 +50,8 @@ Create a ``.emend/rules.yaml`` file in your project root:
        match: "$X  # type: ignore"
        message: "Avoid blanket type: ignore comments"
 
-The config file has two top-level sections:
+Pattern rules and macros
+-------------------------
 
 macros
 ~~~~~~
@@ -85,8 +86,20 @@ Each rule is a mapping with a unique key (the rule name) and the following field
      - Pattern to search for (same syntax as ``emend find``). Not required for
        flow rules that use ``flows-from``/``flows-to``.
    * - ``message``
-     - Yes
+     - No
      - Human-readable violation message.
+   * - ``language``
+     - No
+     - One language name or a list, for example ``[python, typescript]``.
+   * - ``files``
+     - No
+     - One project-relative glob or a list of globs. ``file`` is an alias.
+   * - ``exclude-paths``
+     - No
+     - Exclude matching paths in addition to the document's exclusions.
+   * - ``within``
+     - No
+     - Restrict matches and fixes to this context.
    * - ``not-within``
      - No
      - Scope constraint: exclude matches inside this context (for example,
@@ -108,17 +121,50 @@ Each rule is a mapping with a unique key (the rule name) and the following field
      - No
      - Embedded-language type: ``sql``, ``css``, or ``html``.
 
-Patterns support the full emend pattern syntax including metavariables (``$X``, ``$...ARGS``), type constraints (``$X:str``), and all expression/statement forms. See :doc:`patterns` for the complete reference.
+Pattern rules accept metavariables (``$X``, ``$...ARGS``) and syntax
+constraints (``$X:str``). See :doc:`patterns` for the complete reference.
+
+To migrate calls in Python sources while skipping generated files and
+legacy code, place this in ``.emend/rules.yaml``.
+
+.. code-block:: yaml
+
+   exclude-paths: ["src/generated/**"]
+   rules:
+     migrate-client:
+       language: python
+       files: "src/**"
+       exclude-paths: ["src/legacy/**"]
+       match: "old($X)"
+       fix: "fresh($X)"
+       message: "Use the current client"
+
+Run ``emend check src/ --rule migrate-client`` to see matches before
+adding ``--fix``. The same globs apply when you select just one file.
+Omit ``files`` or ``language`` for unrestricted matching. An empty
+inclusion list is an error. A migration with an unknown setting is
+rejected before it can change a file. Use ``options`` for metadata.
+To disable a rule, set ``enabled: false`` using a YAML boolean.
 
 
-Scope constraints (not-within)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Scope constraints
+~~~~~~~~~~~~~~~~~
 
-The ``not-within`` field filters out matches that occur within certain code structures:
+Use ``within`` to select matches inside a structure or ``not-within``
+to exclude them. The same constraint applies when reporting matches and
+applying fixes. Supply one nonempty scope per rule. The Python CLI and
+MCP also accept ``inside`` or ``where`` for ``within`` and ``not-inside``
+for ``not-within``.
 
 .. code-block:: yaml
 
    rules:
+     update-test-helper:
+       match: "old_helper($X)"
+       within: "def test_*"
+       fix: "new_helper($X)"
+       message: "Use the new test helper"
+
      no-print-in-production:
        match: "print($...ARGS)"
        not-within: "def test_*"          # Skip matches inside test functions

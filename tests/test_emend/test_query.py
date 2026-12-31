@@ -853,3 +853,104 @@ class TestQuerySymbolCollection:
         results = query_symbols(api_sample_file, filters)
         assert len(results) == 1
         assert results[0].returns == "list[str]"
+
+
+def test_lookup_prefilters_only_literal_names_and_still_checks_declarations(tmp_path, monkeypatch):
+    from emend import query
+    from emend.transform.dispatch import cmd_lookup
+
+    (tmp_path / "plain.py").write_text("def other_name(): pass\n")
+    (tmp_path / "hit.lean").write_text("theorem Demo.matchName : True := by trivial\n")
+    (tmp_path / "comment.rs").write_text("// matchName\nfn elsewhere() {}\n")
+    parsed = set()
+    collect = query._collect_symbols
+
+    def record(path, *args, **kwargs):
+        parsed.add(path.name)
+        return collect(path, *args, **kwargs)
+
+    monkeypatch.setattr(query, "_collect_symbols", record)
+    def lookup(*names, **kwargs):
+        parsed.clear()
+        return cmd_lookup(str(tmp_path), name=list(names), paths_only=True, **kwargs)
+
+    assert lookup("matchName").strip() == f"{tmp_path}/hit.lean::Demo.matchName"
+    assert parsed == {"hit.lean", "comment.rs"}
+    for pattern in ("matchN*", "*Name", "mat?h*me", "*match*Name*"):
+        assert lookup(pattern).strip() == f"{tmp_path}/hit.lean::Demo.matchName"
+        assert parsed == {"hit.lean", "comment.rs"}
+    assert not lookup("absent") and not parsed
+    assert not lookup("*absent*") and not parsed
+    for pattern in ("other*", "other_nam?", "/^other/"):
+        assert "plain.py::other_name" in lookup(pattern)
+    assert "plain.py::other_name" in lookup("OTHER_NAME", case_insensitive=True)
+    assert "plain.py::other_name" in lookup("otherName", smart_case=True)
+    assert len(lookup("matchName", "other_name").splitlines()) == 2
+
+
+@pytest.mark.parametrize("name, options", [
+    ("needle", []), ("needle", ["--output", "metadata"]), ("needle", ["--output", "selector"]),
+    ("needle[proof]", []), ("nee*le", ["--output", "selector"]),
+])
+def test_directory_selectors_read_only_candidate_snapshots(tmp_path, monkeypatch, name, options):
+    from emend.transform import dispatch
+
+    (tmp_path / "A.lean").write_text("namespace Demo\ntheorem needle : True := by trivial\nend Demo\n")
+    (tmp_path / "B.lean").write_text("namespace Other\ntheorem needle : True := by trivial\nend Other\n")
+    (tmp_path / "C.lean").write_text("namespace Demo\ntheorem unrelated : True := by trivial\nend Demo\n")
+    (tmp_path / "D.lean").write_text("theorem Demo.need : True := by trivial\n")
+    snapshots = []
+    read = dispatch.read_pattern_sources
+
+    def collect(*args, **kwargs):
+        sources = read(*args, **kwargs)
+        snapshots.extend(sources)
+        # A second read would see a different theorem.
+        (tmp_path / "A.lean").write_text("theorem changed : True := by trivial\n")
+        return sources
+
+    monkeypatch.setattr(dispatch, "read_pattern_sources", collect)
+    result = runner.invoke(app, ["-L", "lean", "find", "Demo." + name, str(tmp_path), *options])
+    assert result.exit_code == 0, result.output
+    assert ("by trivial" if "[proof]" in name else "needle") in result.output
+    assert [path for path, _ in snapshots] == [str(tmp_path / "A.lean")]
+
+
+def test_lookup_reuses_one_cache_per_project_in_a_directory(tmp_path, monkeypatch):
+    from emend.analysis_store import AnalysisStore
+    from emend.transform.dispatch import cmd_lookup
+
+    root = tmp_path / "library"
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("EMEND_ANALYSIS_CACHE_DIR", str(cache))
+    paths = []
+    for relative in ("a", "b", "nested/src", "nested/tests", "z"):
+        folder = root / relative
+        folder.mkdir(parents=True)
+        path = folder / "item.lean"
+        path.write_text("theorem needle : True := by trivial\n")
+        paths.append(path)
+    (root / "nested" / "lean-toolchain").touch()
+    try:
+        assert not cmd_lookup(str(root), name=["absent"], paths_only=True)
+        assert not cache.exists()
+        assert len(cmd_lookup(str(root), name=["needle"], paths_only=True).splitlines()) == 5
+        owners = [AnalysisStore.existing_for_path(p).project_root for p in paths]
+        assert owners == [root, root, root / "nested", root / "nested", root]
+        assert len(list(cache.iterdir())) == 2
+        assert not list(root.rglob(".emend"))
+    finally:
+        AnalysisStore.close_under(root)
+
+
+def test_literal_lookup_reads_pending_batch_source(tmp_path):
+    from emend.edit_session import EditSession, write_source
+    from emend.transform.dispatch import cmd_lookup
+
+    source = tmp_path / "original.py"
+    source.write_text("def before(): pass\n")
+    (tmp_path / "empty.py").touch()
+    with EditSession():
+        write_source(source, "def after(): pass\n")
+        assert "original.py::after" in cmd_lookup(str(tmp_path), name=["after"], paths_only=True)
+        assert not cmd_lookup(str(tmp_path), name=["before"], paths_only=True)

@@ -14,10 +14,10 @@ use crate::duplicate::find_duplicates_in_files_rs;
 use crate::editor_server::NativeEditorEngine;
 use crate::fact_db::NativeFactDb;
 use crate::refactor::{
-    find_pattern_in_files_rs, rename_symbol_in_project_rs, replace_pattern_in_files_rs,
+    find_pattern_matches, rename_symbol_in_project_rs, replace_matches, MatchOutput,
 };
-use crate::rules_config::{load_rules_doc_rs, path_matches_glob_rs, MappingsFileRs};
-use crate::store::{collect_source_files_rs, find_project_root_rs};
+use crate::rules_config::{load_rules_doc_rs, rule_files, MappingsFileRs};
+use crate::store::{collect_pattern_files, collect_source_files_rs, find_project_root_rs, source_language};
 
 /// Return the MCP `tools/list` schema array for emend's native tools.
 pub fn mcp_tools_schema() -> Value {
@@ -27,6 +27,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Search symbols, files, or structural code patterns across the project.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "query": { "type": "string", "description": "Pattern (with $METAVARS), symbol name, or file query." },
                     "mode": { "type": "string", "enum": ["hybrid", "pattern", "symbol", "file"] },
@@ -41,6 +42,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Edit code: pattern replace, component edit/add/remove, or scope-aware rename. Dry-run unless apply is true. Argument names are those of the Python server's transform tool; operations and options the native binary does not implement are rejected.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "operation": { "type": "string", "enum": ["replace", "edit", "add", "remove", "rename", "move"], "description": "replace, edit, add, remove, rename (move is not implemented natively)." },
                     "apply": { "type": "boolean", "default": false, "description": "Write changes to disk. Default is dry-run." },
@@ -51,13 +53,11 @@ pub fn mcp_tools_schema() -> Value {
                     "at": { "type": "integer", "description": "Not implemented natively." },
                     "pattern": { "type": "string", "description": "Code pattern for replace." },
                     "replacement": { "type": "string", "description": "Replacement pattern for replace." },
-                    "path": { "type": "string", "description": "File or directory to replace in (required for replace)." },
+                    "path": { "type": "string", "description": "File or single-language directory for replace. Use . for the project." },
                     "destination": { "type": "string", "description": "Not implemented natively (move)." },
                     "to": { "type": "string", "description": "New name for rename." },
                     "where": { "type": "string", "description": "Not implemented natively." },
                     "docs": { "type": "boolean", "default": false, "description": "Not implemented natively." },
-                    "no_hierarchy": { "type": "boolean", "default": false, "description": "Not implemented natively." },
-                    "unsure": { "type": "boolean", "default": false, "description": "Not implemented natively." },
                     "copy_only": { "type": "boolean", "default": false, "description": "Not implemented natively." },
                     "dedent": { "type": "boolean", "default": false, "description": "Not implemented natively." },
                     "no_update_imports": { "type": "boolean", "default": false, "description": "Not implemented natively." },
@@ -71,6 +71,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Find references, callers, or callees of a symbol via the FactGraph.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "symbol": { "type": "string" },
                     "mode": { "type": "string", "enum": ["refs", "callers", "callees"], "default": "refs" },
@@ -87,6 +88,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Run static analyses: deadcode, dupes, graph, impact, or cfg.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "mode": { "type": "string", "enum": ["deadcode", "dupes", "graph", "impact", "cfg"] },
                     "path": { "type": "string" },
@@ -99,9 +101,10 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "check",
-            "description": "Run declarative lint/policy rules from .emend/rules.yaml.",
+            "description": "Check pattern rules from .emend/rules.yaml. Other rule kinds are unsupported.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "config": { "type": "string" },
                     "rule": { "type": "string" }
@@ -113,6 +116,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Execute a read-only CozoScript/Datalog query against the project FactGraph.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "query": { "type": "string" }
                 },
@@ -124,6 +128,7 @@ pub fn mcp_tools_schema() -> Value {
             "description": "Look up or search cross-repo identifier/module mappings in .emend/mappings.yaml.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "action": { "type": "string", "enum": ["lookup", "search", "list_modules"], "default": "search" },
                     "query": { "type": "string", "default": "" }
@@ -154,7 +159,6 @@ fn validate_tool_args(name: &str, args: &Value) -> Result<(), String> {
             continue;
         };
         let ok = match property["type"].as_str() {
-            _ if value.is_null() => true,
             Some("string") => value.is_string(),
             Some("boolean") => value.is_boolean(),
             Some("integer") => {
@@ -175,6 +179,11 @@ fn validate_tool_args(name: &str, args: &Value) -> Result<(), String> {
                 "argument '{key}' of {name} must be {}",
                 property["type"].as_str().unwrap_or("of the declared type")
             ));
+        }
+        if matches!(key.as_str(), "path" | "project" | "file" | "pattern" | "to")
+            && value.as_str().is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(format!("argument '{key}' of {name} cannot be blank"));
         }
         if let (Some(allowed), Some(text)) = (property["enum"].as_array(), value.as_str()) {
             if !allowed.iter().any(|a| a == text) {
@@ -212,6 +221,23 @@ fn project_path(root: &Path, path: &str) -> std::path::PathBuf {
     }
 }
 
+fn source_path(root: &Path, path: &str) -> Result<std::path::PathBuf, String> {
+    let file = project_path(root, path);
+    if !file.is_file() || source_language(&file).is_none() {
+        return Err(format!("expected a supported source file: {}", file.display()));
+    }
+    Ok(file)
+}
+
+fn check_options(args: &Value, operation: &str, fields: &[&str]) -> Result<(), String> {
+    for (key, value) in args.as_object().into_iter().flatten() {
+        if !fields.contains(&key.as_str()) && value.as_bool() != Some(false) {
+            return Err(format!("native {operation} does not implement '{key}'"));
+        }
+    }
+    Ok(())
+}
+
 /// `transform`, with the Python server's argument names.
 fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
     let text = |key: &str| args.get(key).and_then(|v| v.as_str());
@@ -222,38 +248,21 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
     // Arguments each operation implements here. Anything else that is set
     // would change the Python server's result, so it is refused, not dropped.
     let implemented: &[&str] = match op {
-        "replace" => &["pattern", "replacement", "path"],
-        "edit" | "add" => &["selector", "value"],
-        "remove" => &["selector"],
-        "rename" => &["selector", "to", "project"],
+        "replace" => &["operation", "apply", "pattern", "replacement", "path"],
+        "edit" | "add" => &["operation", "apply", "selector", "value"],
+        "remove" => &["operation", "apply", "selector"],
+        "rename" => &["operation", "apply", "selector", "to", "project"],
         "move" => {
             return Err("transform operation 'move' is not implemented by the native binary".to_string())
         }
         other => return Err(format!("unknown transform operation: {other}")),
     };
-    let set_but_unused: Vec<&str> = args
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(key, value)| {
-            !matches!(key.as_str(), "operation" | "apply")
-                && !implemented.contains(&key.as_str())
-                && !value.is_null()
-                && value.as_bool() != Some(false)
-        })
-        .map(|(key, _)| key.as_str())
-        .collect();
-    if !set_but_unused.is_empty() {
-        return Err(format!(
-            "transform '{op}' in the native binary does not implement: {}",
-            set_but_unused.join(", ")
-        ));
-    }
+    check_options(args, op, implemented)?;
 
     let selector_edit = |edit: crate::refactor::SelectorEdit<'_>| -> Result<Value, String> {
         let selector = text("selector").ok_or("missing 'selector'")?;
         let mut sel = crate::syntax::parse_extended_selector_rs(selector)?;
-        let file = project_path(root, &sel.file_path);
+        let file = source_path(root, &sel.file_path)?;
         sel.file_path = file.to_string_lossy().into_owned();
         let content = std::fs::read_to_string(&file)
             .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
@@ -261,7 +270,7 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
         let updated = crate::refactor::edit_selector_rs(&content, &sel, ext, edit)?;
         let diff = crate::refactor::unified_diff_rs(&sel.file_path, &content, &updated);
         if apply && updated != content {
-            crate::refactor::write_file_atomic_rs(&file, &updated)?;
+            crate::refactor::save_edit(&file, &content, &updated)?;
         }
         Ok(json!({ "applied": apply, "files": [{ "file": sel.file_path, "diff": diff }] }))
     };
@@ -279,8 +288,16 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
                     target.display()
                 ));
             }
-            let files = crate::store::collect_target_files_rs(&target, &[]);
-            let diffs = replace_pattern_in_files_rs(pattern, replacement, &files, None, None, apply)?;
+            let files = collect_pattern_files(&target)?;
+            let Some(first) = files.first() else {
+                return Err(format!("no source files under {}", target.display()));
+            };
+            let language = source_language(Path::new(first));
+            if files.iter().any(|file| source_language(Path::new(file)) != language) {
+                return Err("Mixed languages. Choose a file or single-language directory.".into());
+            }
+            let matches = find_pattern_matches(pattern, &files, None, None, MatchOutput::Checked)?;
+            let diffs = replace_matches(matches, replacement, apply, true)?;
             Ok(json!({ "applied": apply, "files": diffs }))
         }
         "edit" => selector_edit(crate::refactor::SelectorEdit::Set(
@@ -303,7 +320,7 @@ fn transform_tool(root: &Path, args: &Value) -> Result<Value, String> {
             };
             let diffs = rename_symbol_in_project_rs(
                 &rename_root,
-                &project_path(&rename_root, &sel.file_path),
+                &source_path(&rename_root, &sel.file_path)?,
                 &sel.symbol_path,
                 new_name,
                 apply,
@@ -321,10 +338,27 @@ fn dispatch_tool_call(
     validate_tool_args(name, args)?;
     let root = engine.project_root.clone();
     match name {
-        "search" => engine.dispatch("search", args),
-        "transform" => transform_tool(&root, args),
+        "search" => {
+            let mut search = args.clone();
+            if let Some(path) = args["file"].as_str() {
+                search["file"] = json!(source_path(&root, path)?);
+            }
+            engine.dispatch("search", &search)
+        }
+        "transform" => {
+            let result = transform_tool(&root, args)?;
+            if result["applied"] == true {
+                engine.invalidate_symbols();
+            }
+            Ok(result)
+        }
         "references" => {
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("refs");
+            check_options(args, mode, match mode {
+                "callers" => &["mode", "symbol", "max_depth"],
+                "callees" => &["mode", "symbol"],
+                _ => &["mode", "symbol", "writes_only", "reads_only", "calls_only"],
+            })?;
             match mode {
                 "callers" => engine.dispatch("callers", args),
                 "callees" => engine.dispatch("callees", args),
@@ -362,6 +396,12 @@ fn dispatch_tool_call(
                 .get("mode")
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'mode'")?;
+            check_options(args, mode, match mode {
+                "dupes" => &["mode", "path", "min_lines", "limit"],
+                "graph" | "cfg" => &["mode", "path"],
+                "impact" => &["mode", "symbols"],
+                _ => &["mode"],
+            })?;
             match mode {
                 "deadcode" => {
                     let mut db = NativeFactDb::open_or_build(&root)?;
@@ -397,8 +437,14 @@ fn dispatch_tool_call(
                 }
                 "graph" => {
                     let mut db = NativeFactDb::open_or_build(&root)?;
-                    let fp = args.get("path").and_then(|v| v.as_str());
-                    let edges = db.graph_edges(fp)?;
+                    // File ids in the fact database are relative to the project.
+                    let file = args["path"].as_str().map(|path| {
+                        let file = source_path(&root, path)?;
+                        file.strip_prefix(&root)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .map_err(|_| format!("path outside project: {path}"))
+                    }).transpose()?;
+                    let edges = db.graph_edges(file.as_deref())?;
                     Ok(json!({ "edge_count": edges.len(), "edges": edges }))
                 }
                 "impact" => engine.dispatch("impact", args),
@@ -407,7 +453,7 @@ fn dispatch_tool_call(
                         .get("path")
                         .and_then(|v| v.as_str())
                         .ok_or("missing 'path' for cfg")?;
-                    let full_path = project_path(&root, path);
+                    let full_path = source_path(&root, path)?;
                     let content = std::fs::read_to_string(&full_path).map_err(|e| e.to_string())?;
                     let ext = full_path
                         .extension()
@@ -456,35 +502,27 @@ fn dispatch_tool_call(
                 ));
             }
             let filter_rule = args.get("rule").and_then(|v| v.as_str());
-            let files = collect_source_files_rs(&root);
+            if let Some(want) = filter_rule {
+                if !doc.patterns.iter().any(|rule| rule.name == want) {
+                    return Err(format!("unknown rule '{want}' in {}", cfg_path.display()));
+                }
+            }
+            let files = collect_pattern_files(&root)?;
             let root_str = root.to_string_lossy().to_string();
             let mut violations = Vec::new();
             for rule in &doc.patterns {
                 if filter_rule.is_some_and(|want| rule.name != want) {
                     continue;
                 }
-                let matching_files: Vec<String> = files
-                    .iter()
-                    .filter(|f| {
-                        let ext = Path::new(f.as_str())
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("");
-                        let language = crate::scope::config_for_ext(ext).language.name.as_str();
-                        (rule.languages.is_empty() || rule.languages.iter().any(|l| l == language))
-                            && (rule.files.is_empty()
-                                || rule
-                                    .files
-                                    .iter()
-                                    .any(|g| path_matches_glob_rs(f, g, Some(&root_str))))
-                    })
-                    .cloned()
-                    .collect();
-                let hits = find_pattern_in_files_rs(
+                let matching_files = rule_files(
+                    &files, &rule.languages, &rule.files, &rule.exclude_paths, &root_str,
+                );
+                let hits = find_pattern_matches(
                     &rule.find,
                     &matching_files,
                     rule.inside.as_deref(),
                     rule.not_inside.as_deref(),
+                    MatchOutput::Checked,
                 )
                 .map_err(|e| format!("rule {}: {e}", rule.name))?;
                 for h in hits {
@@ -539,7 +577,10 @@ fn dispatch_tool_call(
             let store = MappingsFileRs::load(&root)?;
             match action {
                 "lookup" => Ok(json!({ "items": store.lookup(query) })),
-                "list_modules" => Ok(json!({ "modules": store.module_mappings() })),
+                "list_modules" => {
+                    check_options(args, action, &["action"])?;
+                    Ok(json!({ "modules": store.module_mappings() }))
+                }
                 "search" => Ok(json!({ "items": store.search(query) })),
                 other => Err(format!("unknown mappings action: {other}")),
             }
@@ -552,6 +593,7 @@ fn dispatch_tool_call(
 pub fn run_mcp_server_rs(project_root: &Path) -> Result<(), String> {
     let root = find_project_root_rs(project_root);
     let mut engine = NativeEditorEngine::new(root);
+    engine.invalidate_symbols();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());

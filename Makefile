@@ -70,7 +70,7 @@ $(MCP_VENV)/lib/emend_core: Makefile pyproject.toml $(RUST_LIB_SOURCES) $(LANGUA
 	@mkdir -p $(@D) && touch $@
 
 test-mcp: $(MCP_VENV)/lib/emend_core
-	$(MCP_VENV)/bin/pytest --tb=short tests/test_emend/test_mcp_server.py
+	$(MCP_VENV)/bin/pytest --tb=short tests/test_emend/test_mcp_*.py
 
 deadcode: $(VENV)/bin/activate $(VENV)/lib/emend_core
 	$(VENV)/bin/emend deadcode src/emend/ --exclude-references-from tests/ --no-last-reference

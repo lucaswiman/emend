@@ -17,7 +17,6 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
-import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -46,8 +45,13 @@ class LSPClient:
         self._id_counter = 0
         self._responses: dict[int, Any] = {}
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
         self._read_thread: threading.Thread | None = None
+        self._closed = False
+        # Servers with no status extension are ready after initialization.
+        self._ready = threading.Event()
+        self._ready.set()
 
     def start(self) -> bool:
         """Start the LSP server process and initialize it."""
@@ -57,7 +61,6 @@ class LSPClient:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                bufsize=0,
             )
         except FileNotFoundError:
             return False
@@ -71,12 +74,13 @@ class LSPClient:
             "rootPath": str(self.root_path),
             "rootUri": self.root_path.as_uri(),
             "capabilities": {
+                "experimental": {"serverStatusNotification": True},
                 "textDocument": {
                     "hover": {"contentFormat": ["markdown", "plaintext"]}
                 }
             },
         })
-        if init_res is None:
+        if not init_res or "result" not in init_res:
             return False
 
         self.send_notification("initialized", {})
@@ -107,23 +111,29 @@ class LSPClient:
             return
 
         try:
-            while proc.poll() is None:
+            while True:
                 line = proc.stdout.readline()
                 if not line:
                     break
                 if line.startswith(b"Content-Length: "):
                     length = int(line[16:].strip())
+                    if length <= 0:
+                        break
                     # Read until \r\n\r\n
                     while line.strip():
                         line = proc.stdout.readline()
 
                     content = proc.stdout.read(length)
-                    if not content:
+                    if len(content) != length:
                         break
 
                     try:
-                        message = json.loads(content.decode("utf-8"))
-                        if "id" in message:
+                        message = json.loads(content)
+                        if not isinstance(message, dict):
+                            continue
+                        if "method" in message:
+                            self._server_message(message)
+                        elif "id" in message:
                             with self._lock:
                                 self._responses[message["id"]] = message
                                 self._condition.notify_all()
@@ -131,60 +141,58 @@ class LSPClient:
                         continue
         except (OSError, ValueError):
             pass
+        finally:
+            self._ready.set()
+            with self._condition:
+                self._closed = True
+                self._condition.notify_all()
+
+    def _server_message(self, message: dict) -> None:
+        method = message["method"]
+        params = message.get("params")
+        if method == "experimental/serverStatus" and isinstance(params, dict):
+            if params.get("quiescent") is True:
+                self._ready.set()
+            elif params.get("quiescent") is False:
+                self._ready.clear()
+        if "id" in message:
+            # Server-initiated requests have their own ID space. A refresh
+            # request can share an ID with an outstanding hover.
+            reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+            if method == "workspace/diagnostic/refresh":
+                reply["result"] = None
+            else:
+                reply["error"] = {"code": -32601, "message": "Method not found"}
+            self._send(reply)
+
+    def _send(self, message: dict) -> bool:
+        proc = self.process
+        if not proc or not proc.stdin or self._closed:
+            return False
+        body = json.dumps(message).encode("utf-8")
+        header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        try:
+            with self._write_lock:
+                proc.stdin.write(header + body)
+                proc.stdin.flush()
+        except OSError:
+            return False
+        return True
 
     def send_request(self, method: str, params: dict, timeout: float = 10.0) -> Any:
-        """Send an LSP request and wait for the response."""
-        if not self.process or not self.process.stdin:
-            return None
-
+        """Send an LSP request and wait for the response or a closed pipe."""
         with self._lock:
             msg_id = self._id_counter
             self._id_counter += 1
-
-        message = {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "method": method,
-            "params": params,
-        }
-        body = json.dumps(message).encode("utf-8")
-        header = f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8")
-        
-        try:
-            self.process.stdin.write(header + body)
-            self.process.stdin.flush()
-        except OSError:
+        if not self._send({"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params}):
             return None
-
-        # Wait for response
-        start_time = time.time()
         with self._condition:
-            while msg_id not in self._responses:
-                remaining = timeout - (time.time() - start_time)
-                if remaining <= 0:
-                    return None
-                if not self._condition.wait(remaining):
-                    return None
-            return self._responses.pop(msg_id)
+            self._condition.wait_for(lambda: msg_id in self._responses or self._closed, timeout)
+            return self._responses.pop(msg_id, None)
 
     def send_notification(self, method: str, params: dict):
         """Send an LSP notification."""
-        if not self.process or not self.process.stdin:
-            return
-
-        message = {
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        }
-        body = json.dumps(message).encode("utf-8")
-        header = f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8")
-        
-        try:
-            self.process.stdin.write(header + body)
-            self.process.stdin.flush()
-        except OSError:
-            pass
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
 
     def did_open(self, path: Path, text: str, language_id: str = "python"):
         """Send textDocument/didOpen."""
@@ -225,15 +233,24 @@ class LSPClient:
 
     def hover(self, path: Path, line: int, col: int) -> str | None:
         """Query a 1-based line/UTF-16 column and return the type string."""
-        res = self.send_request("textDocument/hover", {
+        params = {
             "textDocument": {"uri": path.as_uri()},
             "position": {"line": line - 1, "character": col - 1},
-        })
-        if not res or "result" not in res:
-            raise RuntimeError("LSP hover request failed")
-        if res["result"] is None:
-            return None
-        
+        }
+        for attempt in range(2):
+            ready = self._ready.is_set()
+            res = self.send_request("textDocument/hover", params)
+            if not res or "result" not in res:
+                raise RuntimeError("LSP hover request failed")
+            if res["result"] is not None:
+                break
+            # rust-analyzer can return a transient null during crate loading.
+            # Only cache a negative answer from an idle server.
+            if ready and self._ready.is_set():
+                return None
+            if attempt or not self._ready.wait(timeout=10):
+                raise RuntimeError("LSP analysis still in progress")
+
         contents = res["result"].get("contents", "")
         if isinstance(contents, dict):
             return contents.get("value")
@@ -1207,6 +1224,8 @@ def _type_engine_context(engine: str, options: dict[str, Any]) -> str:
         for key, value in sorted(options.items())
         if key != "db_path"
     }
+    if engine in {"ty", "pyright", "rust-analyzer"}:
+        stable_options["hover_revision"] = "2"
     payload = (engine, executable_identity, executable_version, stable_options)
     return hashlib.sha256(repr(payload).encode()).hexdigest()
 
@@ -1732,6 +1751,38 @@ class _LSPTypeOracle(TypeOracle):
 # Pyright adapter
 # ---------------------------------------------------------------------------
 
+def _python_hover_type(text: str, *, bare: bool) -> str | None:
+    """Read the primary hover block. Documentation can include unrelated examples."""
+    display = text.strip()
+    if display.startswith("```"):
+        tag, _, body = display.partition("\n")
+        code, end, _ = body.partition("\n```")
+        if tag != "```python" or not end:
+            return None
+        display = code.strip()
+    elif not bare:
+        return None
+    elif display.startswith("`"):
+        display = display[1:].partition("`")[0]
+
+    if not bare and display.startswith("("):
+        # Pyright prefixes displays with a kind such as (parameter) or (method).
+        _, _, display = display.partition(") ")
+    if display.startswith(("def ", "async def ")):
+        from emend import emend_core
+        # A parameter annotation must not be mistaken for a variable type.
+        symbols = emend_core.collect_symbols_from_str(display + ":\n    pass\n", max_depth=1, ext="py")
+        if len(symbols) == 1 and symbols[0]["kind"] == "function":
+            return symbols[0]["signature"] or None
+        return None
+    if display.startswith("class "):
+        return None
+    name, separator, value = display.partition(": ")
+    if separator and name.isidentifier():
+        return value.strip() or None
+    return display if bare and display else None
+
+
 class PyrightAdapter(_LSPTypeOracle):
     """TypeOracle implementation backed by the Pyright LSP.
 
@@ -1757,17 +1808,7 @@ class PyrightAdapter(_LSPTypeOracle):
         return [self._tool, "--stdio", *self._extra_args]
 
     def _parse_hover_type(self, hover_text: str) -> str | None:
-        """Extract the type part from Pyright's hover markdown."""
-        # Find the code block
-        match = re.search(r"```python\n(.*?)\n```", hover_text, re.DOTALL)
-        if not match:
-            return None
-
-        line = match.group(1).strip()
-        # line is often "(variable) name: type" or "(function) name: type"
-        if ": " in line:
-            return line.split(": ", 1)[1].strip()
-        return None
+        return _python_hover_type(hover_text, bare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1777,7 +1818,7 @@ class PyrightAdapter(_LSPTypeOracle):
 class TyAdapter(_LSPTypeOracle):
     """TypeOracle implementation backed by the ty LSP.
 
-    Starts a ty lsp instance and queries individual symbols
+    Starts a ty server instance and queries individual symbols
     via textDocument/hover to build a comprehensive type index for a file.
     """
 
@@ -1796,26 +1837,10 @@ class TyAdapter(_LSPTypeOracle):
         super().__init__(tool, cache_size=cache_size, extra_args=extra_args, db_path=db_path)
 
     def _lsp_command(self) -> list[str]:
-        return [self._tool, "lsp", *self._extra_args]
+        return [self._tool, "server", *self._extra_args]
 
     def _parse_hover_type(self, hover_text: str) -> str | None:
-        """Extract the type part from ty's hover markdown."""
-        # Try to find a python code block
-        match = re.search(r"```python\n(.*?)\n```", hover_text, re.DOTALL)
-        if match:
-            line = match.group(1).strip()
-            if ": " in line:
-                return line.split(": ", 1)[1].strip()
-            return line
-
-        # Try backticks
-        match = re.search(r"`([^`]+)`", hover_text)
-        if match:
-            return match.group(1).strip()
-
-        # Plain text — return it if non-empty, otherwise None
-        stripped = hover_text.strip()
-        return stripped or None
+        return _python_hover_type(hover_text, bare=True)
 
 
 # ---------------------------------------------------------------------------

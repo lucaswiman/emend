@@ -8,8 +8,38 @@ use tree_sitter::Node;
 struct Declaration<'a> {
     outer: Node<'a>,
     inner: Node<'a>,
+    kind: &'static str,
+    is_public: bool,
     path: Vec<String>,
     ambiguous: bool,
+}
+
+fn clean_prefix(parent: Node, child: Node) -> bool {
+    parent
+        .children(&mut parent.walk())
+        .take_while(|n| *n != child)
+        .all(|n| !n.has_error())
+}
+
+impl Declaration<'_> {
+    fn name_at(self, head: Node<'_>) -> Declaration<'_> {
+        Declaration {
+            outer: head,
+            inner: head,
+            path: self.path,
+            kind: self.kind,
+            is_public: self.is_public,
+            ambiguous: true,
+        }
+    }
+
+    // Only recover names when we can identify the entire header. An
+    // unsupported tactic after the start of the body is harmless here.
+    fn has_header(&self, cfg: &SymbolsSection) -> bool {
+        clean_prefix(self.outer, self.inner)
+            && field(self.inner, cfg.body_field())
+                .is_some_and(|body| !body.is_missing() && clean_prefix(self.inner, body))
+    }
 }
 
 pub(crate) fn segments(name: &str) -> impl Iterator<Item = &str> {
@@ -58,22 +88,90 @@ fn tokens<'a>(
     })
 }
 
-#[derive(Default)]
+impl NamespaceConfig {
+    fn is_prefix(&self, kind: &str) -> bool {
+        self.command_prefixes.iter().any(|k| k == kind)
+    }
+
+    fn is_keyword(&self, kind: &str) -> bool {
+        self.recovery_commands.iter().any(|k| k == kind)
+    }
+
+    fn starts_command(&self, kind: &str) -> bool {
+        self.is_prefix(kind) || self.is_keyword(kind)
+    }
+
+    fn is_scope(&self, kind: &str) -> bool {
+        kind == self.open || kind == self.close || self.unqualified_scopes.iter().any(|k| k == kind)
+    }
+}
+
+/// Candidate command boundaries in a damaged subtree.
+fn command_heads<'a>(
+    outer: Node<'a>,
+    source: &'a [u8],
+    cfg: &'a LanguageConfig,
+    ns: &'a NamespaceConfig,
+) -> impl Iterator<Item = (usize, Node<'a>)> {
+    let mut last_end = outer.start_byte();
+    tokens(outer, outer.start_byte(), cfg).filter_map(move |n| {
+        let line = n.start_byte() - n.start_position().column;
+        // Tree-sitter can discard a scope keyword in an ERROR and leave
+        // just its name. Require a full reparse of that line below.
+        let first = line >= last_end
+            && (line == n.start_byte()
+                || std::str::from_utf8(&source[line..n.start_byte()])
+                    .is_ok_and(|s| ns.is_scope(s.trim_end())));
+        last_end = n.end_byte();
+        first.then_some((line, n))
+    })
+}
+
+#[derive(Clone)]
+struct Scope {
+    depth: usize,
+    named: bool,
+    private_by_default: bool,
+}
+
+#[derive(Clone, Default)]
 struct Scopes {
     path: Vec<String>,
-    depths: Vec<usize>,
+    stack: Vec<Scope>,
+    private_by_default: bool,
 }
 
 impl Scopes {
+    fn enter(&mut self, public: bool, named: bool) {
+        self.stack.push(Scope {
+            depth: self.path.len(),
+            named,
+            private_by_default: self.private_by_default,
+        });
+        if public {
+            self.private_by_default = false;
+        }
+    }
+
     fn update(&mut self, node: Node, source: &[u8], cfg: &SymbolsSection, ns: &NamespaceConfig) {
-        let name = node.child_by_field_name(cfg.name_field());
         let kind = node.kind();
+        // A custom command on the next line can be parsed as the name of
+        // a bare "end". It cannot name the scope being closed.
+        let name = node.child_by_field_name(cfg.name_field()).filter(|n| {
+            kind != ns.close
+                || n.start_position().row == node.start_position().row
+                || n.start_position().column > node.start_position().column
+        });
+        if kind == ns.private_header {
+            self.private_by_default = true;
+            return;
+        }
         if kind == ns.open {
             // Each segment opens one scope. A.B can be closed with either
             // end A.B or separate end B and end A.
             if let Some(name) = name {
                 for part in segments(node_text(name, source)) {
-                    self.depths.push(self.path.len());
+                    self.enter(false, true);
                     self.path.push(part.to_owned());
                 }
             }
@@ -82,47 +180,150 @@ impl Scopes {
         // Like namespaces, "section A.B" opens one scope per segment.
         let count = || name.map_or(1, |n| segments(node_text(n, source)).count());
         if ns.unqualified_scopes.iter().any(|n| n == kind) {
-            self.depths
-                .extend(std::iter::repeat_n(self.path.len(), count()));
-        } else if kind == ns.close {
+            let public = child(node, &ns.public).is_some();
             for _ in 0..count() {
-                if let Some(depth) = self.depths.pop() {
-                    self.path.truncate(depth);
-                }
+                self.enter(public, name.is_some());
+            }
+        } else if kind == ns.close {
+            // Don't close an anonymous section on a named "end" after a
+            // missing namespace, or on a broken command like "end $name".
+            if node
+                .next_named_sibling()
+                .is_some_and(|n| n.is_error() && n.start_position().row == node.end_position().row)
+            {
+                return;
+            }
+            for _ in 0..count() {
+                let Some(frame) = self.stack.pop_if(|s| name.is_none() || s.named) else {
+                    break;
+                };
+                self.path.truncate(frame.depth);
+                self.private_by_default = frame.private_by_default;
             }
         }
     }
 
-    /// Unsupported syntax can swallow a following scope command. Consider
-    /// only column-zero tokens in damaged commands, outside comments and
-    /// strings. Reparse the line and require a complete scope command.
-    fn recover(&mut self, outer: Node, source: &[u8], cfg: &LanguageConfig, ns: &NamespaceConfig) {
-        for node in
-            tokens(outer, outer.start_byte(), cfg).filter(|n| n.start_position().column == 0)
-        {
+    /// A malformed tree can swallow a following scope or declaration.
+    /// Consider column-zero tokens only, outside comments and strings.
+    fn recover<'a>(
+        &mut self,
+        outer: Node<'a>,
+        source: &'a [u8],
+        cfg: &'a LanguageConfig,
+        ns: &'a NamespaceConfig,
+        mut record: impl FnMut(Declaration<'a>),
+    ) {
+        let in_decl = cfg
+            .symbols
+            .definition_wrappers
+            .iter()
+            .any(|k| k == outer.kind());
+        // An ERROR can contain several complete commands with no token
+        // for a trailing scope. Parse the fragment once on its own.
+        if outer.is_error() && outer.start_position().column == 0 {
+            let part = &source[outer.byte_range()];
+            if let Some(tree) = reparse(outer, part) {
+                let root = tree.root_node();
+                for cmd in root.named_children(&mut root.walk()) {
+                    self.update(cmd, part, &cfg.symbols, ns);
+                }
+                return;
+            }
+        }
+        let mut margin = command_heads(outer, source, cfg, ns).peekable();
+        let mut prefix = None;
+        while let Some((start, node)) = margin.next() {
             let token = node_text(node, source);
-            if token != ns.open
-                && token != ns.close
-                && !ns.unqualified_scopes.iter().any(|s| s == token)
+            if start != node.start_byte() || ns.is_scope(token) || ns.is_prefix(token) {
+                self.recover_scope(node, &source[start..], &cfg.symbols, ns);
+            }
+            let prior = prefix.take();
+            // A term inside an ERROR can lex a command keyword as an identifier.
+            let mislexed = node.kind() == cfg.pattern_matching.identifier && ns.is_keyword(token);
+            if !in_decl
+                || start != node.start_byte()
+                || start == outer.start_byte()
+                || !(ns.starts_command(node.kind()) || mislexed)
             {
                 continue;
             }
-            let line = source[node.start_byte()..]
-                .split(|&b| b == b'\n')
-                .next()
-                .unwrap();
-            let Some(tree) = reparse(node, line) else {
-                continue;
-            };
-            let root = tree.root_node();
-            let mut walk = root.walk();
-            let mut commands = root.named_children(&mut walk).filter(|c| !c.is_extra());
-            if let (Some(cmd), None) = (commands.next(), commands.next()) {
-                if cmd.kind() == token {
-                    self.update(cmd, line, &cfg.symbols, ns);
+            // Try consecutive modifiers together, including comments. If
+            // that fragment is malformed, still try the current header.
+            let mut p = node.parent();
+            if mislexed {
+                while let Some(n) = p.filter(|n| *n != outer && !n.is_error()) {
+                    p = n.parent();
                 }
             }
+            if p.is_some_and(|n| n.is_error()) {
+                let end = margin
+                    .peek()
+                    .map_or(outer.end_byte(), |(offset, _)| *offset);
+                let parse = |head: Node<'a>| {
+                    self.recover_name(
+                        head,
+                        &source[head.start_byte()..end],
+                        start - head.start_byte(),
+                        &cfg.symbols,
+                        ns,
+                    )
+                };
+                if let Some(d) = prior.and_then(parse).or_else(|| parse(node)) {
+                    record(d);
+                    continue;
+                }
+            }
+            if ns.is_prefix(node.kind()) {
+                prefix = Some(prior.unwrap_or(node));
+            }
         }
+    }
+
+    /// Accept exactly one complete scope command, including its modifiers.
+    fn recover_scope(
+        &mut self,
+        node: Node,
+        source: &[u8],
+        cfg: &SymbolsSection,
+        ns: &NamespaceConfig,
+    ) {
+        let line = source.split(|&b| b == b'\n').next().unwrap();
+        let Some(tree) = reparse(node, line) else {
+            return;
+        };
+        let root = tree.root_node();
+        let mut walk = root.walk();
+        let mut cmds = root.named_children(&mut walk).filter(|c| !c.is_extra());
+        if let (Some(cmd), None) = (cmds.next(), cmds.next()) {
+            if ns.is_scope(cmd.kind()) {
+                self.update(cmd, line, cfg, ns);
+            }
+        }
+    }
+
+    fn recover_name<'a>(
+        &self,
+        head: Node<'a>,
+        part: &[u8],
+        min_keyword: usize,
+        cfg: &SymbolsSection,
+        ns: &NamespaceConfig,
+    ) -> Option<Declaration<'a>> {
+        let tree = parse_fragment(head, part)?;
+        let cmd = tree.root_node().named_child(0)?;
+        let d = self.declaration(cmd, part, cfg, ns)?;
+        if cmd.start_byte() != 0
+            || d.inner.start_byte() < min_keyword
+            || !cfg.definition_wrappers.iter().any(|k| k == cmd.kind())
+            || !d.has_header(cfg)
+            || (d.inner.start_byte() != 0 && !ns.is_prefix(head.kind()))
+        {
+            return None;
+        }
+        // Only the keyword belongs to the original tree. Retain its
+        // location and the canonical kind (e.g. a lemma is a theorem).
+        // Do not offer a byte range or component edit from a fragment.
+        Some(d.name_at(head))
     }
 
     fn declaration<'a>(
@@ -146,49 +347,118 @@ impl Scopes {
             self.path.clone()
         };
         path.extend(parts.map(str::to_owned));
+        let private = child(outer, &ns.modifiers).is_some_and(|mods| {
+            mods.children(&mut mods.walk())
+                .any(|m| m.kind() == ns.private)
+        });
+        let is_public =
+            !private && (!self.private_by_default || child(outer, &ns.public).is_some());
         (!path.is_empty()).then_some(Declaration {
+            is_public,
             outer,
             inner,
+            kind: inner.kind(),
             path,
             ambiguous: false,
         })
     }
 }
 
-fn reparse(node: Node, source: &[u8]) -> Option<tree_sitter::Tree> {
+fn parse_fragment(node: Node, source: &[u8]) -> Option<tree_sitter::Tree> {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&node.language()).ok()?;
-    parser
-        .parse(source, None)
-        .filter(|t| !t.root_node().has_error())
+    parser.parse(source, None)
+}
+
+fn reparse(node: Node, source: &[u8]) -> Option<tree_sitter::Tree> {
+    parse_fragment(node, source).filter(|t| !t.root_node().has_error())
 }
 
 type PathIndex = rustc_hash::FxHashMap<Vec<String>, usize>;
 
-fn declarations<'a>(
+/// Also remember the scope at the last intact command boundary when a
+/// parser error swallowed the rest of the module.
+fn walk_commands<'a>(
     root: Node<'a>,
-    source: &[u8],
-    config: &LanguageConfig,
-    ns: &NamespaceConfig,
-) -> (Vec<Declaration<'a>>, PathIndex) {
+    source: &'a [u8],
+    config: &'a LanguageConfig,
+    ns: &'a NamespaceConfig,
+    mut scopes: Scopes,
+    mut record: impl FnMut(Declaration<'a>),
+) -> Option<(Node<'a>, Scopes)> {
     let cfg = &config.symbols;
-    let mut out: Vec<Declaration> = Vec::new();
-    let mut by_path = PathIndex::default();
-    let mut scopes = Scopes::default();
+    let mut last = None;
     for outer in root.named_children(&mut root.walk()) {
-        if cfg.definition_wrappers.iter().any(|n| n == outer.kind()) {
-            if let Some(mut d) = scopes.declaration(outer, source, cfg, ns) {
-                if let Some(i) = by_path.insert(d.path.clone(), out.len()) {
-                    out[i].ambiguous = true;
-                    d.ambiguous = true;
+        // "open … in", "set_option … in" and similar commands can wrap
+        // a declaration or a scope opener. Its end is still a sibling.
+        let mut cmd = outer;
+        while ns.command_wrappers.iter().any(|k| k == cmd.kind()) {
+            let Some(inner) = field(cmd, cfg.body_field()) else {
+                break;
+            };
+            if !clean_prefix(cmd, inner) {
+                break;
+            }
+            cmd = inner;
+        }
+        if cfg.definition_wrappers.iter().any(|n| n == cmd.kind()) {
+            if root.is_error() && outer.start_byte() > 0 && outer.start_position().column == 0 {
+                last = Some((outer, scopes.clone()));
+            }
+            if let Some(mut d) = scopes.declaration(cmd, source, cfg, ns) {
+                // A nested declaration doesn't own its scope modifier.
+                d.ambiguous = cmd != outer;
+                if !d.ambiguous || d.has_header(cfg) {
+                    record(d);
                 }
-                out.push(d);
             }
         }
-        if outer.has_error() {
-            scopes.recover(outer, source, config, ns);
+        if cmd.has_error() {
+            scopes.recover(cmd, source, config, ns, &mut record);
         } else {
-            scopes.update(outer, source, cfg, ns);
+            scopes.update(cmd, source, cfg, ns);
+        }
+    }
+    last
+}
+
+fn declarations<'a>(
+    root: Node<'a>,
+    source: &'a [u8],
+    config: &'a LanguageConfig,
+    ns: &'a NamespaceConfig,
+) -> (Vec<Declaration<'a>>, PathIndex) {
+    let mut out: Vec<Declaration> = Vec::new();
+    let mut by_path = PathIndex::default();
+    let mut record = |mut d: Declaration<'a>| {
+        if let Some(i) = by_path.insert(d.path.clone(), out.len()) {
+            out[i].ambiguous = true;
+            d.ambiguous = true;
+        }
+        out.push(d);
+    };
+    let retry = walk_commands(root, source, config, ns, Scopes::default(), &mut record);
+    // Reparse once from a known declaration, retaining comments, strings
+    // and namespace context. Require agreement at the same byte in the
+    // original tree before reporting a name. Do not grant an edit range.
+    if let Some((anchor, scopes)) = retry {
+        let offset = anchor.start_byte();
+        let part = &source[offset..];
+        if let Some(tree) = parse_fragment(anchor, part).filter(|t| !t.root_node().is_error()) {
+            walk_commands(tree.root_node(), part, config, ns, scopes, |d| {
+                let pos = offset + d.outer.start_byte();
+                let Some(head) = root.descendant_for_byte_range(pos, pos + 1) else {
+                    return;
+                };
+                if head.start_byte() == pos
+                    && head.start_position().column == 0
+                    && head.parent() == Some(root)
+                    && !head.is_named()
+                    && ns.starts_command(head.kind())
+                {
+                    record(d.name_at(head));
+                }
+            });
         }
     }
     (out, by_path)
@@ -336,7 +606,7 @@ fn declaration_end<'a>(
     }
     let tree = reparse(outer, &fragment)?;
     let command = tree.root_node().named_child(0)?;
-    let inner = child(command, d.inner.kind())?;
+    let inner = child(command, d.kind)?;
     let parsed = field(inner, cfg.body_field())?;
     (command.kind() == outer.kind()
         && outer.start_byte() + parsed.start_byte() == body.start_byte()
@@ -361,7 +631,12 @@ pub(crate) fn collect(
             // grammar cannot establish a byte range safe for editing.
             let end = declaration_end(&item, source, config, ns);
             let Declaration {
-                outer, inner, path, ..
+                outer,
+                inner,
+                path,
+                kind,
+                is_public,
+                ..
             } = item;
             let binders = child(inner, &ns.binders);
             let mut param_names = Vec::new();
@@ -384,15 +659,12 @@ pub(crate) fn collect(
             let start = outer.start_position();
             RustSymbol {
                 name: path.last().unwrap().clone(),
-                kind: inner.kind().to_string(),
+                kind: kind.to_owned(),
                 signature: binders.map(|n| node_text(n, source).to_owned()),
                 returns: field(inner, cfg.return_type_field())
                     .map(|n| node_text(n, source).to_owned()),
                 type_annotation: None,
-                is_public: !child(outer, &ns.modifiers).is_some_and(|mods| {
-                    mods.children(&mut mods.walk())
-                        .any(|m| m.kind() == ns.private)
-                }),
+                is_public,
                 line: start.row + 1,
                 end_line: end.unwrap_or(outer).end_position().row + 1,
                 col_offset: start.column,
@@ -551,7 +823,7 @@ pub(crate) fn set_components(
             let covered = commands
                 .peek()
                 .is_some_and(|&(start, end)| start <= node.start_byte() && node.end_byte() <= end);
-            if !covered && crate::has_error_or_missing(node, &cfg.cfg.block_nodes) {
+            if !covered && crate::first_issue_node(node, &cfg.cfg.block_nodes).is_some() {
                 return Err(INVALID.into());
             }
         }
@@ -572,7 +844,7 @@ fn component_range(
     component: &str,
 ) -> Option<Span> {
     let n = match component {
-        "proof" if !ns.proof_nodes.iter().any(|k| k == d.inner.kind()) => None,
+        "proof" if !ns.proof_nodes.iter().any(|k| k == d.kind) => None,
         "proof" | "body" => field(d.inner, cfg.body_field()),
         "statement" => field(d.inner, cfg.return_type_field()),
         "binders" => child(d.inner, &ns.binders),
@@ -628,7 +900,7 @@ pub fn declaration_ranges(
         .map(|d| {
             let last = declaration_end(&d, bytes, cfg, ns);
             DeclarationRanges {
-                kind: d.inner.kind().to_owned(),
+                kind: d.kind.to_owned(),
                 declaration: last.map(|n| (d.outer.start_byte(), n.end_byte())),
                 component: last.and_then(|n| component_range(&d, n, &cfg.symbols, ns, component)),
                 path: d.path,
@@ -671,12 +943,13 @@ fn recover_command(
     // the broken declaration and resume only after its actual keyword.
     let keyword = root
         .children(&mut root.walk())
-        .find(|n| !n.is_named() && ns.recovery_commands.iter().any(|kind| kind == n.kind()))?;
+        .find(|n| !n.is_named() && ns.is_keyword(n.kind()))?;
     let mut broken = keyword;
-    while let Some(prefix) = broken
-        .prev_sibling()
-        .filter(|n| n.kind() == ns.modifiers || n.kind() == cfg.symbols.decorator_node())
-    {
+    while let Some(prefix) = broken.prev_sibling().filter(|n| {
+        n.kind() == ns.modifiers
+            || n.kind() == cfg.symbols.decorator_node()
+            || ns.is_prefix(n.kind())
+    }) {
         broken = prefix;
     }
     if broken.start_position().column != 0 {
@@ -687,11 +960,7 @@ fn recover_command(
     // the contents of strings or comments.
     let resume = tokens(root, keyword.end_byte(), cfg).find(|n| n.start_position().column == 0)?;
     let resume_text = node_text(resume, source);
-    if !ns.recovery_commands.iter().any(|k| k == resume_text)
-        && resume_text != ns.open
-        && resume_text != ns.close
-        && !ns.unqualified_scopes.iter().any(|k| k == resume_text)
-    {
+    if !ns.starts_command(resume_text) && !ns.is_scope(resume_text) {
         return None;
     }
 

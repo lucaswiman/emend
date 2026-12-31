@@ -10,7 +10,7 @@ use pyo3::types::{PyDict, PyList};
 #[cfg(feature = "python")]
 use rayon::prelude::*;
 use tree_sitter::Node;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::scope::LanguageConfig;
 
 // ---------------------------------------------------------------------------
@@ -94,6 +94,8 @@ pub enum PatternNode {
     Float(String),
     /// String literal (`None` = any string).
     StringLiteral(Option<String>),
+    /// Plain text after decoding the configured grammar's literal tokens.
+    StringValue(String),
     /// Empty list `[]`.
     EmptyList,
     /// List with elements `[a, b, ...]`.
@@ -158,10 +160,6 @@ pub enum PatternNode {
         key: Box<PatternNode>,
         value: Box<PatternNode>,
         generators: Vec<ComprehensionGenerator>,
-    },
-    /// F-string: `f"hello {name}"`.
-    FString {
-        parts: Vec<FStringPart>,
     },
     /// Type constraint: `:int`, `:str`, `:call`.
     TypeConstraint {
@@ -295,13 +293,6 @@ pub enum DictElementPattern {
     Ellipsis,
     /// `$...REST` — matches and captures zero or more items.
     EllipsisMetavar(String),
-}
-
-/// Part of an f-string.
-#[derive(Debug, Clone)]
-pub enum FStringPart {
-    Text(String),
-    Expr(PatternNode),
 }
 
 /// Generator part of a comprehension: `for target in iter if cond`.
@@ -637,6 +628,9 @@ fn deserialize_pattern(obj: &Bound<'_, PyAny>) -> PyResult<PatternNode> {
         }
 
         "string" => {
+            if let Some(decoded) = d.get_item("decoded")? {
+                return Ok(PatternNode::StringValue(decoded.extract()?));
+            }
             let value: Option<String> = d
                 .get_item("value")?
                 .map(|obj| obj.extract::<String>().ok())
@@ -882,32 +876,6 @@ fn deserialize_pattern(obj: &Bound<'_, PyAny>) -> PyResult<PatternNode> {
                     generators,
                 })
             }
-        }
-
-        "fstring" => {
-            let parts_obj = d.get_item("parts")?.ok_or_else(|| {
-                PyErr::new::<pyo3::exceptions::PyValueError, _>("FString missing 'parts'")
-            })?;
-            let parts_list = parts_obj.cast::<PyList>()?;
-            let mut parts = Vec::new();
-            for item in parts_list.iter() {
-                let item_d = item.cast::<PyDict>()?;
-                let part_type: String = item_d.get_item("type")?.ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyValueError, _>("FString part missing 'type'")
-                })?.extract()?;
-                if part_type == "text" || part_type == "fstring_text" {
-                    let text: String = item_d.get_item("value")?.ok_or_else(|| {
-                        PyErr::new::<pyo3::exceptions::PyValueError, _>("FString text missing 'value'")
-                    })?.extract()?;
-                    parts.push(FStringPart::Text(text));
-                } else {
-                    let expr_obj = item_d.get_item("value")?.ok_or_else(|| {
-                        PyErr::new::<pyo3::exceptions::PyValueError, _>("FString expr missing 'value'")
-                    })?;
-                    parts.push(FStringPart::Expr(deserialize_pattern(&expr_obj)?));
-                }
-            }
-            Ok(PatternNode::FString { parts })
         }
 
         "type_constraint" => {
@@ -1668,20 +1636,22 @@ fn matches_node<'a>(
             }
         }
 
-        PatternNode::Integer(v) => {
-            if node.kind() == config.pattern_matching.integer && node_text(node, source) == v.as_str() {
-                Some(node)
-            } else {
-                None
+        PatternNode::Integer(expected) | PatternNode::Float(expected) => {
+            let pm = &config.pattern_matching;
+            let kind = if matches!(pattern, PatternNode::Integer(_)) { &pm.integer } else { &pm.float };
+            if node.kind() != kind {
+                return None;
             }
+            let token = node_text(node, source);
+            (token == expected || crate::literals::number(token, kind, pm) == *expected).then_some(node)
         }
 
-        PatternNode::Float(v) => {
-            if node.kind() == config.pattern_matching.float && node_text(node, source) == v.as_str() {
-                Some(node)
-            } else {
-                None
+        PatternNode::StringValue(value) => {
+            let pm = &config.pattern_matching;
+            if !pm.python_literals || (node.kind() != pm.string && node.kind() != "concatenated_string") {
+                return None;
             }
+            (crate::literals::string(node, source)? == *value).then_some(node)
         }
 
         PatternNode::StringLiteral(v) => {
@@ -2086,14 +2056,6 @@ fn matches_node<'a>(
                 }
             }
             if match_generators_with_ifs(generators, &gen_groups, source, captures, config) {
-                Some(node)
-            } else {
-                None
-            }
-        }
-
-        PatternNode::FString { parts } => {
-            if match_fstring(parts, node, source, captures, config) {
                 Some(node)
             } else {
                 None
@@ -2663,11 +2625,20 @@ fn matches_node<'a>(
         }
 
         PatternNode::Syntax { kind, text, children } => {
+            // A grammar can wrap a bare placeholder in a variable node
+            // where a concrete argument would be a constant or expression.
+            // Keep all enclosing punctuation and sibling constraints.
+            if config.pattern_matching.concrete_syntax {
+                if let [capture @ (PatternNode::Metavar(_) | PatternNode::AnyExpr)] = &children[..] {
+                    return matches_node(node, source, capture, captures, config);
+                }
+            }
             if node.kind() != kind.as_str() {
                 return None;
             }
             if let Some(text) = text {
-                return (node_text(node, source) == text.as_str()).then_some(node);
+                return crate::literals::token_matches(kind, node_text(node, source), text,
+                    &config.pattern_matching).then_some(node);
             }
             let actual: Vec<_> = node.children(&mut node.walk())
                 .filter(|n| !n.is_extra()).collect();
@@ -2975,13 +2946,21 @@ fn match_sequence(
     let ellipsis = patterns.iter().enumerate().find_map(|(i, pattern)| {
         // A nullary declaration omits the entire binder group. Its sole
         // ellipsis then matches zero nodes in the enclosing sequence.
-        let candidate = match pattern {
+        let mut candidate = match pattern {
             PatternNode::Syntax { kind, children, .. }
                 if patterns.len() == nodes.len() + 1 && children.len() == 1
                     && config.symbols.namespaces.as_ref().is_some_and(|ns| &ns.binders == kind)
                     && nodes.get(i).is_none_or(|n| n.kind() != kind) => &children[0],
             _ => pattern,
         };
+        if config.pattern_matching.concrete_syntax {
+            // Variable and expression wrappers can nest around a lone
+            // placeholder. Stop at any punctuation or other sibling.
+            while let PatternNode::Syntax { children, .. } = candidate {
+                let [child] = &children[..] else { break };
+                candidate = child;
+            }
+        }
         matches!(candidate, PatternNode::Ellipsis | PatternNode::EllipsisMetavar(_))
             .then_some((i, candidate))
     });
@@ -3019,71 +2998,21 @@ fn match_sequence(
     // Capture the ellipsis (everything between prefix and suffix)
     if let PatternNode::EllipsisMetavar(name) = ellipsis {
         let middle_nodes = &nodes[prefix.len()..suffix_start];
-        let text = if !config.pattern_matching.expression_prefix.is_empty() && !middle_nodes.is_empty() {
-            // Binder and tactic sequences use spaces or layout, not commas.
+        let pm = &config.pattern_matching;
+        let text = if (pm.concrete_syntax || !pm.expression_prefix.is_empty()) && !middle_nodes.is_empty() {
+            // Concrete sequences already contain punctuation and whitespace.
             let span = middle_nodes[0].start_byte()..middle_nodes.last().unwrap().end_byte();
             String::from_utf8_lossy(&source[span]).into_owned()
         } else {
             middle_nodes.iter().map(|n| node_text(*n, source)).collect::<Vec<_>>().join(", ")
         };
+        if temp_captures.get(name).is_some_and(|existing| existing != &text) {
+            return false;
+        }
         temp_captures.insert(name.clone(), text, middle_nodes);
     }
 
     *captures = temp_captures;
-    true
-}
-
-fn fstring_text(text: &str) -> String {
-    text.replace("{{", "{").replace("}}", "}")
-}
-
-fn match_fstring(
-    parts: &[FStringPart],
-    node: Node,
-    source: &[u8],
-    captures: &mut Captures,
-    config: &LanguageConfig,
-) -> bool {
-    if node.kind() != config.pattern_matching.string {
-        return false;
-    }
-    let mut cursor = node.walk();
-    let actual_parts: Vec<Node> = node
-        .children(&mut cursor)
-        .filter(|n| n.kind() == "string_content" || n.kind() == "interpolation")
-        .collect();
-
-    if actual_parts.len() != parts.len() {
-        return false;
-    }
-
-    for (i, p) in parts.iter().enumerate() {
-        let actual = actual_parts[i];
-        match p {
-            FStringPart::Text(t) => {
-                if actual.kind() != "string_content" {
-                    return false;
-                }
-                if fstring_text(node_text(actual, source)) != *t {
-                    return false;
-                }
-            }
-            FStringPart::Expr(pnode) => {
-                if actual.kind() != "interpolation" {
-                    return false;
-                }
-                let mut c = actual.walk();
-                let inner = actual.children(&mut c).find(|n| n.is_named());
-                if let Some(inner_node) = inner {
-                    if matches_node(inner_node, source, pnode, captures, config).is_none() {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-        }
-    }
     true
 }
 
@@ -3360,7 +3289,14 @@ fn walk_with_ancestors<'a, F>(
     if crate::namespaces::crosses_boundary(node, config) {
         return;
     }
-    callback(node, ancestors);
+    // Adjacent string tokens are one expression. Still descend into embedded
+    // code, e.g. the arguments of a call inside an interpolation.
+    let string_part = config.pattern_matching.python_literals
+        && node.kind() == config.pattern_matching.string
+        && ancestors.last().is_some_and(|n| n.kind() == "concatenated_string");
+    if !string_part {
+        callback(node, ancestors);
+    }
     ancestors.push(node);
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
@@ -3374,21 +3310,54 @@ fn walk_with_ancestors<'a, F>(
     ancestors.pop();
 }
 
-fn any_ancestor_matches(ancestors: &[Node], source: &[u8], pattern: &PatternNode, config: &LanguageConfig) -> bool {
-    let mut dummy_captures = Captures::default();
-    ancestors
-        .iter()
-        .any(|anc| matches_node(*anc, source, pattern, &mut dummy_captures, config).is_some())
+fn any_ancestor_matches(
+    ancestors: &[Node], source: &[u8], pattern: &PatternNode, config: &LanguageConfig,
+) -> bool {
+    // A partial match on one ancestor must not bind names for the next one.
+    ancestors.iter().any(|anc| {
+        matches_node(*anc, source, pattern, &mut Captures::default(), config).is_some()
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Per-file matching
 // ---------------------------------------------------------------------------
 
+/// Emit each matched span once, in tree order, for both text and range callers.
+fn visit_matches(
+    tree: &tree_sitter::Tree,
+    source: &[u8],
+    pattern: &PatternNode,
+    inside: Option<&PatternNode>,
+    not_inside: Option<&PatternNode>,
+    config: &LanguageConfig,
+    collect_ranges: bool,
+    mut visit: impl FnMut(Node, Captures),
+) {
+    let mut seen = HashSet::new();
+    walk_with_ancestors(tree.root_node(), config, &mut Vec::new(), &mut |node, ancestors| {
+        let mut captures = Captures {
+            ranges: collect_ranges.then(HashMap::new),
+            ..Captures::default()
+        };
+        let Some(matched) = matches_node(node, source, pattern, &mut captures, config) else {
+            return;
+        };
+        if inside.is_some_and(|p| !any_ancestor_matches(ancestors, source, p, config))
+            || not_inside.is_some_and(|p| any_ancestor_matches(ancestors, source, p, config))
+        {
+            return;
+        }
+        if seen.insert((matched.start_byte(), matched.end_byte())) {
+            visit(matched, captures);
+        }
+    });
+}
+
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
 fn find_pattern_in_tree(
     tree: &tree_sitter::Tree,
-    source_bytes: &[u8],
+    source: &[u8],
     file_path: &str,
     pattern: &PatternNode,
     inside: Option<&PatternNode>,
@@ -3396,54 +3365,14 @@ fn find_pattern_in_tree(
     config: &LanguageConfig,
 ) -> Vec<(String, usize, usize, usize, usize, String, HashMap<String, String>)> {
     let mut results = Vec::new();
-    let mut ancestors: Vec<Node> = Vec::new();
-
-    walk_with_ancestors(
-        tree.root_node(),
-        config,
-        &mut ancestors,
-        &mut |node, ancs| {
-            let mut captures = Captures::default();
-            let matched_node = match matches_node(node, source_bytes, pattern, &mut captures, config) {
-                Some(n) => n,
-                None => return,
-            };
-            if let Some(inside_pat) = inside {
-                if !any_ancestor_matches(ancs, source_bytes, inside_pat, config) {
-                    return;
-                }
-            }
-            if let Some(not_inside_pat) = not_inside {
-                if any_ancestor_matches(ancs, source_bytes, not_inside_pat, config) {
-                    return;
-                }
-            }
-
-            let start = matched_node.start_position();
-            let end = matched_node.end_position();
-            let text = std::str::from_utf8(&source_bytes[matched_node.start_byte()..matched_node.end_byte()])
-                .unwrap_or("")
-                .to_string();
-
-            // Deduplicate: skip if we already have a match at this exact position
-            if results.iter().any(|r: &(String, usize, usize, usize, usize, String, HashMap<String, String>)| {
-                r.1 == start.row + 1 && r.2 == start.column && r.3 == end.row + 1 && r.4 == end.column
-            }) {
-                return;
-            }
-
-            results.push((
-                file_path.to_string(),
-                start.row + 1,
-                start.column,
-                end.row + 1,
-                end.column,
-                text,
-                captures.text,
-            ));
-        },
-    );
-
+    visit_matches(tree, source, pattern, inside, not_inside, config, false, |matched, captures| {
+        let start = matched.start_position();
+        let end = matched.end_position();
+        results.push((
+            file_path.to_string(), start.row + 1, start.column, end.row + 1, end.column,
+            node_text(matched, source).into(), captures.text,
+        ));
+    });
     results
 }
 
@@ -3491,15 +3420,7 @@ pub(crate) fn find_pattern_spans_in_tree(
     config: &LanguageConfig,
 ) -> Vec<PatternSpanHit> {
     let mut results = Vec::new();
-    let mut ancestors = Vec::new();
-    walk_with_ancestors(tree.root_node(), config, &mut ancestors, &mut |node, ancs| {
-        let mut captures = Captures { ranges: Some(HashMap::new()), ..Captures::default() };
-        let Some(matched) = matches_node(node, source, pattern, &mut captures, config) else { return };
-        if inside.is_some_and(|p| !any_ancestor_matches(ancs, source, p, config)) { return; }
-        if not_inside.is_some_and(|p| any_ancestor_matches(ancs, source, p, config)) { return; }
-        if results.iter().any(|hit: &PatternSpanHit| {
-            hit.start_byte == matched.start_byte() && hit.end_byte == matched.end_byte()
-        }) { return; }
+    visit_matches(tree, source, pattern, inside, not_inside, config, true, |matched, captures| {
         let start = matched.start_position();
         let end = matched.end_position();
         let mut ranges = captures.ranges.unwrap_or_default();
@@ -3695,15 +3616,17 @@ pub fn find_multi_pattern_spans_in_files(
 pub fn find_multi_patterns_in_files(
     py: Python,
     file_contents: Vec<(String, String)>,
-    patterns: Vec<(Bound<'_, PyAny>, Option<Bound<'_, PyAny>>)>,
+    patterns: Vec<(Bound<'_, PyAny>, Option<Bound<'_, PyAny>>, Option<Bound<'_, PyAny>>)>,
     extension: Option<&str>,
 ) -> PyResult<Vec<(usize, String, usize, usize, usize, usize, String)>> {
-    let compiled: Vec<(PatternNode, Option<PatternNode>)> = patterns
+    let compiled: Vec<(PatternNode, Option<PatternNode>, Option<PatternNode>)> = patterns
         .iter()
-        .map(|(pat_ir, ni_ir)| {
-            let pat = deserialize_pattern(pat_ir)?;
-            let ni = ni_ir.as_ref().map(|ir| deserialize_pattern(ir)).transpose()?;
-            Ok((pat, ni))
+        .map(|(pattern, inside, not_inside)| {
+            Ok((
+                deserialize_pattern(pattern)?,
+                inside.as_ref().map(deserialize_pattern).transpose()?,
+                not_inside.as_ref().map(deserialize_pattern).transpose()?,
+            ))
         })
         .collect::<PyResult<_>>()?;
 
@@ -3730,18 +3653,18 @@ pub fn find_multi_patterns_in_files(
                     };
                     let source_bytes = source.as_bytes();
                     let mut file_results = Vec::new();
-                    for (rule_idx, (pattern, not_inside)) in compiled.iter().enumerate() {
-                        for hit in find_pattern_in_tree(
-                            &tree,
-                            source_bytes,
-                            path,
-                            pattern,
-                            None,
-                            not_inside.as_ref(),
-                            &config,
-                        ) {
-                            file_results.push((rule_idx, hit.0, hit.1, hit.2, hit.3, hit.4, hit.5));
-                        }
+                    for (rule_idx, (pattern, inside, not_inside)) in compiled.iter().enumerate() {
+                        visit_matches(
+                            &tree, source_bytes, pattern, inside.as_ref(), not_inside.as_ref(),
+                            &config, false, |matched, _| {
+                                let start = matched.start_position();
+                                let end = matched.end_position();
+                                file_results.push((
+                                    rule_idx, path.clone(), start.row + 1, start.column,
+                                    end.row + 1, end.column, node_text(matched, source_bytes).into(),
+                                ));
+                            },
+                        );
                     }
                     file_results
                 })
@@ -3770,6 +3693,52 @@ fn collect_params(params_node: Node) -> Vec<Node> {
 // ---------------------------------------------------------------------------
 // Pattern compilation from tree-sitter
 // ---------------------------------------------------------------------------
+
+/// Both compilers must select the same syntax, including for a fragment that
+/// needs an enclosing query, selector or template.
+pub(crate) fn compile_single<T>(
+    source: &str,
+    ext: &str,
+    config: &LanguageConfig,
+    compile: impl Fn(Node, &[u8]) -> T,
+) -> Result<T, &'static str> {
+    let mut tree = crate::pattern::parse_by_extension(source, ext).ok_or("Failed to parse pattern")?;
+    let mut text = source;
+    let terminated;
+    if tree.root_node().has_error() || tree.root_node().named_child_count() == 0 {
+        if let Some(result) = crate::pattern::compile_fragment(source, ext, config, &compile) {
+            return Ok(result);
+        }
+        if tree.root_node().has_error() {
+            terminated = format!("{source};");
+            text = &terminated;
+            tree = crate::pattern::parse_by_extension(text, ext).ok_or("Failed to parse pattern")?;
+        }
+    }
+    let root = tree.root_node();
+    if root.has_error() {
+        return Err("Invalid pattern syntax");
+    }
+    // Never silently apply a multi-statement pattern to only its first node.
+    let mut cursor = root.walk();
+    let mut children = root.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let first = children.next().or_else(|| root.named_child(0)).ok_or("No named nodes found in pattern")?;
+    if children.next().is_some() {
+        return Err("Use one top-level statement or expression per pattern");
+    }
+    if config.pattern_matching.concrete_syntax {
+        // Template grammars can omit literal markup from the tree entirely.
+        // Matching only the embedded expression would broaden the rewrite.
+        let leading = &text[..first.start_byte()];
+        let trailing = text[first.end_byte()..].trim();
+        if !leading.trim().is_empty()
+            || !trailing.is_empty() && trailing != config.pattern_matching.external_terminator
+        {
+            return Err("Pattern has text outside the parsed syntax");
+        }
+    }
+    Ok(compile(first, text.as_bytes()))
+}
 
 #[cfg(feature = "python")]
 #[pyfunction]
@@ -3809,62 +3778,18 @@ pub fn compile_pattern_treesitter(
     } else {
         source
     };
-    let tree = crate::pattern::parse_by_extension(source, extension).ok_or_else(|| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>("Failed to parse pattern source")
-    })?;
-    // Some grammars require a terminator for standalone expression patterns.
-    let terminated;
-    let (source, tree) = if tree.root_node().has_error() {
-        terminated = format!("{source};");
-        let tree = crate::pattern::parse_by_extension(&terminated, extension).unwrap();
-        (terminated.as_str(), tree)
-    } else {
-        (source, tree)
-    };
-    let root_node = tree.root_node();
-    if root_node.has_error() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "Invalid pattern syntax",
-        ));
-    }
-    if except_fragment {
-        if let Some(statement) = root_node.named_child(0) {
-            if let Some(clause) = statement
-                .named_children(&mut statement.walk())
-                .find(|n| n.kind() == config.pattern_matching.except_handler)
-            {
-                return Ok(node_to_ir(py, clause, source.as_bytes(), &config).into());
-            }
-        }
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "Invalid exception pattern",
-        ));
-    }
-    // Usually patterns are single expressions or statements.
-    // We want to find the first meaningful node.
-    let mut pattern_node = None;
-    for i in 0..root_node.named_child_count() {
-        let child = root_node.named_child(i).unwrap();
-        if config
-            .pattern_matching
-            .statement_nodes
-            .iter()
-            .any(|s| s == child.kind())
-        {
-            pattern_node = Some(child);
-            break;
-        }
-    }
-
-    if pattern_node.is_none() {
-        pattern_node = root_node.named_child(0);
-    }
-
-    let pattern_node = pattern_node.ok_or_else(|| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>("No named nodes found in pattern")
-    })?;
-
-    Ok(node_to_ir(py, pattern_node, source.as_bytes(), &config).into())
+    compile_single(source, extension, &config, |command, bytes| {
+        let node = if except_fragment {
+            command
+                .named_children(&mut command.walk())
+                .find(|n| n.kind() == config.pattern_matching.except_handler)?
+        } else {
+            command
+        };
+        Some(node_to_ir(py, node, bytes, &config).into())
+    })
+    .map_err(pyo3::exceptions::PyValueError::new_err)?
+    .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("Invalid exception pattern"))
 }
 
 #[cfg(feature = "python")]
@@ -3903,29 +3828,6 @@ fn parameter_to_ir<'a>(
         return node_to_ir(py, name, source, config);
     }
     dict
-}
-
-#[cfg(feature = "python")]
-fn string_content(py: Python, node: Node, source: &[u8], raw: bool) -> Option<String> {
-    let mut value = String::new();
-    let mut start = node.start_byte();
-    for escape in node
-        .named_children(&mut node.walk())
-        .filter(|n| !raw && n.kind() == "escape_sequence")
-    {
-        value.push_str(std::str::from_utf8(&source[start..escape.start_byte()]).ok()?);
-        let bytes = pyo3::types::PyBytes::new(py, &source[escape.byte_range()]);
-        value.push_str(
-            &bytes
-                .call_method1("decode", ("unicode_escape",))
-                .ok()?
-                .extract::<String>()
-                .ok()?,
-        );
-        start = escape.end_byte();
-    }
-    value.push_str(std::str::from_utf8(&source[start..node.end_byte()]).ok()?);
-    Some(value)
 }
 
 #[cfg(test)]
@@ -3986,6 +3888,9 @@ fn node_to_ir<'a>(
     source: &[u8],
     config: &LanguageConfig,
 ) -> Bound<'a, PyDict> {
+    if config.pattern_matching.concrete_syntax && node.kind() != config.pattern_matching.identifier {
+        return syntax_to_ir(py, node, source, config);
+    }
     let dict = PyDict::new(py);
     let kind = node.kind();
     let pm = &config.pattern_matching;
@@ -4134,37 +4039,6 @@ fn node_to_ir<'a>(
             }
         }
         dict.set_item("generators", generators).unwrap();
-        return dict;
-    }
-    let string_prefix = if kind == pm.string {
-        node_text(node, source)
-            .split(['\'', '"'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    } else {
-        String::new()
-    };
-    if kind == pm.string && string_prefix.contains('f') {
-        dict.set_item("type", "fstring").unwrap();
-        let parts = PyList::empty(py);
-        for child in &children {
-            let part = PyDict::new(py);
-            if child.kind() == "string_content" {
-                part.set_item("type", "fstring_text").unwrap();
-                part.set_item("value", fstring_text(node_text(*child, source)))
-                    .unwrap();
-            } else if child.kind() == "interpolation" {
-                part.set_item("type", "fstring_expr").unwrap();
-                if let Some(expression) = child.named_child(0) {
-                    part.set_item("value", ir(expression)).unwrap();
-                }
-            } else {
-                continue;
-            }
-            parts.append(part).unwrap();
-        }
-        dict.set_item("parts", parts).unwrap();
         return dict;
     }
     if kind == pm.lambda {
@@ -4418,74 +4292,26 @@ fn node_to_ir<'a>(
         return dict;
     }
 
-    // Literals
-    if kind == config.pattern_matching.integer {
-        dict.set_item("type", "integer").unwrap();
-        dict.set_item("value", node_text(node, source)).unwrap();
+    // Both compilers and the matcher use the same literal conversions.
+    if kind == pm.integer || kind == pm.float {
+        let raw = node_text(node, source);
+        let value = crate::literals::number(raw, kind, pm);
+        dict.set_item("type", if kind == pm.integer { "integer" } else { "float" }).unwrap();
+        dict.set_item("value", value.as_ref()).unwrap();
         return dict;
     }
-    if kind == config.pattern_matching.float {
-        dict.set_item("type", "float").unwrap();
-        dict.set_item("value", node_text(node, source)).unwrap();
-        return dict;
-    }
-    if kind == config.pattern_matching.string {
+    if kind == pm.string || kind == "concatenated_string" {
         dict.set_item("type", "string").unwrap();
-        if !children.iter().any(|n| n.kind() == "string_start") {
-            dict.set_item("value", node_text(node, source)).unwrap();
-            return dict;
-        }
-        // Decode only CST string-content and escape nodes, never executable
-        // source. This retains literal normalization without a second parser.
-        if string_prefix.contains('b') {
-            dict.set_item("type", "unsupported").unwrap();
-        } else {
-            let value: Option<String> = children
-                .iter()
-                .filter(|n| n.kind() == "string_content")
-                .map(|n| string_content(py, *n, source, string_prefix.contains('r')))
-                .collect();
-            if let Some(value) = value {
-                dict.set_item(
-                    "value",
-                    pyo3::types::PyString::new(py, &value).repr().unwrap(),
-                )
-                .unwrap();
+        dict.set_item("value", node_text(node, source)).unwrap();
+        if pm.python_literals {
+            if let Some(value) = crate::literals::string(node, source) {
+                dict.set_item("decoded", value.as_ref()).unwrap();
             } else {
-                dict.set_item("type", "unsupported").unwrap();
+                // Interpolations (including conversions and format specifiers)
+                // are matched by the same syntax tree as other expressions.
+                return syntax_to_ir(py, node, source, config);
             }
         }
-        return dict;
-    }
-    if kind == "concatenated_string" {
-        let mut value = String::new();
-        for child in &children {
-            let prefix = node_text(*child, source)
-                .split(['\'', '"'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if prefix.contains('b') || prefix.contains('f') {
-                dict.set_item("type", "unsupported").unwrap();
-                return dict;
-            }
-            for content in child
-                .named_children(&mut child.walk())
-                .filter(|n| n.kind() == "string_content")
-            {
-                let Some(part) = string_content(py, content, source, prefix.contains('r')) else {
-                    dict.set_item("type", "unsupported").unwrap();
-                    return dict;
-                };
-                value.push_str(&part);
-            }
-        }
-        dict.set_item("type", "string").unwrap();
-        dict.set_item(
-            "value",
-            pyo3::types::PyString::new(py, &value).repr().unwrap(),
-        )
-        .unwrap();
         return dict;
     }
     if kind == config.pattern_matching.true_literal {
@@ -4874,18 +4700,29 @@ fn node_to_ir<'a>(
         }
     }
 
+    syntax_to_ir(py, node, source, config)
+}
+
+#[cfg(feature = "python")]
+fn syntax_to_ir<'a>(
+    py: Python<'a>,
+    node: Node,
+    source: &[u8],
+    config: &LanguageConfig,
+) -> Bound<'a, PyDict> {
+    let dict = PyDict::new(py);
     dict.set_item("type", "syntax").unwrap();
-    dict.set_item("kind", kind).unwrap();
+    dict.set_item("kind", node.kind()).unwrap();
     let children: Vec<_> = node
         .children(&mut node.walk())
         .filter(|n| !n.is_extra())
         .collect();
-    if children.is_empty() {
+    if children.is_empty() || crate::literals::atomic(node, &config.pattern_matching) {
         dict.set_item("text", node_text(node, source)).unwrap();
     } else {
         let patterns = PyList::empty(py);
         for child in children {
-            patterns.append(ir(child)).unwrap();
+            patterns.append(node_to_ir(py, child, source, config)).unwrap();
         }
         dict.set_item("children", patterns).unwrap();
     }

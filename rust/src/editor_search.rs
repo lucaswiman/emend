@@ -576,7 +576,7 @@ pub fn search_symbols_conn(
 
     let mut items: Vec<SymbolSearchHit> = candidates
         .into_values()
-        .filter(|c| file_scope.is_none_or(|fs| c.file_path.contains(fs)))
+        .filter(|c| file_scope.is_none_or(|fs| in_file_scope(&c.file_path, fs)))
         .filter(|c| kind.is_none_or(|k| c.kind == k))
         .map(|mut c| {
             let s = score_symbol_rs(&c.name, &c.qualified_name, query);
@@ -594,6 +594,16 @@ pub fn search_symbols_conn(
     });
     items.truncate(limit);
     Ok(items)
+}
+
+fn in_file_scope(file: &str, scope: &str) -> bool {
+    // The editor accepts partial names. An absolute scope from the MCP
+    // server names a path, so a.py cannot also select a.pyi.
+    if Path::new(scope).is_absolute() {
+        Path::new(file).starts_with(scope)
+    } else {
+        file.contains(scope)
+    }
 }
 
 /// Filter, fuzzy-match, and score a list of file paths in Rust.
@@ -614,7 +624,7 @@ pub fn filter_and_score_files_rs(
             continue;
         }
         if let Some(fs) = file_scope {
-            if !fp.contains(fs) {
+            if !in_file_scope(fp, fs) {
                 continue;
             }
         }

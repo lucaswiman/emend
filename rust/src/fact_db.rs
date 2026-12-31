@@ -4813,7 +4813,7 @@ fn module_name_for_rel_path(rel_path: &str, ext: &str) -> String {
 /// Identifies a database built by this binary and the form of its revision
 /// records (`file_revision` rows with origin `native`). Change the suffix when
 /// that form changes.
-const NATIVE_BUILDER: &str = concat!("emend-native-", env!("CARGO_PKG_VERSION"), "-r1");
+const NATIVE_BUILDER: &str = concat!("emend-native-", env!("CARGO_PKG_VERSION"), "-r3");
 
 /// `(size, modification time in nanoseconds)` of a file.
 fn file_stat(path: &Path) -> Option<(u64, i64)> {
@@ -5102,13 +5102,11 @@ impl NativeFactDb {
                 let mut inserter = BatchInserter::prepare(conn)?;
 
                 for chunk in work.chunks(64) {
-                    let batches: Vec<Option<FactBatch>> = chunk
+                    let batches: Vec<FactBatch> = chunk
                         .par_iter()
                         .map(|(abs_path, rel_path, mod_name, lang, ext)| {
-                            let content = match std::fs::read_to_string(abs_path) {
-                                Ok(c) => c,
-                                Err(_) => return Ok(None),
-                            };
+                            let content = std::fs::read_to_string(abs_path)
+                                .map_err(|e| format!("Cannot read {abs_path}: {e}"))?;
                             let mut batch = fact_rows::extract_batch(
                                 &content,
                                 ext,
@@ -5121,15 +5119,13 @@ impl NativeFactDb {
                                 &root_str,
                             )?;
                             link_batch_in_place(&mut batch, rel_path, mod_name, lang, &catalog);
-                            Ok(Some(batch))
+                            Ok(batch)
                         })
                         .collect::<Result<Vec<_>, String>>()?;
 
-                    for b_opt in batches {
-                        if let Some(batch) = b_opt {
-                            inserter.insert_batch(&batch, dict, &mut new_interns)?;
-                            indexed += 1;
-                        }
+                    for batch in batches {
+                        inserter.insert_batch(&batch, dict, &mut new_interns)?;
+                        indexed += 1;
                     }
                 }
             }

@@ -14,6 +14,15 @@ import pytest
 EMEND = str(Path(sys.executable).parent / "emend")
 
 
+@pytest.fixture
+def tmp_path(tmp_path):
+    """Release SQLite handles and writer threads with the owning project."""
+    yield tmp_path
+    from emend.analysis_store import AnalysisStore
+
+    AnalysisStore.close_under(tmp_path)
+
+
 @pytest.fixture(scope="session")
 def lean(tmp_path_factory):
     """Only compiler tests require a working default Lean toolchain."""

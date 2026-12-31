@@ -71,3 +71,32 @@ def test_find_fstring_no_match(tmp_path):
 
     matches = find_pattern('f"hello {$X}"', str(test_file))
     assert len(matches) == 0
+
+
+@pytest.mark.parametrize("suffix,name", [
+    ("", "value"), ("!r", "representation"), ("!s", "printable"),
+    ("=", "debug"), (":.2f", "price"), (":.3f", "weight"),
+])
+def test_fstring_matches_preserve_conversions_and_format(tmp_path, suffix, name):
+    path = tmp_path / "labels.py"
+    path.write_text(
+        "a = f'{value}'\nb = f'{representation!r}'\nc = f'{printable!s}'\n"
+        "d = f'{debug=}'\ne = f'{price:.2f}'\nf = f'{weight:.3f}'\n"
+    )
+    matches = find_pattern('f"{$X' + suffix + '}"', str(path))
+    assert [m.captures for m in matches] == [{"X": name}]
+
+
+def test_fstring_literal_is_distinct_from_bytes_and_unformatted_strings(tmp_path):
+    path = tmp_path / "labels.py"
+    path.write_text('a = "hello"\nb = b"hello"\nc = f"hello"\nd = rf"hello"\n')
+    _, count = replace_pattern('f"hello"', '"wave"', str(path), apply=True)
+    assert count == 1
+    assert path.read_text() == 'a = "hello"\nb = b"hello"\nc = "wave"\nd = rf"hello"\n'
+
+
+def test_fstring_text_with_escapes_keeps_surrounding_text(tmp_path):
+    path = tmp_path / "labels.py"
+    path.write_text('a = f"line\\n{x}"\nb = f"other\\n{y}"\n')
+    matches = find_pattern(r'f"line\n{$X}"', str(path))
+    assert [m.captures for m in matches] == [{"X": "x"}]

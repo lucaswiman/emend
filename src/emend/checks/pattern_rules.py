@@ -1,4 +1,4 @@
-"""Pattern-based lint rules: find/not-inside/replace matching."""
+"""Pattern-based lint rules with scoped matching and optional replacements."""
 
 from __future__ import annotations
 
@@ -35,6 +35,13 @@ class LintRule:
     files: list[str] | None = None
     language: str | list[str] | None = None
     severity: str = "warning"
+    inside: str | None = None
+    exclude_paths: tuple[str, ...] = ()
+
+    def applies_to(self, path: str, language: str, project_root: str | None) -> bool:
+        return rule_matches_language(self, language) and path_matches_rule_globs(
+            path, self.files, exclude=self.exclude_paths, project_root=project_root,
+        )
 
 
 @dataclass
@@ -110,16 +117,15 @@ def detect_file_language(file_path: str, fallback: str = "python") -> str:
 
 def path_matches_rule_globs(
     file_path: str,
-    globs: list[str] | None,
+    globs: list[str] | tuple[str, ...] | None,
     *,
+    exclude: tuple[str, ...] = (),
     project_root: str | Path | None = None,
 ) -> bool:
-    if not globs:
-        return True
-    for pattern in globs:
-        if path_matches_glob(file_path, pattern, project_root=project_root):
-            return True
-    return False
+    def matches(pattern):
+        return path_matches_glob(file_path, pattern, project_root=project_root)
+
+    return (not globs or any(map(matches, globs))) and not any(map(matches, exclude))
 
 
 def load_rules(
@@ -133,6 +139,8 @@ def load_rules(
     rules: list[LintRule] = []
     for rule in document.pattern_rules:
         flow = flows.get(rule.name)
+        if not rule.enabled or (flow and not flow.enabled):
+            continue
         sanitizers = [endpoint.pattern for endpoint in flow.sanitizers] if flow else []
         language: str | list[str] | None = None
         if len(rule.languages) == 1:
@@ -141,12 +149,12 @@ def load_rules(
             language = list(rule.languages)
         rules.append(LintRule(
             name=rule.name, find=rule.pattern, message=rule.message,
-            not_inside=rule.not_inside, replace=rule.replace,
+            inside=rule.inside, not_inside=rule.not_inside, replace=rule.replace,
             flows_from=flow.sources[0].pattern if flow else None,
             flows_to=flow.sinks[0].pattern if flow else None,
             not_through=(sanitizers[0] if len(sanitizers) == 1 else sanitizers or None),
             dsl=rule.dsl, files=list(rule.files) or None, language=language,
-            severity=rule.severity,
+            severity=rule.severity, exclude_paths=rule.exclude_paths,
         ))
     macros = {name: str(value) for name, value in document.macros.items()}
     deadcode = compiled_deadcode_to_config(document.deadcode) if document.deadcode else None

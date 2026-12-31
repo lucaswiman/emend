@@ -6,6 +6,17 @@ tree_sitter_grammar = "tree-sitter-typescript"
 file_extensions = ["ts", "tsx", "js", "jsx", "mjs", "cjs"]
 comment_prefix = "//"
 keywords = ["undefined", "null", "true", "false"]
+# Contextual words such as get, type and readonly can name a function.
+# Class and object members can also have keyword names.
+allow_keyword_members = true
+reserved_bindings = [
+    "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+    "default", "delete", "do", "else", "enum", "export", "extends", "false",
+    "finally", "for", "function", "if", "implements", "import", "in",
+    "instanceof", "interface", "let", "new", "null", "package", "private",
+    "protected", "public", "return", "static", "super", "switch", "this",
+    "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
+]
 
 [duplicates]
 comment_nodes = ["comment"]
@@ -131,6 +142,14 @@ decorator_node = "decorator"
 expression_statement_node = "expression_statement"
 # Inside class bodies, methods are method_definition nodes
 method_node = "method_definition"
+receiver_constructor_node = "new_expression"
+receiver_constructor_name_field = "constructor"
+receiver_type_node = "type_identifier"
+receiver_type_wrapper_node = "type_annotation"
+receiver_type_wrapper_field = ""
+receiver_type_alias_node = "type_alias_declaration"
+receiver_generic_parameters_field = "type_parameters"
+receiver_generic_parameter_node = "type_parameter"
 
 [[symbols.param_types]]
 node = "required_parameter"
@@ -190,6 +209,7 @@ class_def = "class_declaration"
 decorated_def = ""
 call = "call_expression"
 attribute = "member_expression"
+self_receiver_node = "this"
 identifier = "identifier"
 extra_identifiers = ["type_identifier"]
 assignment = "assignment_expression"

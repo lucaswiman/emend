@@ -21,10 +21,18 @@ pub const SKIP_DIRS: &[&str] = &[
 /// `skip_dirs` matches directory names, with an optional leading `*` for suffixes
 /// or trailing `*` for prefixes.
 pub fn collect_files(root: &Path, extensions: &[&str], skip_dirs: &[&str]) -> Vec<PathBuf> {
+    let dotted: Vec<String> = extensions.iter().map(|ext| format!(".{}", ext)).collect();
+    collect_matching_files(root, skip_dirs, |name| dotted.iter().any(|d| name.ends_with(d.as_str())))
+}
+
+pub(crate) fn collect_matching_files(
+    root: &Path,
+    skip_dirs: &[&str],
+    accept: impl Fn(&str) -> bool,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![(root.to_path_buf(), false)];
     let mut ancestors = HashSet::new();
-    let dotted: Vec<String> = extensions.iter().map(|ext| format!(".{}", ext)).collect();
 
     while let Some((dir, exiting)) = stack.pop() {
         if exiting {
@@ -78,7 +86,7 @@ pub fn collect_files(root: &Path, extensions: &[&str], skip_dirs: &[&str]) -> Ve
                 if !name_str.starts_with('.') && !excluded {
                     stack.push((entry.path(), false));
                 }
-            } else if ft.is_file() && dotted.iter().any(|d| name_str.ends_with(d.as_str())) {
+            } else if ft.is_file() && accept(&name_str) {
                 files.push(entry.path());
             }
         }

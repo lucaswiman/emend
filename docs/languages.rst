@@ -86,6 +86,10 @@ Use the name as declared, including any enclosing namespaces. A named
 same path. The grammar groups ``lemma`` with ``theorem`` in summaries and
 ``--kind`` filters. Patterns distinguish the literal keywords.
 
+In a file with a ``module`` header the symbol index treats declarations as
+private unless they have a ``public`` modifier or are in a ``public section``.
+An explicit ``private`` still applies inside a public section.
+
 * ``[statement]`` selects the explicit type after the colon.
 * ``[proof]`` selects the theorem's proof term, including ``by`` when present.
 * ``[body]`` selects the term after ``:=`` in a definition or theorem.
@@ -269,8 +273,11 @@ the local selector path, so the fact name here is ``Demo.Demo.twice``.
   extensions. Syntax recovery can miss declarations. When one unsupported
   declaration disrupts the entire parse, emend tries once to resume at the
   next top-level declaration. The skipped span contributes no matches.
-  Component selection rejects ambiguous declarations and declarations
-  with parse errors. Structural edits skip compiler checks by default.
+  The index can also recover a name when a proof absorbs the next
+  declaration or a local command such as ``open Classical in`` wraps it.
+  In these cases ``find`` can show the name and line, but component
+  selection and edits by name require an unambiguous source range.
+  Structural edits skip compiler checks by default.
 * Semantic rename, move and cascade deletion are unsupported. The
   experimental standalone binary supports structural operations and
   rejects compiler-backed project analysis.

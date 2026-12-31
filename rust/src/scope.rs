@@ -378,6 +378,22 @@ pub struct TraceConfigSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PatternMatchingSection {
+    /// Compare Python literal tokens by value, including adjacent strings.
+    #[serde(default)]
+    pub python_literals: bool,
+    /// Match the concrete tree, including punctuation, in grammars whose
+    /// declarations and expressions do not use the shared code IR fields.
+    #[serde(default)]
+    pub concrete_syntax: bool,
+    /// Prefix/suffix pairs for a single named fragment that is not a complete file.
+    #[serde(default)]
+    pub fragment_contexts: Vec<(String, String)>,
+    /// Compare all text when the grammar omits content between children.
+    #[serde(default)]
+    pub atomic_nodes: Vec<String>,
+    /// Statement delimiter parsed as a sibling of the statement.
+    #[serde(default)]
+    pub external_terminator: String,
     /// Optional command context for grammars that reject bare expressions.
     #[serde(default)]
     pub expression_prefix: String,
@@ -633,6 +649,14 @@ pub struct NamespaceConfig {
     pub modifiers: String,
     pub private: String,
     #[serde(default)]
+    pub private_header: String,
+    #[serde(default)]
+    pub public: String,
+    #[serde(default)]
+    pub command_wrappers: Vec<String>,
+    #[serde(default)]
+    pub command_prefixes: Vec<String>,
+    #[serde(default)]
     pub recovery_commands: Vec<String>,
     #[serde(default)]
     pub continuation_node: String,
@@ -685,6 +709,8 @@ pub struct SymbolsSection {
     /// Constructor expression and its nominal-name field.
     #[serde(default)] pub receiver_constructor_node: Option<String>,
     #[serde(default)] pub receiver_constructor_name_field: Option<String>,
+    /// An expression naming a unit constructor, e.g. Rust's `let x = A`.
+    #[serde(default)] pub receiver_unit_constructor_node: Option<String>,
     #[serde(default)] pub receiver_generic_parameters_field: Option<String>,
     #[serde(default)] pub receiver_generic_parameter_node: Option<String>,
     #[serde(default)] pub receiver_type_alias_node: Option<String>,
@@ -834,6 +860,7 @@ impl SymbolsSection {
             receiver_type_wrapper_field: None,
             receiver_constructor_node: None,
             receiver_constructor_name_field: None,
+            receiver_unit_constructor_node: None,
             receiver_generic_parameters_field: None,
             receiver_generic_parameter_node: None,
             receiver_type_alias_node: None,
@@ -871,6 +898,12 @@ pub struct LanguageSection {
     pub file_extensions: Vec<String>,
     #[serde(default)]
     pub keywords: Vec<String>,
+    /// Override the trace keyword list when it includes contextual words
+    /// which are legal binding names.
+    #[serde(default)]
+    pub reserved_bindings: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_keyword_members: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2145,8 +2178,14 @@ impl ScopeResolver {
 
         // Process identifier nodes (but not those that are the name part of an
         // attribute access — we handle those at the attribute level).
+        // A method's name can be a property identifier. Treat only the
+        // declaration as a binding, never arbitrary keys in object literals.
         let is_identifier_node = node_kind == self.config.pattern_matching.identifier
-            || self.config.pattern_matching.extra_identifiers.iter().any(|ei| ei == node_kind);
+            || self.config.pattern_matching.extra_identifiers.iter().any(|ei| ei == node_kind)
+            || node.parent().is_some_and(|p| {
+                self.config.symbols.method_node() == Some(p.kind())
+                    && p.child_by_field_name(self.config.symbols.name_field()) == Some(node)
+            });
         if is_identifier_node {
             // Skip if it's the 'attribute' field of an 'attribute' node
             let attr_kind = &self.config.pattern_matching.attribute;
@@ -2233,7 +2272,16 @@ impl ScopeResolver {
         let is_scoped_path = !path_cfg.scoped_identifier.is_empty()
             && node_kind == path_cfg.scoped_identifier;
         if (is_attribute || is_scoped_path) && !self.is_qualified_component(&node) {
-            if let Some(full_name) = self.collect_dotted_name(&node, source) {
+            let receiver_qn = if is_attribute {
+                self.resolve_receiver_method(
+                    &node, source, module_path, scopes, scope_index, imports, method_targets, current_scope,
+                )
+            } else {
+                None
+            };
+            let lexical = self.collect_dotted_name(&node, source)
+                .or_else(|| receiver_qn.as_ref().map(|_| node_text(node, source).to_string()));
+            if let Some(full_name) = lexical {
                 let rust_rooted = self.config.imports.resolution == "rust"
                     && (full_name.starts_with("crate::")
                         || full_name.starts_with("self::")
@@ -2283,13 +2331,6 @@ impl ScopeResolver {
                     record_reference(full_name, Some((target, None)), None);
                     return;
                 }
-                let receiver_qn = if is_attribute {
-                    self.resolve_receiver_method(
-                        &node, source, module_path, scopes, scope_index, imports, method_targets, current_scope,
-                    )
-                } else {
-                    None
-                };
                 let resolved = receiver_qn
                     .map(|qn| (qn, None))
                     .or_else(|| self.resolve_dotted_name_detail(
@@ -2666,7 +2707,7 @@ impl ScopeResolver {
         scope_id: ScopeId,
     ) -> Option<String> {
         let cfg = &self.config.pattern_matching;
-        if cfg.attribute.is_empty() || cfg.attr_field.is_empty() { return None; }
+        if method_targets.is_empty() || cfg.attribute.is_empty() || cfg.attr_field.is_empty() { return None; }
         let receiver = node.child_by_field_name(&cfg.object_field)?;
         let method = node.child_by_field_name(&cfg.attr_field)?;
         let method_name = node_text(method, source);
@@ -2678,11 +2719,18 @@ impl ScopeResolver {
             let mut found = None;
             while let Some(sid) = current {
                 let candidate = &scopes[*scope_index.get(&sid)?];
-                if candidate.is_member_container {
+                if candidate.kind == ScopeKind::Class {
                     let owner = candidate.owner_name.as_ref()?;
                     let parent = candidate.parent?;
                     found = Some(self.compute_qn_str(scopes, scope_index, module_path, parent, owner));
                     break;
+                }
+                // A nested function may have a different implicit receiver.
+                if !self.config.cfg.implicit_receiver.is_empty()
+                    && candidate.kind == ScopeKind::Function
+                    && scopes[*scope_index.get(&candidate.parent?)?].kind != ScopeKind::Class
+                {
+                    return None;
                 }
                 current = candidate.parent;
             }
@@ -2705,14 +2753,24 @@ impl ScopeResolver {
                 }
                 current = scope.parent;
             }
-            let nominal = nominal?;
+            let nominal = nominal.or_else(|| {
+                // A direct constructor call has no intervening local binding.
+                if self.config.symbols.receiver_constructor_node() == Some(receiver.kind()) {
+                    self.receiver_type_from_constructor(&receiver, source)
+                } else {
+                    None
+                }
+            })?;
             // Generic parameters and unexpanded aliases are type bindings,
             // not evidence for a same-named concrete type in an outer scope.
             let mut current = Some(scope_id);
             while let Some(sid) = current {
                 let scope = &scopes[*scope_index.get(&sid)?];
                 if scope.opaque_types.contains(&nominal) { return None; }
-                if scope.bindings.get(&nominal).is_some_and(|b| b.kind == BindingKind::ClassDef) { break; }
+                if let Some(binding) = scope.bindings.get(&nominal) {
+                    if binding.kind != BindingKind::ClassDef { return None; }
+                    break;
+                }
                 current = scope.parent;
             }
             self.resolve_identifier_detail(&nominal, node.start_byte(), module_path,
@@ -2728,7 +2786,10 @@ impl ScopeResolver {
             return Some(node_text(*node, source).to_string());
         }
         if cfg.receiver_type_wrapper_node() == Some(node.kind()) {
-            let inner = node.child_by_field_name(cfg.receiver_type_wrapper_field())?;
+            let inner = match cfg.receiver_type_wrapper_field() {
+                "" if node.named_child_count() == 1 => node.named_child(0)?,
+                field => node.child_by_field_name(field)?,
+            };
             if cfg.receiver_type_node() == Some(inner.kind()) {
                 return Some(node_text(inner, source).to_string());
             }
@@ -2738,10 +2799,36 @@ impl ScopeResolver {
 
     fn receiver_type_from_constructor(&self, node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
         let cfg = &self.config.symbols;
+        if cfg.receiver_unit_constructor_node.as_deref() == Some(node.kind()) {
+            return Some(node_text(*node, source).to_string());
+        }
         if cfg.receiver_constructor_node() != Some(node.kind()) { return None; }
         let name = node.child_by_field_name(cfg.receiver_constructor_name_field())?;
-        if cfg.receiver_type_node() != Some(name.kind()) { return None; }
+        if cfg.receiver_type_node() != Some(name.kind())
+            && self.config.pattern_matching.identifier != name.kind() { return None; }
         Some(node_text(name, source).to_string())
+    }
+
+    /// Rebindings are ordered by byte offset, not by control flow. A value
+    /// assigned on only one path must invalidate the previous type without
+    /// asserting the new type on all other paths.
+    fn conditional_binding(&self, node: tree_sitter::Node) -> bool {
+        let cfg = &self.config.cfg;
+        let mut ancestor = node.parent();
+        while let Some(parent) = ancestor {
+            let kind = parent.kind();
+            if self.config.scoping.scope_creators.iter().any(|s| s.node_type == kind) {
+                break;
+            }
+            if [&cfg.if_nodes, &cfg.for_nodes, &cfg.c_style_for_nodes, &cfg.while_nodes,
+                &cfg.loop_nodes, &cfg.try_nodes, &cfg.match_nodes]
+                .iter().any(|nodes| nodes.iter().any(|n| n == kind))
+            {
+                return true;
+            }
+            ancestor = parent.parent();
+        }
+        false
     }
 
     /// Walk up the scope chain to resolve a name, respecting closure boundaries.
@@ -2877,11 +2964,11 @@ impl ScopeResolver {
                     let scope_id = ctx.alloc_scope_id();
                     let is_member_container = self.config.symbols.member_container_node()
                         .map_or(false, |kind| kind == node_kind);
-                    let owner_name = if creator.kind == ScopeKind::Module {
-                        node.child_by_field_name(self.config.symbols.name_field())
-                            .map(|owner| ctx.text(owner).to_string())
-                    } else if is_member_container {
+                    let owner_name = if is_member_container {
                         self.config.symbols.member_container_owner(node)
+                            .map(|owner| ctx.text(owner).to_string())
+                    } else if matches!(creator.kind, ScopeKind::Module | ScopeKind::Class) {
+                        node.child_by_field_name(self.config.symbols.name_field())
                             .map(|owner| ctx.text(owner).to_string())
                     } else {
                         None
@@ -3054,8 +3141,9 @@ impl ScopeResolver {
                     let type_annotation = node.child_by_field_name("type").map(|n| ctx.text(n).to_string());
                     let receiver_type = node.child_by_field_name("type")
                         .and_then(|ty| self.receiver_type_from_type_node(&ty, ctx.source))
-                        .or_else(|| node.child_by_field_name("value")
-                            .and_then(|value| self.receiver_type_from_constructor(&value, ctx.source)));
+                        .or_else(|| node.child_by_field_name("value").or_else(|| node.child_by_field_name("right"))
+                            .and_then(|value| self.receiver_type_from_constructor(&value, ctx.source)))
+                        .filter(|_| !self.conditional_binding(node));
                     self.collect_binding_targets(ctx, &target, scope_for_children, kind, type_annotation, receiver_type);
                 } else {
                     // Fallback: collect all as_pattern aliases in nested structures.
@@ -3252,7 +3340,17 @@ impl ScopeResolver {
                 if let Some(n) = name_node {
                     let name = ctx.text(n).to_string();
                     let receiver_type = child.child_by_field_name("type")
-                        .and_then(|ty| self.receiver_type_from_type_node(&ty, ctx.source));
+                        .and_then(|ty| self.receiver_type_from_type_node(&ty, ctx.source))
+                        .or_else(|| {
+                            if params_node.named_child(0) != Some(child)
+                                || !self.config.cfg.receiver_names.contains(&name)
+                                || params_node.parent()?.parent()?.kind() == self.config.symbols.decorated_node()
+                            {
+                                return None;
+                            }
+                            let owner = ctx.scope(ctx.scope(scope_id)?.parent?)?;
+                            if owner.kind == ScopeKind::Class { owner.owner_name.clone() } else { None }
+                        });
                     let binding = Binding {
                         name: name.clone(),
                         kind: BindingKind::Parameter,
@@ -4298,6 +4396,8 @@ impl LanguageConfig {
         LanguageConfig {
             language: LanguageSection {
                 compiler_references: false,
+                reserved_bindings: None,
+                allow_keyword_members: false,
                 name: "python".to_string(),
                 tree_sitter_grammar: "tree-sitter-python".to_string(),
                 file_extensions: vec!["py".to_string(), "pyi".to_string()],
@@ -4410,6 +4510,11 @@ impl LanguageConfig {
             },
             symbols: SymbolsSection::python_default(),
             pattern_matching: PatternMatchingSection {
+                python_literals: true,
+                concrete_syntax: false,
+                fragment_contexts: Vec::new(),
+                atomic_nodes: vec!["string_content".into(), "format_specifier".into()],
+                external_terminator: String::new(),
                 expression_prefix: String::new(),
                 expression_field: String::new(),
                 literal_patterns: Vec::new(),

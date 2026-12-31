@@ -157,6 +157,9 @@ names = [
 # Pattern matching
 # ---------------------------------------------------------------------------
 [pattern_matching]
+concrete_syntax = true
+fragment_contexts = [["SELECT ", ";"]]
+external_terminator = ";"
 function_def = "create_function"
 class_def = "create_table"
 decorated_def = ""

@@ -213,6 +213,11 @@ export_patterns = []
 [symbols]
 function_node = "function_definition"
 class_node = "class_definition"
+receiver_constructor_node = "call"
+receiver_constructor_name_field = "function"
+receiver_type_node = "identifier"
+receiver_type_wrapper_node = "type"
+receiver_type_wrapper_field = ""
 decorated_node = "decorated_definition"
 definition_field = "definition"
 async_keyword = "async"
@@ -304,6 +309,8 @@ names = [
 ]
 
 [pattern_matching]
+python_literals = true
+atomic_nodes = ["string_content", "format_specifier"]
 function_def = "function_definition"
 class_def = "class_definition"
 decorated_def = "decorated_definition"

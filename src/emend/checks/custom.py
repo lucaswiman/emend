@@ -58,6 +58,7 @@ def run_custom_check(
             col=0,
             policy_name=policy.name,
             check_name="custom:error",
+            evaluation_error=True,
             severity=policy.severity,
             message=f"Custom check failed: {exc}",
         )]

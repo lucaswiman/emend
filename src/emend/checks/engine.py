@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from emend.lint import LintViolation, LintRule
-    from emend.policy import PolicyViolation, Policy
+    from emend.policy import PolicyViolation
     from emend.checks.rules_config import DeadCodeConfig
     from emend.checks.duplicates import DuplicateCodeConfig
 
@@ -30,54 +30,6 @@ def _lint_kind(rule: "LintRule") -> str:
     if rule.flows_from and rule.flows_to:
         return "flow"
     return "match"
-
-
-def _policy_check_kind(check: Any) -> str:
-    from emend.policy import (
-        FlowCheck, StructuralCheck, TypeCheck, DeadCodeCheck,
-        DatalogCheck, SequenceCheck, CustomCheck,
-    )
-    if isinstance(check, FlowCheck):
-        return "flow"
-    if isinstance(check, StructuralCheck):
-        return "structural"
-    if isinstance(check, TypeCheck):
-        return "type"
-    if isinstance(check, DeadCodeCheck):
-        return "deadcode"
-    if isinstance(check, DatalogCheck):
-        return "datalog"
-    if isinstance(check, SequenceCheck):
-        return "sequence"
-    if isinstance(check, CustomCheck):
-        return "custom"
-    return "unknown"
-
-
-def _filter_policies(
-    policies: "list[Policy]",
-    *,
-    rule_name: str | None,
-    kind: str | None,
-    allowed_kinds: set[str],
-) -> "list[Policy]":
-    from emend.policy import Policy
-
-    filtered: list[Policy] = []
-    for policy in policies:
-        if rule_name is not None and policy.name != rule_name:
-            continue
-        checks = [check for check in policy.checks if _policy_check_kind(check) in allowed_kinds]
-        if kind is not None:
-            checks = [check for check in checks if _policy_check_kind(check) == kind]
-        if checks:
-            filtered.append(Policy(
-                name=policy.name,
-                description=policy.description,
-                severity=policy.severity,
-                checks=checks,
-            ))
-    return filtered
 
 
 def _lint_violations_to_checks(
@@ -139,7 +91,7 @@ def _policy_violations_to_checks(violations: "list[PolicyViolation]") -> list[Ch
 # Rule kinds owned by the lint engine (pattern/flow/deadcode/duplicate rules).
 LINT_KINDS = frozenset({"match", "flow", "deadcode", "duplicate-code"})
 # Rule kinds owned by the policy engine (structural/type/datalog/custom/sequence).
-POLICY_KINDS = frozenset({"match", "structural", "type", "flow", "deadcode", "datalog", "custom", "sequence"})
+POLICY_KINDS = frozenset({"structural", "type", "flow", "deadcode", "datalog", "custom", "sequence"})
 
 
 def run_checks(
@@ -152,6 +104,7 @@ def run_checks(
     fix: bool = False,
     language: str | None = None,
     project_path: str | None = None,
+    strict: bool = False,
 ) -> list[CheckViolation]:
     """Run unified rules from ``rules.yaml``.
 
@@ -166,6 +119,7 @@ def run_checks(
         fix: Apply auto-fix replacements for pattern rules.
         language: Source language override; omitted detects each file's language.
         project_path: Project root for cross-file analysis.
+        strict: Reject unavailable rule selections, unreadable files and failed evaluations.
     """
     from emend.lint import load_rules, load_duplicate_code_config, run_lint
     from emend.policy import load_policies, run_policy_checks
@@ -176,100 +130,67 @@ def run_checks(
             f"Unknown mode {mode!r}; expected one of None, 'lint', 'policy', 'all'"
         )
 
-    normalized: list[CheckViolation] = []
-    lint_checks: list[CheckViolation] = []
+    if strict and kind is not None:
+        allowed = {"lint": LINT_KINDS, "policy": POLICY_KINDS}.get(mode, LINT_KINDS | POLICY_KINDS)
+        if kind not in allowed:
+            raise ValueError(f"Unknown check kind {kind!r}. Available kinds: {', '.join(sorted(allowed))}")
+
     compiled = load_compiled_rules(config)
+    # Restrict the vocabulary once, before accepting an explicit rule name.
+    # A filter for a different engine or kind must not produce a clean report.
+    lint_rules = []
+    deadcode_config = duplicate_code_config = None
+    if mode != "policy" and (kind is None or kind in LINT_KINDS):
+        lint_rules, _, deadcode_config = load_rules(compiled=compiled)
+        if kind is not None:
+            lint_rules = [rule for rule in lint_rules if _lint_kind(rule) == kind]
+        if kind not in (None, "deadcode"):
+            deadcode_config = None
+        if kind in (None, "duplicate-code"):
+            duplicate_code_config = load_duplicate_code_config(compiled=compiled)
 
-    run_lint_engine = mode in (None, "lint", "all")
-    run_policy_engine = mode in (None, "policy", "all")
+    # Policy-only checks (e.g. Datalog) may also be declared under rules.
+    policies = []
+    if (mode != "lint" and (kind is None or kind in POLICY_KINDS)
+            and (compiled.has_policies_section or compiled.has_rules_section)):
+        policies = load_policies(compiled=compiled, kind=kind, combined=mode != "policy")
 
-    if run_lint_engine and (kind is None or kind in LINT_KINDS):
-        lint_rules, _macros, deadcode_config = load_rules(compiled=compiled)
-        duplicate_code_config = load_duplicate_code_config(compiled=compiled)
-        selected_lint_rules = lint_rules
-        if rule_name is not None:
-            selected_lint_rules = [rule for rule in lint_rules if rule.name == rule_name]
-        if kind is not None and kind not in ("deadcode", "duplicate-code"):
-            selected_lint_rules = [rule for rule in selected_lint_rules if _lint_kind(rule) == kind]
+    if strict and rule_name is not None:
+        names = {r.name for r in (*lint_rules, *policies)}
+        names.update(r.rule_name for r in (deadcode_config, duplicate_code_config) if r and r.enabled)
+        if rule_name not in names:
+            available = ", ".join(sorted(names)) or "(none)"
+            raise ValueError(f"Unknown or disabled rule {rule_name!r} for these filters. Available rules: {available}")
 
-        run_duplicates = (
-            duplicate_code_config is not None
-            and (kind is None or kind == "duplicate-code")
-            and (rule_name is None or rule_name == duplicate_code_config.rule_name)
+    # Evaluate policies against the same original sources as lint. A failing
+    # policy must not leave behind a partially applied migration.
+    normalized: list[CheckViolation] = []
+    if rule_name is not None:
+        policies = [policy for policy in policies if policy.name == rule_name]
+    if policies:
+        names = {policy.name for policy in policies}
+        flows = compiled.policy_flow_rules if compiled.has_policies_section else compiled.flow_rules
+        violations = run_policy_checks(
+            paths, policies, language=language, project_path=project_path, strict_files=strict,
+            compiled_flows=tuple(f for f in flows if f.name in names and kind in (None, "flow")),
         )
-        if not run_duplicates:
-            duplicate_code_config = None
+        if strict or fix:
+            for result in violations:
+                if result.evaluation_error:
+                    raise ValueError(f"Policy {result.policy_name!r} failed: {result.message}")
+        normalized.extend(_policy_violations_to_checks(violations))
 
-        lint_rule_filter = None
-        if rule_name is not None:
-            # Always pass an explicit filter, including for an unknown name.
-            # Otherwise run_lint sees ``None`` and may execute configured
-            # project-wide checks such as deadcode as a side effect.
-            lint_rule_filter = rule_name
-        elif kind == "deadcode":
-            lint_rule_filter = "deadcode"
-        elif kind == "duplicate-code" and duplicate_code_config is not None:
-            lint_rule_filter = duplicate_code_config.rule_name
+    if lint_rules or deadcode_config or duplicate_code_config:
         lint_violations = run_lint(
-            selected_lint_rules,
-            paths,
-            fix=fix,
-            rule_filter=lint_rule_filter,
-            deadcode_config=deadcode_config if kind in (None, "deadcode") else None,
-            duplicate_code_config=duplicate_code_config,
-            project_path=project_path,
-            language=language,
-            compiled_flows=(
-                tuple(rule for rule in compiled.flow_rules
-                      if rule_name is None or rule.name == rule_name)
-                if kind in (None, "flow") else ()
-            ),
+            lint_rules, paths, fix=fix, rule_filter=rule_name, deadcode_config=deadcode_config,
+            duplicate_code_config=duplicate_code_config, project_path=project_path,
+            language=language, strict_files=strict,
+            compiled_flows=tuple(f for f in compiled.flow_rules
+                                 if kind in (None, "flow") and rule_name in (None, f.name)),
         )
-        lint_checks = _lint_violations_to_checks(
-            lint_violations,
-            {rule.name: rule for rule in lint_rules},
-            deadcode_config,
-            duplicate_code_config,
-        )
-        normalized.extend(lint_checks)
-
-    if run_policy_engine and (kind is None or kind in POLICY_KINDS):
-        # In combined mode the lint engine already processed every ``rules:``
-        # entry, so the policy engine only handles ``policies:`` to avoid
-        # reporting each rule twice; the ``rules:`` fallback is for a standalone
-        # ``mode == "policy"`` run where lint did not run.
-        if compiled.has_policies_section:
-            policies = load_policies(compiled=compiled)
-        elif mode == "policy" and compiled.has_rules_section:
-            policies = load_policies(compiled=compiled)
-        else:
-            policies = []
-        selected_policies = _filter_policies(
-            policies,
-            rule_name=rule_name,
-            kind=kind,
-            allowed_kinds=POLICY_KINDS,
-        )
-        if selected_policies:
-            available_policy_flows = (
-                compiled.flow_rules
-                if mode == "policy" and not compiled.has_policies_section
-                else compiled.policy_flow_rules
-            )
-            policy_flows = tuple(
-                rule for rule in available_policy_flows
-                if (rule_name is None or rule.name == rule_name)
-                and kind in (None, "flow")
-            )
-            policy_violations = run_policy_checks(
-                paths,
-                selected_policies,
-                language=language,
-                project_path=project_path,
-                compiled_flows=policy_flows,
-            )
-            policy_checks = _policy_violations_to_checks(policy_violations)
-            normalized.extend(policy_checks)
+        normalized.extend(_lint_violations_to_checks(
+            lint_violations, {rule.name: rule for rule in lint_rules}, deadcode_config, duplicate_code_config,
+        ))
 
     normalized.sort(key=lambda violation: (violation.file_path, violation.line, violation.col, violation.rule_name))
     return normalized

@@ -66,7 +66,8 @@
 | File | Purpose |
 |------|---------|
 | `editor_search.py` | Editor integration: `EditorSearchEngine`, FTS5 trigram index, JSON-RPC server (`run_editor_server`), scoring, partial-pattern normalisation. **3.2k lines.** `parse.db` holds symbols only (`symbol_index` is a view over `symbol` and `symbol_file`); reference lookups read the fact graph as last published (`AnalysisStore.published_facts()`), never scanning the project. |
-| `mcp/` | MCP (Model Context Protocol) server package. Exposes emend's commands as MCP tools over stdio or SSE; uses `MCPServer` from the `mcp` package. Optional `mcp` extra. Submodules: `dispatch.py` (`MCPServer` app, profile/schema/run infrastructure), `find.py` (`search` tool), `edit.py` (`transform` tool), `analyze.py` (`references` + `analyze` tools), `checks.py` (`check` tool), `tooling.py` (`facts_query` + `mappings` + `grammar_and_cookbook` tools). |
+| `mcp/` | Model Context Protocol server (optional `mcp` extra). `dispatch.py` registers closed tool schemas, selects profiles and serves stdio or SSE. `find.py`, `edit.py`, `analyze.py`, `checks.py` and `tooling.py` implement standard operations. `agent.py` adapts shared operations for the smaller project profile. `file.py` and `proof.py` expose the single-file and Lean proof environments. |
+| `pi.py`, `pi_sandbox.py`, `pi_lean.py` | The `emend-pi` launcher, session metering, compiler sandbox and proof replay. `file_context.py` handles source paging, repeat-call hints and syntax locations. `edit_session.py` stages changes and publishes them after checking source snapshots. |
 | `knowledge.py` | Identifier and module mapping store: `MappingStore` (YAML-backed at `.emend/mappings.yaml`), repo checkout helpers, MCP/RPC integration. |
 
 #### Grammars
@@ -115,7 +116,8 @@ Notable suites worth knowing:
 | `test_fact_generations.py`, `test_cache_untrusted_rows.py` | Lifetime of `facts.db` generations; cache rows are never unpickled. |
 | `test_type_oracle.py`, `test_typeoracle_integration.py` | Type oracle adapters and `:type[X]` / `:returns[X]` pattern constraints. |
 | `test_vim_rpc.py` | Vim plugin JSON-RPC protocol. |
-| `test_mcp_server.py` | MCP server tool wrappers. |
+| `test_mcp_server.py` | MCP schemas, handler behavior and real stdio checks for project edits across all extensions. Run with `make test-mcp`. |
+| `test_pi.py`, `test_agent_harness.py`, `test_agent_rl.py`, `test_compare_mcp.py` | Offline tests for the Pi client, coding gym, replay, session isolation and metering. |
 | `test_cli_surface_consolidation.py` | Snapshot of registered commands and their visibility. |
 
 ## Commands
@@ -317,7 +319,7 @@ constructors resolve to `constructor_methods` under `[trace]` in
 `type_oracle.py` provides `TypeOracle` (abstract) plus adapters:
 
 - `PyreflyAdapter` runs `pyrefly check --debug-info` and parses the JSON binding dump.
-- `PyrightAdapter` / `TyAdapter` use the language-server protocol (`pyright-langserver`, `ty lsp`).
+- `PyrightAdapter` / `TyAdapter` use the language-server protocol (`pyright-langserver`, `ty server`).
 - `TypeScriptAdapter` shells to a Node.js helper that drives the TS Compiler API in batch.
 - `RustAnalyzerAdapter` is LSP-based.
 - `create_type_oracle(engine="auto")` autodetects via config files (`pyrightconfig.json`, `ty.toml`, `pyrefly.toml`, `pyproject.toml [tool.X]`) and PATH.
@@ -383,8 +385,11 @@ paths = ["target"]         # For Rust
 Tests run in a virtual environment managed by the Makefile.
 
 ```bash
-# Run all tests
+# Run the main suite
 make test
+
+# Run the optional MCP suite in its own environment
+make test-mcp
 
 # Run specific test file
 make test TESTS=tests/test_emend/test_refs.py

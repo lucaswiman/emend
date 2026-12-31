@@ -25,7 +25,7 @@ def _finish_transform(
         if not _rust.validate_syntax(updated, selector.extension, fragment=False):
             raise ValueError(f"The edit would leave {selector.file_path} unparseable; nothing written")
     if apply:
-        write_source(selector.file_path, updated, extension=selector.extension, validated=validated)
+        write_source(selector.file_path, updated, extension=selector.extension, validated=validated, original=original)
     return _generate_diff(selector.file_path, original, updated)
 
 

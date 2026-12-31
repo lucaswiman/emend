@@ -16,7 +16,16 @@ Two mapping kinds are supported:
    local directory so selectors can jump across repositories.
 
 Mappings are stored in emend's project metadata and are also exposed through the
-MCP server's ``mappings`` tool.
+MCP server's ``mappings`` tool in the expert and full profiles.
+Module reads return the mapping and resolve local paths. To check out a
+remote repository, use ``emend map resolve``. Identifier reads honor
+``source_project``, ``target_project``, ``relationship`` and ``limit`` even
+when the query matches an identifier exactly.
+
+An MCP mapping write takes effect immediately. For ``op="delete"``, put
+all criteria in ``entry``. A ``source_identifier`` alone deletes every
+mapping for that identifier. Add ``source_project``, ``target_project``
+or ``target_identifier`` to narrow the selection.
 
 
 Identifier mappings

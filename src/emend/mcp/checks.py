@@ -3,23 +3,43 @@
 from __future__ import annotations
 
 import json
-import os
-from pathlib import Path
 from typing import Annotated
 
-from pydantic import Field
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field, StrictBool
 
-from emend.mcp.dispatch import mcp_app
+from emend.mcp.dispatch import mcp_app, source_files
 
 
-@mcp_app.tool()
+class CheckScope:
+    """Resolve input files and the project once, including for a syntax-only check."""
+
+    def __init__(self, paths, language=None):
+        from emend.checks.rules_config import DEFAULT_RULES_PATH, rules_project_root
+
+        self.language = language
+        self.files = source_files(paths, language=language)
+        self.project = rules_project_root(self.files)
+        self.rules = self.project / DEFAULT_RULES_PATH
+
+    def run(self, *, config=None, rule=None, kind=None, mode=None, fix=False):
+        from emend.checks import run_checks
+
+        return run_checks(
+            [str(f) for f in self.files], config=str(self.rules) if config is None else config,
+            rule_name=rule, kind=kind, mode=mode, fix=fix, language=self.language,
+            project_path=str(self.project), strict=True,
+        )
+
+
+@mcp_app.action(structured_output=True)
 def check(
     paths: Annotated[list[str] | None, Field(description="File or directory scope(s) to check.")] = None,
-    config: Annotated[str | None, Field(description="Rules config path. Defaults to .emend/rules.yaml with legacy fallback.")] = None,
-    rule: Annotated[str | None, Field(description="Run only one named rule.")] = None,
-    kind: Annotated[str | None, Field(description="Restrict to one rule kind: match, flow, deadcode, type.")] = None,
-    mode: Annotated[str | None, Field(description="Engine mode: 'lint' (pattern/flow/deadcode), 'policy' (structural/type/datalog/custom/sequence), or None for all.")] = None,
-    fix: Annotated[bool, Field(description="Apply auto-fixes for match rules when available.")] = False,
+    config: Annotated[str | None, Field(description="Rules config path. Defaults to .emend/rules.yaml.")] = None,
+    rule: Annotated[str | None, Field(description="One enabled rule or policy matching the selected filters.")] = None,
+    kind: Annotated[str | None, Field(description="One of match, flow, deadcode, duplicate-code, structural, type, datalog, custom, sequence.")] = None,
+    mode: Annotated[str | None, Field(description="Use lint for match or duplicate-code, policy for structural, type, datalog, custom or sequence. Both support flow and deadcode. Omit for all.")] = None,
+    fix: Annotated[StrictBool, Field(description="Apply auto-fixes for match rules when available.")] = False,
     language: Annotated[str | None, Field(description="Restrict source language; omitted searches all supported languages.")] = None,
 ) -> str:
     """Run unified project rules from ``rules.yaml``.
@@ -28,27 +48,14 @@ def check(
     pattern/flow/deadcode rules, mode='policy' for structural/type/datalog/
     custom/sequence policies, or omit mode for all rules.
     """
-    from emend.checks import run_checks
-    from emend.cli_base import resolve_file_scopes
-
-    resolved, _ = resolve_file_scopes(paths or ["."], language=language)
-    file_paths = [str(f) for f in resolved]
-    scopes = [Path(path).resolve() for path in (paths or ["."])]
-    scope_roots = [path if path.is_dir() else path.parent for path in scopes]
-    project_path = os.path.commonpath(scope_roots)
     try:
-        violations = run_checks(
-            file_paths,
-            config=config,
-            rule_name=rule,
-            kind=kind,
-            mode=mode,
-            fix=fix,
-            language=language,
-            project_path=project_path,
+        violations = CheckScope(paths, language).run(
+            config=config, rule=rule, kind=kind, mode=mode, fix=fix,
         )
     except FileNotFoundError as e:
         return json.dumps({"error": str(e)})
+    except (OSError, ValueError) as error:
+        raise ToolError(str(error)) from error
     return json.dumps([
         {
             "rule": violation.rule_name,

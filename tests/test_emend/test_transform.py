@@ -59,6 +59,18 @@ def test_complete_module_validation(extension, source, valid):
     from emend import emend_core
 
     assert emend_core.validate_syntax(source, extension, fragment=False) is valid
+    assert (emend_core.first_syntax_error(source, extension) is None) is valid
+
+
+@pytest.mark.parametrize("ext,source,location", [
+    ("py", "# heading\ndef λ():\n", (2, 9)),
+    ("ts", "let α = ;\n", (1, 7)),
+    ("rs", "fn a() { let α = 3 }\n", (1, 19)),
+])
+def test_first_syntax_error_reports_one_based_character_location(ext, source, location):
+    from emend import emend_core
+
+    assert emend_core.first_syntax_error(source, ext) == location
 
 
 @pytest.mark.parametrize("extension", ["js", "mjs", "cjs"])

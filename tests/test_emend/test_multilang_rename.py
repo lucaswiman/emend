@@ -3,7 +3,25 @@
 import pytest
 
 from emend.component_selector import ExtendedSelector
-from emend.transform import rename_symbol, warm_caches
+from emend.transform import find_callers, find_references, rename_symbol, warm_caches
+
+
+@pytest.mark.parametrize("ext,definition,consumer", [
+    ("py", "def old(): pass\n", "from pkg.source import old\ndef run(): old()\n"),
+    ("ts", "export function old() {}\n", "import {old} from './pkg/source';\nfunction run() { old(); }\n"),
+    ("rs", "pub fn old() {}\n", "use crate::pkg::source::old;\nfn run() { old(); }\n"),
+])
+def test_explicit_project_is_the_boundary_for_nested_source_without_markers(tmp_path, ext, definition, consumer):
+    (tmp_path / "pkg").mkdir()
+    target, caller = tmp_path / f"pkg/source.{ext}", tmp_path / f"consumer.{ext}"
+    target.write_text(definition)
+    caller.write_text(consumer)
+    selector = ExtendedSelector(str(target), ["old"])
+    assert str(caller) in {r.file_path for r in find_references(selector, project_path=str(tmp_path))}
+    assert str(caller) in {c.file_path for c in find_callers(selector, project_path=str(tmp_path))}
+    rename_symbol(selector, "updated", project_path=str(tmp_path), apply=True)
+    assert target.read_text() == definition.replace("old", "updated")
+    assert caller.read_text() == consumer.replace("old", "updated")
 
 
 @pytest.mark.parametrize("alias", ["alias", "stuff"])
@@ -331,3 +349,94 @@ def test_rust_rename_crate_identity_under_custom_lib_path(tmp_path, warm, target
     assert "use " + imported.replace("greet", "welcome") in caller.read_text()
     assert "welcome();" in caller.read_text()
     assert unrelated.read_text() == original
+
+
+@pytest.mark.parametrize(("extension", "source"), [
+    ("py", """class A:
+    def run(self): return 1
+    def call(self): return self.run()
+class B:
+    def run(self): return 2
+obj = A()
+obj.run()
+obj = B()
+obj.run()
+"""),
+    ("ts", """class A {
+    run() { return 1; }
+    call() { return this.run(); }
+}
+class B { run() { return 2; } }
+let obj = new A();
+obj.run();
+obj = new B();
+obj.run();
+"""),
+    ("rs", """struct A;
+impl A {
+    fn run(&self) {}
+    fn call(&self) { self.run(); }
+}
+struct B;
+impl B { fn run(&self) {} }
+fn main() {
+    let obj = A;
+    obj.run();
+    let obj = B;
+    obj.run();
+}
+"""),
+])
+def test_rename_method_tracks_explicit_local_owners_through_rebinding(tmp_path, extension, source):
+    from emend.transform import find_references
+
+    target = tmp_path / f"example.{extension}"
+    target.write_text(source)
+    selector = ExtendedSelector(file_path=str(target), symbol_path=["A", "run"])
+    refs = list(find_references(selector))
+    assert len(refs) == 3 and sum(ref.is_definition for ref in refs) == 1
+    assert rename_symbol(selector, "start", apply=True)
+    expected = source.replace("run(", "start(", 2).replace("obj.run(", "obj.start(", 1)
+    assert target.read_text() == expected
+
+
+def test_method_rename_is_not_a_property_text_replacement(tmp_path):
+    source = """class A { run() { return 1; } }
+const obj = { run: 3 };
+function test(x: A, y: any) { x.run(); y.run(); return obj.run; }
+"""
+    target = tmp_path / "app.ts"
+    target.write_text(source)
+    selector = ExtendedSelector(file_path=str(target), symbol_path=["A", "run"])
+    rename_symbol(selector, "start", apply=True)
+    assert target.read_text() == source.replace("run()", "start()", 2)
+
+
+@pytest.mark.parametrize(("extension", "source"), [
+    ("py", """class A:
+    def run(self): return 1
+    @staticmethod
+    def helper(self): return self.run()
+class B:
+    def run(self): return 2
+obj = B()
+if flag:
+    obj = A()
+obj.run()
+"""),
+    ("ts", """class A {
+    run() { return 1; }
+    foo() { function nested(this: any) { this.run(); } return nested; }
+}
+class B { run() { return 2; } }
+let obj = new B();
+if (flag) obj = new A();
+obj.run();
+"""),
+])
+def test_method_rename_does_not_guess_an_ambiguous_receiver(tmp_path, extension, source):
+    target = tmp_path / f"example.{extension}"
+    target.write_text(source)
+    selector = ExtendedSelector(str(target), ["A", "run"])
+    rename_symbol(selector, "start", apply=True)
+    assert target.read_text() == source.replace("run(", "start(", 1)

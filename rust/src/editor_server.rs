@@ -16,7 +16,7 @@ use crate::editor_search::{
 };
 use crate::fact_db::NativeFactDb;
 use crate::refactor::{
-    find_pattern_in_files_rs, rename_symbol_in_project_rs, replace_pattern_in_files_rs,
+    find_pattern_matches, rename_symbol_in_project_rs, replace_pattern_in_files_rs, MatchOutput,
 };
 use crate::rules_config::MappingsFileRs;
 use crate::store::{
@@ -28,6 +28,7 @@ use crate::symbols::collect_symbols_from_source;
 pub struct NativeEditorEngine {
     pub project_root: PathBuf,
     parse_db_path: PathBuf,
+    symbols_dirty: bool,
     facts_db: Option<NativeFactDb>,
     cached_files: Vec<String>,
 }
@@ -41,14 +42,20 @@ impl NativeEditorEngine {
         Self {
             project_root: root,
             parse_db_path,
+            symbols_dirty: false,
             facts_db: None,
             cached_files,
         }
     }
 
-    fn ensure_parse_db(&self) -> Result<(), String> {
-        if !self.parse_db_path.exists() {
+    pub(crate) fn invalidate_symbols(&mut self) {
+        self.symbols_dirty = true;
+    }
+
+    fn ensure_parse_db(&mut self) -> Result<(), String> {
+        if self.symbols_dirty || !self.parse_db_path.exists() {
             index_symbols_to_parse_db(&self.project_root, &[])?;
+            self.symbols_dirty = false;
         }
         Ok(())
     }
@@ -64,6 +71,7 @@ impl NativeEditorEngine {
     pub fn reindex(&mut self) -> Result<Value, String> {
         self.cached_files = collect_source_files_rs(&self.project_root);
         let stats = index_symbols_to_parse_db(&self.project_root, &[])?;
+        self.symbols_dirty = false;
         let facts_path = cache_dir_for(&self.project_root).join("facts.db");
         let (db, fact_files) = NativeFactDb::build_from_project(
             facts_path.to_str(),
@@ -120,11 +128,17 @@ impl NativeEditorEngine {
             "pattern" => {
                 let (norm, _hints) = normalize_partial_pattern_rs(trimmed);
                 let pat = norm.as_deref().unwrap_or(trimmed);
-                let files: Vec<String> = match file_scope {
-                    Some(fp) => vec![fp.to_string()],
-                    None => self.cached_files.clone(),
+                let files = match file_scope {
+                    Some(fp) => {
+                        let file = self.project_root.join(fp);
+                        if !file.is_file() {
+                            return Err(format!("expected a single source file: {}", file.display()));
+                        }
+                        crate::store::collect_pattern_files(&file)?
+                    }
+                    None => crate::store::collect_pattern_files(&self.project_root)?,
                 };
-                let matches = find_pattern_in_files_rs(pat, &files, None, None)?;
+                let matches = find_pattern_matches(pat, &files, None, None, MatchOutput::Checked)?;
                 let items: Vec<Value> = matches
                     .into_iter()
                     .take(limit)
@@ -447,6 +461,9 @@ impl NativeEditorEngine {
                     not_within,
                     apply,
                 )?;
+                if apply && !diffs.is_empty() {
+                    self.invalidate_symbols();
+                }
                 Ok(json!({ "applied": apply, "files": diffs }))
             }
             "rename_preview" | "rename_apply" => {
@@ -484,6 +501,9 @@ impl NativeEditorEngine {
                     new_name,
                     apply,
                 )?;
+                if apply && !diffs.is_empty() {
+                    self.invalidate_symbols();
+                }
                 Ok(json!({ "applied": apply, "files": diffs }))
             }
             "mapping_lookup" => {

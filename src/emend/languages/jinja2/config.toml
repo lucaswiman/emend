@@ -119,6 +119,9 @@ names = [
 # Pattern matching
 # ---------------------------------------------------------------------------
 [pattern_matching]
+concrete_syntax = true
+fragment_contexts = [["{{ ", " }}"]]
+atomic_nodes = ["comment"]
 function_def = "statement"
 class_def = ""
 decorated_def = ""

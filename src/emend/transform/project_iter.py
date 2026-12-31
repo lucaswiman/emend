@@ -6,12 +6,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 import hashlib
 import logging
-import re
 import time
 
 from emend import emend_core as _rust
-from emend.errors import BUG_EXCEPTIONS
-from emend.edit_session import current_edit_session, read_source, write_source
+from emend.edit_session import current_edit_session, read_pattern_sources, read_source, write_source
 
 if TYPE_CHECKING:
     from ..type_oracle import TypeOracle
@@ -19,28 +17,28 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_METAVAR_RE = re.compile(r'\$(?:\.\.\.)?[A-Z_][A-Z_0-9]*')
 
+def required_pattern_names(node: dict | None) -> list[str]:
+    """Only exact callee and attribute names are safe textual prefilters.
 
-def extract_pattern_literals(pattern_str: str) -> list[str]:
-    """Extract literal identifier tokens from a pattern string for pre-filtering.
-
-    For a pattern like "$X.objects.filter($...ARGS)", returns ["objects", "filter"].
-    ``find_pattern_in_project`` passes these to Rust ``read_and_filter_files``
-    to quickly eliminate files that cannot possibly match the pattern.
+    Literal spellings can differ after parsing. A capture constraint like
+    $X:int describes the node, and need never appear in the source.
     """
-    # Remove metavariables
-    cleaned = _METAVAR_RE.sub('', pattern_str)
-    # Extract identifier-like tokens (Python identifiers)
-    tokens = re.findall(r'[a-zA-Z_][a-zA-Z_0-9]*', cleaned)
-    # Filter out Python keywords and very short tokens that would match too broadly
-    _PY_KEYWORDS = {'if', 'else', 'elif', 'for', 'while', 'try', 'except',
-                    'finally', 'with', 'as', 'import', 'from', 'class', 'def',
-                    'return', 'yield', 'raise', 'pass', 'break', 'continue',
-                    'and', 'or', 'not', 'in', 'is', 'True', 'False', 'None',
-                    'lambda', 'global', 'nonlocal', 'del', 'assert', 'async',
-                    'await'}
-    return [t for t in tokens if t not in _PY_KEYWORDS and len(t) > 1]
+    if not node:
+        return []
+    kind = node["type"]
+    if kind == "call":
+        return required_pattern_names(node["func"])
+    if kind == "attr" and isinstance(node["attr"], str):
+        return [*required_pattern_names(node["value"]), node["attr"]]
+    if kind == "name" and isinstance(node["value"], str):
+        return [node["value"]]
+    return []
+
+
+def extract_pattern_literals(pattern_str: str, language: str = "python", *, extension=None) -> list[str]:
+    from emend.pattern import compile_pattern_to_rust_ir
+    return required_pattern_names(compile_pattern_to_rust_ir(pattern_str, language, extension=extension))
 
 
 @dataclass
@@ -62,183 +60,70 @@ def find_pattern_in_project(
     type_oracle: TypeOracle | None = None,
     limit: int | None = None,
     language: str | None = "python",
+    strict_files: bool = False,
 ) -> list[ProjectPatternMatch]:
-    """Search for a pattern across multiple files.
-
-    Three-stage pipeline, each stage reducing the file set:
-
-    1. **Rust string-contains filter** — ``read_and_filter_files``
-       drops files whose text doesn't contain every required literal.
-    2. **Rust tree-sitter batch** — if the pattern compiles to Rust IR
-       and no advanced constraints are active, match all files at once
-       in Rust.
-    3. **Pattern matching fallback** — parse and match remaining files
-       in parallel via ``ThreadPoolExecutor``.
-
-    Returns a list of ``ProjectPatternMatch`` (file_path + match).
-    ``language=None`` detects each file's language, retaining same-dialect batching.
-    """
-    from .patterns import find_pattern, PatternMatch
+    """Compile once per dialect, then batch the candidate files in Rust."""
+    from concurrent.futures import ThreadPoolExecutor
+    from emend.language_registry import detect_language, grammar_extension
     from emend.pattern import parse_pattern
+    from .patterns import compile_matcher, find_pattern, PatternMatch
+
     parse_pattern(pattern_str).oracle_constraints(type_oracle)
-    # Validate constraints eagerly so callers see errors immediately.
     if inside and not_inside:
         raise ValueError("Cannot specify both 'inside' and 'not_inside' parameters")
 
-    is_single_file = len(file_paths) == 1
+    groups: dict[tuple[str, str], list[str]] = {}
+    for path in file_paths:
+        lang = language or detect_language(path) or "python"
+        groups.setdefault((lang, grammar_extension(path, lang)), []).append(path)
 
-    literals = extract_pattern_literals(pattern_str)
-
-    # --- Stage 1: Rust string-contains filter ---
-    if literals and len(file_paths) > 1:
-        try:
-            file_contents: list[tuple[str, str]] = _rust.read_and_filter_files(
-                file_paths, literals,
-            )
-        except Exception:
-            logger.debug(
-                "Rust read_and_filter_files failed, using Python fallback",
-                exc_info=True,
-            )
-            file_contents = _read_and_filter_py(file_paths, literals)
-    else:
-        file_contents = []
-        for fp in file_paths:
-            try:
-                file_contents.append((fp, Path(fp).read_text()))
-            except OSError:
-                # For single-file requests, propagate not-found so callers
-                # can report a meaningful error.
-                if is_single_file:
-                    raise FileNotFoundError(f"File not found: {fp}")
-                pass
-
-    logger.debug(
-        "string-contains filter: %d files surviving", len(file_contents),
-    )
-
-    if not file_contents:
-        return []
-
-    # --- Stage 2: Rust batch fast-path ---
-    has_constraints = (
-        scope is not None
-        or imported_from is not None
-        or scope_local
-        or type_oracle is not None
-    )
-    dialects = {Path(fp).suffix.lstrip('.') for fp, _ in file_contents}
-    if not has_constraints and len(dialects) == 1:
-        from emend.language_registry import detect_language, grammar_extension
-        matcher_language = language or detect_language(file_contents[0][0]) or "python"
-        extension = grammar_extension(file_contents[0][0], matcher_language)
-        from emend.pattern import (
-            compile_pattern_to_rust_ir,
-            compile_constraint_to_rust_ir,
-        )
-
-        pattern_ir = compile_pattern_to_rust_ir(pattern_str, language=matcher_language, extension=extension)
-        if pattern_ir is not None:
-            inside_ir = (
-                compile_constraint_to_rust_ir(inside, language=matcher_language, extension=extension) if inside else None
-            )
-            not_inside_ir = (
-                compile_constraint_to_rust_ir(not_inside, language=matcher_language, extension=extension)
-                if not_inside
-                else None
-            )
-            if (inside is None or inside_ir is not None) and (
-                not_inside is None or not_inside_ir is not None
-            ):
-                raw = None
-                try:
-                    raw = _rust.find_pattern_in_files(
-                        list(file_contents), pattern_ir,
-                        inside_ir, not_inside_ir,
-                        extension=extension,
-                    )
-                except Exception:
-                    logger.debug("Rust batch path failed, falling back", exc_info=True)
-                if raw is not None:
-                    results = [
-                        ProjectPatternMatch(
-                            file_path=fp,
-                            match=PatternMatch(
-                                node_text=text,
-                                captures={
-                                    k: v for k, v in captures.items()
-                                    if k != "_"
-                                },
-                                line=line, end_line=end_line,
-                                col=col, end_col=end_col,
-                                matched_text=text,
-                            ),
-                        )
-                        for fp, line, col, end_line, end_col, text, captures in raw
-                    ]
-                    if limit is not None:
-                        results = results[:limit]
-                    return results
-
-    # --- Stage 3: Pattern matching fallback (parallel) ---
-    results: list[ProjectPatternMatch] = []
-
-    if is_single_file:
-        # Single file: call directly so errors propagate to caller.
-        fp, content = file_contents[0]
+    def constrained(item):
+        fp, content = item
         matches = find_pattern(
-            pattern_str, fp,
-            scope=scope, inside=inside, not_inside=not_inside,
-            imported_from=imported_from, scope_local=scope_local,
-            source_override=content, type_oracle=type_oracle,
-            language=language,
+            pattern_str, fp, scope=scope, inside=inside, not_inside=not_inside,
+            imported_from=imported_from, scope_local=scope_local, source_override=content,
+            type_oracle=type_oracle, language=language,
         )
-        results = [ProjectPatternMatch(file_path=fp, match=m) for m in matches]
-        if limit is not None:
-            results = results[:limit]
-    else:
-        from concurrent.futures import ThreadPoolExecutor
+        return [ProjectPatternMatch(fp, m) for m in matches]
 
-        def _find_one(args: tuple[str, str]) -> list[ProjectPatternMatch]:
-            fp, content = args
-            try:
-                matches = find_pattern(
-                    pattern_str, fp,
-                    scope=scope, inside=inside, not_inside=not_inside,
-                    imported_from=imported_from, scope_local=scope_local,
-                    source_override=content, type_oracle=type_oracle,
-                    language=language,
-                )
-                return [ProjectPatternMatch(file_path=fp, match=m) for m in matches]
-            except BUG_EXCEPTIONS:
-                raise
-            except Exception:
-                logger.debug("find_pattern failed for %s, skipping", fp, exc_info=True)
-                return []
-
-        with ThreadPoolExecutor() as executor:
-            for batch in executor.map(_find_one, file_contents):
-                results.extend(batch)
-                if limit is not None and len(results) >= limit:
-                    results = results[:limit]
-                    break
-
-    return results
-
-
-def _read_and_filter_py(
-    file_paths: list[str], literals: list[str],
-) -> list[tuple[str, str]]:
-    """Pure-Python fallback for Rust ``read_and_filter_files``."""
-    results: list[tuple[str, str]] = []
-    for fp in file_paths:
+    results = []
+    errors = []
+    for (lang, extension), paths in groups.items():
         try:
-            content = Path(fp).read_text()
-        except (OSError, UnicodeDecodeError):
+            pattern, positive, negative = compile_matcher(pattern_str, lang, extension, inside, not_inside)
+        except ValueError as error:
+            # In a mixed project a pattern may be legal in only one language.
+            errors.append(error)
             continue
-        if all(lit in content for lit in literals):
-            results.append((fp, content))
-    return results
+        if len(paths) == 1 or current_edit_session() is not None:
+            contents = [(p, read_source(p)) for p in paths]
+        else:
+            contents = read_pattern_sources(paths, required_pattern_names(pattern), strict=strict_files)
+        if not contents:
+            continue
+        if scope is not None or imported_from is not None or scope_local or type_oracle is not None:
+            if len(contents) == 1:
+                results.extend(constrained(contents[0]))
+            else:
+                with ThreadPoolExecutor() as pool:
+                    for batch in pool.map(constrained, contents):
+                        results.extend(batch)
+            continue
+
+        matches = _rust.find_pattern_in_files(contents, pattern, positive, negative, extension=extension)
+        for fp, line, col, end_line, end_col, text, captures in matches:
+            captures.pop("_", None)
+            results.append(ProjectPatternMatch(fp, PatternMatch(
+                node_text=text, captures=captures, line=line, col=col,
+                end_line=end_line, end_col=end_col, matched_text=text,
+            )))
+
+    if errors and len(errors) == len(groups):
+        raise errors[0]
+    if len(groups) > 1:
+        order = {fp: i for i, fp in enumerate(file_paths)}
+        results.sort(key=lambda r: order[r.file_path])
+    return results[:limit]
 
 
 # Helper functions for cross-project operations
@@ -301,7 +186,7 @@ def _files_importing_module(project_root: str, module_dotted: str, language: str
     from .index import query_import_graph
     # The legacy graph stores dotted module names, which are lossy for TS/Rust.
     # Their native scan below retains exact identities; QN caching stays enabled.
-    cached = query_import_graph(project_root, module_dotted) if language == "python" else None
+    cached = query_import_graph(project_root, module_dotted, require_sources=language) if language == "python" else None
     if cached is not None:
         return set(cached)
 
@@ -315,6 +200,8 @@ def _files_importing_module(project_root: str, module_dotted: str, language: str
             str(root_module) if root_module else None,
         )
         return set(matching)
+    except OSError:
+        raise
     except Exception:
         logger.debug("Rust files_importing_module failed", exc_info=True)
         return None
@@ -347,18 +234,12 @@ def visit_project_ts(
                         if f in candidate_files
                         or (target_file and str(Path(f).resolve()) == target_file)]
 
-    # Structural pre-filter: use tree-sitter to find files containing
-    # an actual identifier matching name_hint (not just substring matches
-    # in strings/comments).
-    if name_hint and session is None:
-        _name_matches = _rust.find_name_in_files(source_files, name_hint)
-        source_files = list({m.file for m in _name_matches})
-        if target_file and target_file not in source_files:
-            source_files.append(target_file)
-
-    # Read and filter files
+    # A use may be a field, a type, or a module path rather than an identifier.
+    # Filter on bytes once, then let the resolver decide which tokens bind.
+    if target_file and target_file not in source_files:
+        source_files.append(target_file)
     file_contents = ([(path, read_source(path)) for path in source_files] if session
-                     else _rust.read_and_filter_files(source_files, [name_hint] if name_hint else []))
+                     else _rust.read_and_filter_files(source_files, [name_hint] if name_hint else [], strict=True))
     if session and name_hint:
         file_contents = [(path, content) for path, content in file_contents if name_hint in content]
 
@@ -395,9 +276,8 @@ def visit_project_ts(
                 str(root_module) if root_module else None,
             )
             resolver.index_file(py_file, content)
-        except Exception:
-            logger.debug("scope resolver failed for %s, skipping", py_file, exc_info=True)
-            continue
+        except (ValueError, RuntimeError) as error:
+            raise ValueError(f"Cannot resolve symbols in {py_file}: {error}") from error
         yield py_file, content, resolver
 
     logger.info("visit_project_ts: finished in %.3fs", time.monotonic() - t_start)

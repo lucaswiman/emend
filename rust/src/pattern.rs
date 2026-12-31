@@ -2,6 +2,7 @@
 
 use crate::scope::{config_for_ext, LanguageConfig};
 use crate::Match;
+use std::borrow::Cow;
 use tree_sitter::{Node, Parser, Tree};
 
 /// JSX-bearing files use the TSX grammar within the TypeScript config.
@@ -33,12 +34,26 @@ fn parser_for_config(ext: &str, config: &LanguageConfig) -> Result<Parser, Strin
     Ok(parser)
 }
 
+/// Tree-sitter counts LF as a line break. A lone CR must also end a line
+/// comment, even in a file with mixed endings. Keep CRLF intact so that
+/// every node still addresses the original bytes used for edits and hashes.
+pub(crate) fn parser_source(source: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(source);
+    for i in memchr::memchr_iter(b'\r', source.as_bytes()) {
+        if source.as_bytes().get(i + 1) != Some(&b'\n') {
+            text.to_mut().replace_range(i..i + 1, "\n");
+        }
+    }
+    text
+}
+
 pub(crate) fn parse_for_config(
     source: &str,
     ext: &str,
     config: &LanguageConfig,
 ) -> Result<Option<Tree>, String> {
     let mut parser = parser_for_config(ext, config)?;
+    let source = parser_source(source);
     let bytes = source.as_bytes();
     let Some(tree) = parser.parse(bytes, None) else {
         return Ok(None);
@@ -58,11 +73,40 @@ pub(crate) fn parse_python(source: &str) -> Option<Tree> {
 pub(crate) fn parse_raw(source: &str, ext: &str) -> Option<Tree> {
     parser_for_config(ext, config_for_ext(ext))
         .expect("bundled grammar must be compiled in")
-        .parse(source.as_bytes(), None)
+        .parse(parser_source(source).as_bytes(), None)
 }
 
 pub(crate) fn parse_by_extension(source: &str, ext: &str) -> Option<Tree> {
     parse_for_config(source, ext, config_for_ext(ext)).expect("bundled grammar must be compiled in")
+}
+
+/// A wrapper only supplies the missing parse context. Never compile a parent
+/// that includes the wrapper or just the first part of the supplied snippet.
+pub(crate) fn compile_fragment<T>(
+    source: &str,
+    ext: &str,
+    config: &LanguageConfig,
+    compile: impl Fn(Node, &[u8]) -> T,
+) -> Option<T> {
+    let fragment = source.trim();
+    if fragment.is_empty() {
+        return None;
+    }
+    for (prefix, suffix) in &config.pattern_matching.fragment_contexts {
+        let text = format!("{prefix}{fragment}{suffix}");
+        let tree = parse_raw(&text, ext)?;
+        let root = tree.root_node();
+        if root.has_error() {
+            continue;
+        }
+        let range = prefix.len()..prefix.len() + fragment.len();
+        if let Some(node) = root.named_descendant_for_byte_range(range.start, range.end) {
+            if node.byte_range() == range && !node.is_extra() {
+                return Some(compile(node, text.as_bytes()));
+            }
+        }
+    }
+    None
 }
 
 /// Compile a single command or a term in a grammar-provided command context.
@@ -102,9 +146,14 @@ pub(crate) fn contextual_pattern<T>(
     None
 }
 
-/// Find all `identifier` nodes in the tree that match `target_name`.
+/// Find configured identifier nodes that match `target_name`.
 pub fn find_identifiers(source: &str, target_name: &str, file_path: &str) -> Vec<Match> {
-    let tree = match parse_python(source) {
+    let ext = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let syntax = &config_for_ext(ext).pattern_matching;
+    let tree = match parse_by_extension(source, ext) {
         Some(t) => t,
         None => return Vec::new(),
     };
@@ -113,7 +162,7 @@ pub fn find_identifiers(source: &str, target_name: &str, file_path: &str) -> Vec
     let source_bytes = source.as_bytes();
 
     walk_tree(tree.root_node(), &mut |node| {
-        if node.kind() == "identifier" {
+        if node.kind() == syntax.identifier || syntax.extra_identifiers.iter().any(|s| s == node.kind()) {
             let text = &source_bytes[node.start_byte()..node.end_byte()];
             if text == target_name.as_bytes() {
                 matches.push(Match {

@@ -164,6 +164,22 @@ def _filter_matches_by_type_oracle(
     )]
 
 
+def compile_matcher(pattern: str, language: str, extension: str, inside, not_inside):
+    """Use one dialect for the pattern, its constraints and the source."""
+    def constraint(value):
+        if not value:
+            return None
+        compiled = compile_constraint_to_rust_ir(value, language=language, extension=extension)
+        if compiled is None:
+            raise ValueError(f"Unknown inside/not_inside constraint: {value!r}")
+        return compiled
+
+    compiled = compile_pattern_to_rust_ir(pattern, language=language, extension=extension)
+    if compiled is None:
+        raise ValueError(f"Pattern {pattern!r} could not be compiled for {language}. Use one expression or statement.")
+    return compiled, constraint(inside), constraint(not_inside)
+
+
 def find_pattern(
     pattern_str: str,
     file_path: str,
@@ -230,18 +246,7 @@ def find_pattern(
     from emend.language_registry import grammar_extension
     ext = grammar_extension(file_path, language)
 
-    # Compile pattern, constraints and source with the same grammar dialect.
-    rust_ir = compile_pattern_to_rust_ir(pattern_str, language=language, extension=ext)
-    if rust_ir is None:
-        raise ValueError(f"Pattern '{pattern_str}' could not be compiled to Rust IR")
-
-    inside_ir = compile_constraint_to_rust_ir(inside, language=language, extension=ext) if inside else None
-    not_inside_ir = compile_constraint_to_rust_ir(not_inside, language=language, extension=ext) if not_inside else None
-    
-    if inside and inside_ir is None:
-        raise ValueError(f"Unknown inside/not_inside constraint: '{inside}'")
-    if not_inside and not_inside_ir is None:
-        raise ValueError(f"Unknown inside/not_inside constraint: '{not_inside}'")
+    rust_ir, inside_ir, not_inside_ir = compile_matcher(pattern_str, language, ext, inside, not_inside)
 
     # Find matches using Rust engine
     raw_matches = _rust.find_pattern_spans_in_files(
@@ -370,9 +375,10 @@ def _remove_symbols_from_source(file_path: str, source: str, symbols: list[Neste
     return b''.join([*kept, data[cursor:]]).decode()
 
 
-def get_symbol_source(selector: ExtendedSelector, dedent: bool = False) -> str:
+def get_symbol_source(selector: ExtendedSelector, dedent: bool = False, *, source: str | None = None) -> str:
     """Read a dedented symbol, or a line range with optional dedentation."""
-    source = read_source(selector.file_path)
+    if source is None:
+        source = read_source(selector.file_path)
     if selector.line_start is None:
         return _symbol_source(source.encode(), _named_symbol(source, selector), selector)
 
@@ -765,9 +771,22 @@ def _is_valid_replacement(code: str, language: str = "python", extension: str | 
         return True
 
 
+def unused_captures(pattern: str, replacement: str) -> list[str]:
+    """Named captures omitted by a nonempty replacement, in pattern order."""
+    if not replacement:
+        return []
+    used = {m.group("content") or m.group("name") for m in _TEMPLATE_REF_RE.finditer(replacement)}
+    return list(dict.fromkeys(
+        ("$..." if mv.ellipsis else "$") + mv.name
+        for mv in parse_pattern(pattern).metavars if mv.name != "_" and mv.name not in used
+    ))
+
+
 def _substitute_metavars(
     replacement_str: str,
     captures: dict[str, str],
+    *,
+    strict: bool = False,
 ) -> str | None:
     """Substitute metavars in replacement string with captured code.
 
@@ -781,6 +800,8 @@ def _substitute_metavars(
         name = ref.group("content") or ref.group("name")
         captured = captures.get(name)
         if captured is None:
+            if strict and (ref.group("content") or ref.group("ellipsis") or name.isupper() or name == "_"):
+                raise ValueError(f"Unbound replacement {ref.group(0)}. Use a capture from the pattern.")
             # Unknown regular references are intentionally left untouched.
             # A missing content reference remains invalid, as before.
             if ref.group("content"):
@@ -859,6 +880,8 @@ def replace_pattern(
     where: str | None = None,
     type_oracle: TypeOracle | None = None,
     language: str | None = None,
+    *,
+    strict: bool = False,
 ) -> tuple[str, int]:
     """Replace pattern matches with replacement template.
 
@@ -874,6 +897,7 @@ def replace_pattern(
         not_inside: Optional constraint - only replace outside this structure.
                     Supports same syntax as inside.
         where: Optional constraint - alias for inside with pattern support.
+        strict: Fail the entire edit for unbound captures or invalid expansions.
         type_oracle: Optional TypeOracle instance for :type[X] and :returns[X]
                      constraints.  When present, matching is delegated to
                      ``find_pattern`` so that the oracle post-filter is applied
@@ -911,8 +935,39 @@ def replace_pattern(
         source_override=source_code,
     )
 
-    if not matches:
+    new_code, replacement_count = rewrite_matches(
+        file, source_code, matches, replacement_str, language=language, strict=strict,
+    )
+    if not replacement_count:
         return "", 0
+
+    # Generate diff
+    from .components import _generate_diff
+    diff = _generate_diff(file_path, source_code, new_code)
+
+    # Apply changes if requested
+    if apply:
+        from emend.language_registry import get_extensions
+        extensions = get_extensions(language)
+        extension = file.suffix.lstrip(".")
+        write_source(file, new_code, original=source_code, validated=True,
+                     extension=extension if extension in extensions else extensions[0])
+
+    return diff, replacement_count
+
+
+def rewrite_matches(
+    file: Path,
+    source_code: str,
+    matches: list[PatternMatch],
+    replacement_str: str,
+    *,
+    language: str,
+    strict: bool,
+) -> tuple[str, int]:
+    """Rewrite preselected matches against the exact source used to find them."""
+    if not matches:
+        return source_code, 0
 
     # Build a newline offset table for the source, in BYTES.  ``PyFileTransform``
     # replaces on byte ranges and match columns from the Rust matcher are byte
@@ -936,7 +991,7 @@ def replace_pattern(
 
         # Convert line/col to byte offsets
         start_offset = line_starts[match.line - 1] + match.col
-        
+
         if match.matched_text is not None:
             # If we have the exact matched text from Rust (potentially adjusted range),
             # use its byte length to determine the end offset.
@@ -959,44 +1014,34 @@ def replace_pattern(
         line = source_bytes[line_starts[match.line - 1]:start_offset].decode()
         indent = line[:len(line) - len(line.lstrip())]
         template = _indent_template(replacement_str, indent, language, file.suffix.lstrip("."))
-        replacement_code = _substitute_metavars(template, match.captures)
+        replacement_code = _substitute_metavars(template, match.captures, strict=strict)
         if replacement_code is None:
+            if strict:
+                raise ValueError(f"Cannot extract string content at {file}:{match.line}.")
             continue
 
         # Verify replacement parses as valid syntax
         if not _is_valid_replacement(replacement_code, language=language, extension=file.suffix.lstrip(".")):
+            if strict:
+                raise ValueError(f"Invalid replacement syntax at {file}:{match.line}.")
             continue
 
         # Apply replacement to the transform
-        transform.replace_range(start_offset, end_offset, replacement_code)
+        transform.replace_match(start_offset, end_offset, replacement_code, file.suffix.lstrip("."))
         accepted_ranges.append((start_offset, end_offset))
         replacement_count += 1
 
     if replacement_count == 0:
-        return "", 0
+        return source_code, 0
 
     # Apply all edits
     new_code = transform.apply()
     if new_code is None:
-        # This should not happen due to the is_contained filter above
-        logger.error("Overlapping edits detected in replace_pattern")
-        return "", 0
+        raise ValueError(f"Overlapping replacements in {file}")
 
     if not _is_valid_replacement(new_code, language=language, extension=file.suffix.lstrip("."), fragment=False):
         raise ValueError("Replacement produces invalid syntax in the enclosing file")
-
-    # Generate diff
-    from .components import _generate_diff
-    diff = _generate_diff(file_path, source_code, new_code)
-
-    # Apply changes if requested
-    if apply:
-        from emend.language_registry import get_extensions
-        extensions = get_extensions(language)
-        extension = file.suffix.lstrip(".")
-        write_source(file, new_code, extension=extension if extension in extensions else extensions[0])
-
-    return diff, replacement_count
+    return new_code, replacement_count
 
 
 

@@ -431,7 +431,7 @@ parsed ``TypeDescriptor`` tree.
 Backends
 ~~~~~~~~
 
-Three backends are provided:
+Python has three backends.
 
 - **PyreflyAdapter** — shells out to ``pyrefly check --debug-info`` and parses the
   JSON binding dump.  This is the most comprehensive source of type information
@@ -443,10 +443,14 @@ Three backends are provided:
   Type strings are extracted from the hover markdown and parsed into ``TypeDescriptor``
   trees.  The LSP process is started once and reused across calls.
 
-- **TyAdapter** — same approach as PyrightAdapter but using ``ty lsp``.
+- **TyAdapter** — same approach as PyrightAdapter but using ``ty server``.
 
-All three cache results keyed on the MD5 of the file's content (``_FileTypeCache``,
-bounded at 256 entries with FIFO eviction) so unchanged files are not re-analyzed.
+TypeScript uses the compiler API via Node. Rust uses ``rust-analyzer`` via LSP.
+During crate loading the server can return an empty hover. The client retries
+after the server signals readiness.
+
+Cache keys account for the source snapshot, project settings and analyzer
+identity. Failed queries remain eligible for a fresh attempt.
 
 Type string parsing
 ~~~~~~~~~~~~~~~~~~~
@@ -482,18 +486,14 @@ Lint engine
 
 ``lint.py`` loads rules from ``.emend/rules.yaml`` (or the file given with
 ``--config``).  Each rule specifies a ``match`` pattern, a
-``message``, an optional ``not-within`` constraint, and an optional ``fix``
+``message``, an optional ``within`` or ``not-within`` constraint, and an optional ``fix``
 pattern for ``--fix`` mode.
 
-The lint engine applies a two-tier scan:
-
-1. **Batch Rust path** — rules whose ``match`` pattern compiles to Rust IR are
-   batched into a single ``find_multi_patterns_in_files`` call.  This handles
-   the common case of simple pattern rules (function calls, attribute accesses)
-   with no structural scope constraint.
-2. **Single-file Rust path** — rules with complex patterns or ``not-within``
-   constraints are evaluated per-file using ``find_pattern()`` with the Rust
-   structural matcher.
+The lint engine groups candidate files by grammar, with separate groups
+for dialects such as TypeScript and TSX. It compiles each applicable rule
+and its scope for that grammar, then calls ``find_multi_patterns_in_files``
+to parse each file once. Fixes run in rule order, so the matcher checks
+the current file contents and suppressions again after each edit.
 
 ``# noqa`` suppression is implemented by tokenizing the source for ``# noqa``
 comments, then mapping each comment to its enclosing statement range.  A
@@ -512,9 +512,9 @@ take full advantage:
   (``AnalysisStore``, used by indexing and by ``refs`` when files are stale)
   fan files out over a ``ThreadPoolExecutor``; on free-threaded Python those
   workers run the Rust extension in parallel.
-- ``rename`` does not use a Python thread pool.  Its file pre-filters
-  (``find_name_in_files``, ``read_and_filter_files``) are parallelised inside
-  the Rust extension with rayon.
+- ``rename`` uses the Rust extension's parallel ``read_and_filter_files``
+  to select candidates by text. The scope resolver identifies the exact
+  names to edit in each candidate.
 
 To enable free-threaded speedups, install emend with a free-threaded Python:
 

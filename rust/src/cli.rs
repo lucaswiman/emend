@@ -21,7 +21,7 @@ use crate::refactor::{
     write_file_atomic_rs, SelectorEdit,
 };
 use crate::rules_config::{
-    load_rules_doc_rs, path_matches_glob_rs, FlowRuleRs, IdentifierMappingRs, MappingsFileRs,
+    load_rules_doc_rs, rule_files, FlowRuleRs, IdentifierMappingRs, MappingsFileRs,
     ModuleMappingRs,
 };
 use crate::store::{
@@ -734,8 +734,10 @@ fn run_find(args: FindArgs) -> Result<i32, String> {
     output_in("pattern", &["location", "code", "json", "count"])?;
     let files = pattern_files(&args.paths)?;
     let code = !is_json && matches!(output, None | Some("code"));
+    use crate::refactor::MatchOutput;
     let matches = crate::refactor::find_pattern_matches(
-        q, &files, args.within.as_deref(), args.not_within.as_deref(), code,
+        q, &files, args.within.as_deref(), args.not_within.as_deref(),
+        if code { MatchOutput::Lines } else { MatchOutput::Exact },
     )?;
     if is_json && !files.is_empty() && files.iter().all(|f| has_namespaces(f)) {
         let rows: Vec<_> = matches.iter().map(|m| json!({
@@ -1337,23 +1339,6 @@ fn language_of(path: &str) -> &'static str {
     crate::scope::config_for_ext(file_extension(path)).language.name.as_str()
 }
 
-/// Files a rule applies to: its `language:` and `files:` scope, minus `exclude` globs.
-fn rule_files(
-    files: &[String],
-    languages: &[String],
-    globs: &[String],
-    exclude: &[String],
-    root: &str,
-) -> Vec<String> {
-    files
-        .iter()
-        .filter(|f| languages.is_empty() || languages.iter().any(|l| l == language_of(f)))
-        .filter(|f| globs.is_empty() || globs.iter().any(|g| path_matches_glob_rs(f, g, Some(root))))
-        .filter(|f| !exclude.iter().any(|g| path_matches_glob_rs(f, g, Some(root))))
-        .cloned()
-        .collect()
-}
-
 /// Evaluate `flows-from` / `flows-to` / `not-through` rules over `files`.
 ///
 /// Every pattern must compile and the fact database must open: a rule that
@@ -1552,7 +1537,7 @@ fn run_check(mode: CheckMode, args: &CheckArgs, fix: bool) -> Result<i32, String
         // comments, whichever rule it belongs to.
         let mut to_fix: Vec<String> = Vec::new();
         for rule in doc.patterns.iter().filter(|r| wanted(&r.name) && r.replace.is_some()) {
-            let scope = rule_files(&files, &rule.languages, &rule.files, &[], &root_str);
+            let scope = rule_files(&files, &rule.languages, &rule.files, &rule.exclude_paths, &root_str);
             let hits = find_pattern_in_files_rs(
                 &rule.find,
                 &scope,
@@ -1573,7 +1558,7 @@ fn run_check(mode: CheckMode, args: &CheckArgs, fix: bool) -> Result<i32, String
     }
 
     for rule in doc.patterns.iter().filter(|r| wanted(&r.name)) {
-        let scope = rule_files(&files, &rule.languages, &rule.files, &[], &root_str);
+        let scope = rule_files(&files, &rule.languages, &rule.files, &rule.exclude_paths, &root_str);
         if fix {
             if let Some(ref template) = rule.replace {
                 replace_pattern_in_files_rs(

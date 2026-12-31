@@ -42,23 +42,31 @@ uv tool install emend
 pip install emend
 ```
 
-### MCP server
+### Install the MCP server
 
-To use emend as an [MCP](https://modelcontextprotocol.io/) server for LLM-based
-clients, install the optional `mcp` extra:
+Install the [MCP](https://modelcontextprotocol.io/) extra with
+`uv tool install 'emend[mcp]'` or use pip in your Python environment.
 
 ```bash
-pip install emend[mcp]
+pip install 'emend[mcp]'
 ```
 
-Then start the server:
+For a coding agent, use the [agent profile](#mcp-server). Run one of these
+commands in the project root.
 
 ```bash
-emend mcp                              # stdio transport (default)
-emend mcp --transport sse --port 8080  # SSE transport
+emend tool mcp --profile agent              # compact coding tools over stdio
+emend tool mcp                              # standard tools over stdio
+emend tool mcp --transport sse --port 8080  # standard tools over SSE
 ```
 
 The optional extra installs MCP SDK v2 (`mcp>=2.0`).
+
+On Linux, the experimental [Pi wrapper and RL environment](benchmarks/agent/README.md)
+can run a one-off agent with `emend-pi`, or run and replay isolated MCP
+episodes for Lean, Python, Rust and TypeScript. Offline training and replay
+work without Pi or model credentials. The [Pi comparison](benchmarks/agent/PI_STUDY.md)
+keeps Pi's built-in tools in every session and adds refactorings or Lean tools.
 
 #### Adding emend to Claude Code
 
@@ -72,11 +80,11 @@ claude mcp add --transport stdio emend -- emend mcp
 claude mcp add --transport stdio --scope project emend -- emend mcp
 ```
 
-If you installed with `uv tool install`, make sure the `emend` binary is on your
-PATH, or use the full path:
+These examples use the standard profile. To launch the agent profile through
+`uvx` without installing a persistent tool, include the MCP extra.
 
 ```bash
-claude mcp add --transport stdio emend -- uvx emend mcp
+claude mcp add --transport stdio emend -- uvx --from 'emend[mcp]' emend tool mcp --profile agent
 ```
 
 You can also add it by editing configuration JSON directly. For a **personal**
@@ -158,17 +166,32 @@ analysis tools build or refresh the facts they need on demand.
 
 ## MCP Server
 
-The MCP server now uses a smaller discriminated tool surface:
+For a coding agent, start `emend tool mcp --profile agent` in the project root.
+Append `--schema` to inspect the tools without starting a server.
 
-1. **`search`** — Code search, symbol lookup, and summary listing
-2. **`transform`** — Pattern replace plus selector-based edits, adds, removes, copies, moves, and renames
-3. **`references`** — References, callers, and callees
-4. **`analyze`** — Graph, deadcode, impact, semantic context, and flow analysis
-5. **`check`** — Unified project rules from `.emend/rules.yaml`
-6. **`mappings`** — Cross-repo identifier and module mappings
-7. **`grammar_and_cookbook`** — Syntax reference and cookbook text
+| Task | Agent tools |
+|---|---|
+| Find symbols and structural patterns | `search` |
+| Inspect uses or check rules (syntax only without a rules file) | `references`, `check` |
+| Replace structural matches across a file or directory | `rewrite` |
+| Edit a symbol component or rename a symbol | `set_component`, `rename` |
 
-See the [grammar_and_cookbook.rst](src/emend/grammar_and_cookbook.rst) reference for full command documentation.
+Project edits preview by default. Repeat a request with `apply=true` to save.
+Searching for a name returns definitions first. In their absence, it finds
+code occurrences in the given scope. Use `mode="symbol"` for declarations
+only or `mode="code"` to match code. Use the host editor for literal text.
+For example, use `search(query="old($X)", path="src")` and inspect
+`rewrite(path="src", pattern="old($X)", replacement="modern($X, 1)")`
+before applying a migration to a single-language directory.
+
+The default `core` profile and its `refactor` alias expose `search`,
+`transform`, `references`, `analyze`, `check`, `facts_query` and
+`grammar_and_cookbook`. Both `expert` and `full` add `mappings`.
+Use these profiles for [advanced analysis and transformations](src/emend/grammar_and_cookbook.rst).
+The [Pi wrapper](benchmarks/agent/README.md#one-agent-with-pi) defaults to
+`agent`. Pi keeps `read`, `bash`, `edit` and `write`. The six emend tools use
+the short names in the table. Focused modes stage a single file or a Lean
+proof. For proofs, `goals`, `lookup`, `signatures` and `prove` are also available.
 
 ## Usage
 

@@ -1,0 +1,14 @@
+{
+  "counts": {
+    "challenge/lean/standalone": 37,
+    "challenge/python/editing": 12,
+    "challenge/rust/editing": 12,
+    "challenge/typescript/editing": 12
+  },
+  "data": {
+    "challenge/theorems.jsonl": "df79027bcd157fad15cbc004e72a0445507a9eeceaeaced0d2ccd776adac3930",
+    "data/signatures/checkpoints.jsonl": "7442b17ab3d419cfe5593841c60f870cbcf8b7ac30bbe056e3869f185fb73457"
+  },
+  "tasks_sha256": "df122fa629453a205b6eb17e61ef5b01831432381b96c43b4a3c93a1b98f1402",
+  "version": 1
+}

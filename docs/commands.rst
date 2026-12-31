@@ -79,6 +79,14 @@ Unified search: auto-detects pattern matching vs symbol lookup.
 
 Canonical syntax is ``emend find [FLAGS] QUERY [FILES...]``.
 
+The ``--name`` filter needs no prebuilt index. For example,
+``emend -L lean find Mathlib/ --name isOpen_iUnion`` reads source files in
+parallel and parses only candidates containing the exact name. A glob like
+``--name 'isOpen_iUnion*'`` uses the literal prefix to narrow the same search.
+Directory searches share a symbol cache per project. If SQLite storage is
+unavailable, lookup still works with an in-memory cache. Broad patterns and
+regular expressions can require parsing many more files.
+
 Mode detection:
 
 - Query contains ``$`` metavariables -> pattern mode
@@ -177,6 +185,7 @@ Examples:
    emend edit rm api.py::deprecated_func --apply
    emend edit replace 'print($X)' 'logger.info($X)' src/ --apply
    emend edit rename models.py::User --to Account --apply
+   emend edit rename pkg/models.py --to entities --project .
    emend edit mv utils.py::helper helpers/core.py --apply
    emend edit cp workflow.py::Builder._build.helper tasks.py --dedent --apply
    emend edit batch refactor.yaml --apply
@@ -333,6 +342,10 @@ check, lint, and policy
 
 ``check`` is the canonical rules entry point.  It reads
 ``.emend/rules.yaml`` by default and can run match, flow, deadcode, and type rules.
+Each rule runs once. Type and Datalog checks can appear under ``rules``
+alongside pattern rules or in a separate ``policies`` list. The combined
+report labels pattern matches ``match``. Requesting ``--kind structural``
+selects the policy view of those patterns.
 
 .. code-block:: text
 
@@ -342,7 +355,9 @@ Useful options:
 
 - ``--config`` -- path to ``rules.yaml``
 - ``--rule`` -- run one named rule
-- ``--kind`` -- restrict to ``match``, ``flow``, ``deadcode``, or ``type``
+- ``--kind`` -- select ``match``, ``flow``, ``deadcode``,
+  ``duplicate-code``, ``structural``, ``type``, ``datalog``,
+  ``custom`` or ``sequence``
 - ``--fix`` -- apply auto-fixes for match rules
 - ``--json`` -- structured output
 
@@ -353,6 +368,14 @@ Examples:
    emend check src/
    emend check src/ --kind flow
    emend check src/ --rule no-print --fix
+
+Set ``enabled: false`` on a rule or policy to exclude it from checks
+and fixes. Omit ``replace`` for a report-only pattern. An explicit
+``replace: ""`` deletes the matching text during a fix. The check reports
+policy violations on the original files. Run it again after applying the fixes.
+If a policy cannot be evaluated, the MCP reports an error and skips the
+migration. Use ``within`` or ``not-within`` to restrict both matches and edits to a
+structural scope. See :doc:`linting` for examples.
 
 ``lint`` and ``policy`` remain available for focused workflows and compatibility
 with older configs.  They fall back to ``.emend/rules.yaml`` when possible.
@@ -373,21 +396,169 @@ Cross-repo identifier and module mappings.
 mcp
 ---
 
-Start the MCP server.
+Start the MCP server in the project root. Install the optional MCP SDK v2
+dependency with ``pip install 'emend[mcp]'``. MCP mode supports the same
+standard and free-threaded Python versions as the core CLI.
 
 .. code-block:: bash
 
-   emend mcp
-   emend mcp --transport sse --port 8080
-   emend mcp --profile core
+   emend tool mcp
+   emend tool mcp --transport sse --port 8080
+   emend tool mcp --profile agent
+   emend tool mcp --profile agent --schema
+   emend tool mcp --profile agent --tools search,references,check
 
-Profiles:
+Choose a profile
+~~~~~~~~~~~~~~~~
 
-- ``core`` -- search, transform/references/analyze/check, grammar reference
-- ``refactor`` -- alias for ``core``
-- ``expert`` -- ``refactor`` plus mappings
-- ``full`` -- canonical tools plus legacy compatibility tools
+The default ``core`` and its alias ``refactor`` offer ``search``,
+``transform``, ``references``, ``analyze``, ``check``, ``facts_query``
+and ``grammar_and_cookbook``. Both ``expert`` and ``full`` add ``mappings``.
+Use ``--tools`` to request specific tool names. The ``agent`` profile uses
+a separate set of smaller actions, with different arguments even for shared
+names. Both commands infer a compatible profile for ``--tools``. For example,
+``--tools search,rewrite`` selects agent and ``--tools search,transform`` selects
+core. If every name is shared, ``emend tool mcp`` defaults to core and
+``emend-pi`` defaults to agent. An explicit ``--profile`` limits which tools
+can be selected. Inspect ``--schema`` for the selected profile.
 
-Install the optional MCP SDK v2 dependency with ``pip install 'emend[mcp]'``.
-MCP mode supports the same standard and free-threaded Python versions as the
-core CLI.
+Each server processes tool calls one at a time, in arrival order. An edit
+and its check finish before the next call reads the file. If a call needs
+an earlier result, wait for that result before sending the next request.
+Separate servers can run in parallel.
+
+All profiles reject unrecognized arguments. Use JSON booleans for write
+flags. In the standard profile, ``transform`` also rejects filters for a
+different operation. To narrow a ``replace``, use ``where``.
+
+For a module rename, use the standard profile. For example,
+``transform(operation="rename", selector="pkg/models.py", to="entities")``
+shows the file rename and the import edits. Inspect both before repeating
+with ``apply=true``. Use a single new stem without a directory or extension.
+For a symbol, select ``pkg/models.py::User`` instead. The MCP no longer
+advertises ``no_hierarchy`` or ``unsure``, which had no effect.
+
+Module renames cover Python imports and exports, relative JavaScript and
+TypeScript imports, and Rust file modules. Review dynamic loads and macros
+separately. A Rust move across parent modules needs changes to the module
+declarations and is unsupported. For Lean, CSS, HTML, Jinja, SQL and Datalog,
+use ``edit`` or ``rewrite`` for changes inside files. When the server
+cannot find a project manifest or a Git root, it uses its working directory
+as the project boundary for sources underneath it.
+
+Omit ``check.paths`` for the whole project. Each explicit scope must
+select supported files. A named rule must be enabled and match the selected
+``mode`` and ``kind``. A pattern the checker cannot compile for a selected
+grammar is a tool error. In a mixed project, scope language-specific rules
+with ``language`` or ``files``. Check the resulting diff after ``fix=true``.
+
+Work with the agent profile
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use the host editor for file reads and literal edits. In Pi, ``edit``
+can batch several distinct replacements in the original file.
+
+* ``search(query, path=".")`` accepts a name, selector, file, directory
+  or pattern. A bare name returns definition selectors. Use a qualified
+  name such as ``Client.send`` to narrow the search across files. If no
+  declarations match a bare name, it returns structural matches as ``file:line`` locations. Use
+  ``mode="symbol"`` or ``::name`` for declarations only. Both ``old(2)``
+  and ``old($X)`` match code. Use ``mode="code"`` to search for occurrences
+  even if a definition exists or to preserve a leading ``::`` in a pattern.
+* ``references(selector)`` lists resolved uses of one symbol. Dynamic calls
+  can be missed. Lean references need current compiler indexes. References
+  and symbol renames require readable UTF-8 sources for the selected language.
+  If a source cannot be read, the error identifies the file. A rename stops
+  before writing any changes.
+* ``check(path=".", rule="")`` reports violations of project rules.
+  An empty rule selection checks all enabled rules. Pattern matches use
+  one-based lines and zero-based byte columns. Repeated findings on the
+  same line are grouped with a count. In an unconfigured
+  project it checks whole-file Tree-sitter syntax and reports the first
+  problem per file with one-based line and character column. Requesting a
+  specific rule still requires a rules file. Neither mode runs tests.
+* ``rewrite(path, pattern, replacement)`` changes every structural match
+  in a file, glob or single-language directory.
+* ``set_component(selector, value)`` takes a selector such as
+  ``src/client.py::send[body]`` and just the new component contents.
+  ``rename(selector, to)`` takes a symbol such as ``src/client.py::send``.
+  Availability of components and rename support depends on the language.
+
+Structural patterns can also match parts of a statement. For example,
+``lower($X)`` works inside a SQL query. A bare name can match a column,
+a Datalog relation, a Jinja identifier or a CSS class. Include the dot in a
+CSS selector such as ``.notice`` to target the class selector itself.
+Use a single parsed expression for a Jinja rewrite. A pattern combining
+literal HTML with an embedded expression is rejected if the grammar would
+discard the markup.
+
+To narrow a change, try the pattern with ``search(mode="code", ...)``
+first. For example, matching a Datalog fact including the final dot
+leaves declarations and calls inside rules alone. Use the same path and
+pattern for the ``rewrite`` preview.
+
+.. list-table:: Examples for the agent's ``rewrite`` action
+   :header-rows: 1
+   :widths: 36 30 34
+
+   * - Target
+     - Pattern
+     - Replacement
+   * - Python, TypeScript, JavaScript or Rust calls
+     - ``old($X)``
+     - ``modern($X, 1)``
+   * - Lean applications
+     - ``inc $X``
+     - ``step $X``
+   * - SQL calls
+     - ``lower($X)``
+     - ``upper($X)``
+   * - HTML paragraphs without attributes, including nested markup
+     - ``<p>$...X</p>``
+     - ``<strong>$...X</strong>``
+   * - CSS class selectors
+     - ``.old``
+     - ``.fresh``
+   * - Jinja identifiers outside comments
+     - ``old``
+     - ``modern``
+   * - Datalog facts
+     - ``old($X).``
+     - ``current($X).``
+
+The three emend editing actions return a preview by default. Repeat with
+``apply=true`` to save. Previews of large changes can be truncated.
+Narrow the path to inspect the full diff before saving. A multi-file
+rewrite validates all proposed edits before publishing them. Inspect
+the working tree if a write is interrupted. For a read-only checkout,
+set ``EMEND_ANALYSIS_CACHE_DIR`` to a writable directory for the analysis
+store. It separates different project roots automatically.
+
+In a trusted Linux project, ``emend-pi`` starts a fresh Pi session with a
+private analysis cache. It registers the six emend tools by their MCP names
+alongside Pi's ``read``, ``bash``, ``edit`` and ``write``. For example,
+``--tools search,check`` restricts the additions to two. For standard
+schemas, pass ``--profile core`` or a list that requires them, such as
+``--tools search,transform``. The project is read-only unless ``--apply``
+is given. With write access, Pi's native tools can change files directly.
+
+Use ``--file`` for a staged syntax-checked edit or ``--proof`` for one
+Lean proof. Both focused modes use disposable workspaces. The latter adds
+``goals``, ``lookup``, ``signatures`` and ``prove``. A successful ``prove``
+saves the proof in the staged file. A fresh verifier checks the final
+proof before publication.
+
+When a Lake dependency provides both compiled Mathlib and its source tree,
+``--proof`` mounts that tree read-only at ``/mathlib`` for Pi and emend.
+The source directory keeps its module prefix, so ``Mathlib.Topology.Basic`` is
+``/mathlib/Mathlib/Topology/Basic.lean``.
+Use ``search(query="isOpen_iUnion", path="/mathlib")`` to find a definition
+without building an index. A source match can come from a module outside
+the current imports. Use ``signatures`` to check exact names in Lean and
+``lookup`` to search by concepts. The first broader lookup builds an
+in-memory index of imported theorems for that session.
+
+For example, to migrate a call from end coordinates to lengths, rewrite
+``interval($START, $END)`` as ``span($START, ($END) - ($START))`` if the end
+is exclusive and the arguments have no side effects. Inspect the diff
+for duplicated evaluation.

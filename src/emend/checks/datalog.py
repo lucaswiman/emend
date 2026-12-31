@@ -51,6 +51,7 @@ def run_datalog_check(
             col=0,
             policy_name=policy.name,
             check_name="datalog:error",
+            evaluation_error=True,
             severity=policy.severity,
             message=f"Datalog check failed: {exc}",
         )]
@@ -59,9 +60,11 @@ def run_datalog_check(
     rows = result.get("rows", [])
 
     def coordinate(value: object) -> int:
+        if not isinstance(value, (int, float, str)):
+            return 0
         try:
             return int(value)
-        except (ValueError, TypeError):
+        except (ValueError, OverflowError):
             return 0
 
     for row in rows:

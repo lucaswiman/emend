@@ -42,19 +42,21 @@ Using pip
 MCP server
 ----------
 
-To use emend as an `MCP <https://modelcontextprotocol.io/>`_ server for LLM-based
-clients, install the optional ``mcp`` extra:
+Install the `MCP <https://modelcontextprotocol.io/>`_ extra with
+``uv tool install 'emend[mcp]'`` or use pip in your Python environment.
 
 .. code-block:: bash
 
-   pip install emend[mcp]
+   pip install 'emend[mcp]'
 
-Then start the server:
+For a coding agent, use the ``agent`` profile. Run one of these commands in
+the project root.
 
 .. code-block:: bash
 
-   emend mcp                              # stdio transport (default)
-   emend mcp --transport sse --port 8080  # SSE transport
+   emend tool mcp --profile agent              # compact coding tools over stdio
+   emend tool mcp                              # standard tools over stdio
+   emend tool mcp --transport sse --port 8080  # standard tools over SSE
 
 The optional extra installs MCP SDK v2 (``mcp>=2.0``).
 
@@ -72,12 +74,12 @@ The quickest way to connect emend to
    # Or share with your team via .mcp.json (project scope)
    claude mcp add --transport stdio --scope project emend -- emend mcp
 
-If you installed with ``uv tool install``, make sure the ``emend`` binary is on
-your PATH, or use ``uvx``:
+These examples use the standard profile. To launch the agent profile through
+``uvx`` without installing a persistent tool, include the MCP extra.
 
 .. code-block:: bash
 
-   claude mcp add --transport stdio emend -- uvx emend mcp
+   claude mcp add --transport stdio emend -- uvx --from 'emend[mcp]' emend tool mcp --profile agent
 
 You can also configure it by editing JSON directly:
 
