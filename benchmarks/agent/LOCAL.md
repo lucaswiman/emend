@@ -180,6 +180,67 @@ For live experiments the repeat rule is available as `run --stop-repeats`.
 It is opt-in. A repeated edit can change a file again, and a model can
 recover from a loop. No such stop applies to the primary results.
 
+## Development results
+
+The 17 development tasks have 11 Lean proofs with project imports and
+six programs. Each row used 51 fresh episodes. Counts and tokens below
+include every failure. The model ran in a single GPU slot on an 8 GB RTX
+4060 Ti. Weights, the build and the server log were on a RAM filesystem.
+The server offloaded all layers. We observed 5,556 MiB total device memory
+in use during generation. We needed no expert swapping.
+
+| Policy | Solves, direct / basic / emend | Tokens, direct / basic / emend | Incomplete replies |
+|---|---:|---:|---:|
+| Greedy | 0 / 2 / 0 | 94,086 / 1,224,738 / 645,185 | 19 |
+| Sampled | 0 / 1 / 1 | 91,446 / 2,483,488 / 1,799,456 | 11 |
+| Sampled with guidance | 0 / 2 / 6 | 91,446 / 1,526,270 / 624,081 | 8 |
+
+The [commands below](#gym-host) generate local archives. These tables
+publish aggregates only. The SHA-256 digests identify the exact saved
+episodes used here. Fresh sampling can produce different results.
+
+| Archive | SHA-256 |
+|---|---|
+| Greedy | `ec940140c5a20ab28849a2b8afea49490b2ad09a1e2d10e441da54d7cfcf2056` |
+| Sampled | `4d0d89d659b25fa879edc5c897562feee637834f3e9c93c353527c7b1584ad50` |
+| Guided | `2f80547d6d04ee7e89c6ea76bc86009ac400b6c7d7494feb8de52f43495814c6` |
+
+The two unrestricted pilots tied on combined solves. The sampled policy
+had fewer incomplete responses. Adding guidance raised the combined
+interactive score from 2 to 8. We therefore fixed **sampled decoding with
+guidance** for the three evaluation sets. All 17 saved direct traces
+matched across the sampled pilots, including the request hashes, usage
+and grades. We discard the content of incomplete replies and retain
+their token counts.
+
+On programs the guided results were 0 / 2 / 5. On all three translations
+of the argument swap, the guide required a structural rewrite in the
+assisted arm. Qwen generated a correct pattern and replacement in one
+call for Python, Rust and TypeScript. These are three observations on one
+family. On proofs the scores were 0 / 0 / 1. On `lean/topology/kc-t1`,
+the first call returned two project lemmas for passing from a KC space
+to uniqueness of sequential limits and then to T₁. Qwen used both in a
+`simp only` proof on its next call.
+
+The guided policy had four gains and no losses against basic tools.
+Across these development tasks it used 59.11% fewer tokens. Development
+scores are for selection. The guide can require a specific tool when one
+is available, so its effect is part of the measured policy.
+
+Stopping the guided pilot after four replies or on a third identical
+cycle preserved all eight interactive solves. Those cutoffs used
+93,696 / 80,069 and 362,425 / 128,032 tokens respectively for basic /
+assisted. These are retrospective results on a small development set.
+We kept the full budget for the locked comparison.
+
+All 153 completed pilot episodes reproduced on replay. We also compared
+the earlier interrupted attempts with their fresh counterparts on the
+corrected verifier, ignoring the changed build ID. All 28 sampled
+episodes and 36 of 37 greedy episodes matched. In the other case a
+basic proof session exceeded its wall clock allowance in the fresh run.
+The first eight request hashes and usage counts matched. Only the first
+seven replies reached the tools before the deadline. Both sessions failed.
+
 ## Inference host
 
 The test machine has an 8 GiB RTX 4060 Ti and CUDA 12.6. Everything
@@ -255,6 +316,21 @@ python -m benchmarks.local_mcp run --socket "$private/qwen.sock" \
   --split dev --seed 412721 --jobs 3 --out "$private/greedy"
 for pilot in sampled greedy; do
   python -m benchmarks.local_mcp check "$private/$pilot/episodes.jsonl.gz" --replay --jobs 2
+done
+```
+
+Run the guide with the selected sampler. The remaining three rows
+use that setting unchanged. These commands use the [pinned build](REPRODUCE.md#pinned-local-build)
+at `8530aef`. Use the short names below in a new directory.
+
+```bash
+args=(--socket "$private/qwen.sock" --sampling qwen --guided --jobs 3)
+python -m benchmarks.local_mcp run "${args[@]}" --split dev --seed 413321 --out "$private/guided"
+python -m benchmarks.local_mcp run "${args[@]}" --split test --seed 437197 --out "$private/test"
+python -m benchmarks.local_mcp run "${args[@]}" --split challenge --seed 437453 --out "$private/challenge"
+python -m benchmarks.local_mcp run "${args[@]}" --split train --seed 420283 --per-suite 4 --out "$private/public"
+for name in guided test challenge public; do
+  python -m benchmarks.local_mcp check "$private/$name/episodes.jsonl.gz" --limits --jobs 3
 done
 ```
 
