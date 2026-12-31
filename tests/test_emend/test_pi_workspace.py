@@ -32,8 +32,57 @@ def test_pi_tools_run_outside_the_inference_process(tmp_path):
     assert "--share-net" not in cmd
     assert "--no-mcp" in cmd and "--no-extensions" in cmd and "--no-session" in cmd
     assert not any("site-packages" in s or "auth.json" in s or s.endswith("/src") for s in cmd)
-    assert "PYTHONPATH" not in cmd
+    assert "PYTHONPATH" not in cmd and "PYTHONSAFEPATH" not in cmd
+    assert "PYTHONSAFEPATH" in compiler_box(tmp_path)
     assert cmd[cmd.index("--bind") + 1:cmd.index("--bind") + 3] == [str(tmp_path), "/project"]
+
+
+def test_model_sees_the_tool_workers_directory(tmp_path):
+    import shutil
+    import subprocess
+    from emend.pi_workspace import EXTENSION
+
+    if not (node := shutil.which("node")):
+        pytest.skip("Node is required to run the Pi extension")
+    # Load the actual extension with the four Pi tool factories stubbed.
+    sdk = tmp_path / "node_modules/@earendil-works/pi-coding-agent"
+    sdk.mkdir(parents=True)
+    (sdk / "package.json").write_text('{"type":"module", "main":"index.js"}')
+    (sdk / "index.js").write_text("".join(
+        f"export const create{name}Tool = cwd => ({{ cwd }});\n"
+        for name in ["Read", "Bash", "Edit", "Write"]
+    ))
+    shutil.copyfile(EXTENSION, tmp_path / "workspace.mjs")
+    subprocess.run([node, "--input-type=module"], cwd=tmp_path, check=True, timeout=10, text=True, input=r"""
+        import assert from "node:assert/strict"
+        import { createServer } from "node:net"
+        import { once } from "node:events"
+        import install from "./workspace.mjs"
+
+        const server = createServer().listen("socket")
+        await once(server, "listening")
+        const hooks = {}, tools = []
+        const connected = once(server, "connection")
+        await install({ on: (name, fn) => hooks[name] = fn, registerTool: t => tools.push(t) })
+        await connected
+        const prefix = "Custom instructions\n<cwd>\n"
+        const systemPrompt = prefix + process.cwd() + "\n</cwd>"
+        const updated = await hooks.before_agent_start({systemPrompt})
+        assert.equal(updated.systemPrompt, prefix + "/project\n</cwd>")
+        assert.deepEqual(tools.map(t => t.cwd), Array(4).fill("/project"))
+        hooks.agent_settled()
+        server.close()
+    """)
+
+
+def test_rust_shell_has_the_default_linker(tmp_path, monkeypatch):
+    from benchmarks.agent import isolate
+
+    monkeypatch.setattr(isolate.subprocess, "check_output", lambda *a, **k: "/rust")
+    native = isolate.offline(tmp_path, "rust", emend=False)
+    i = native.index("/opt/tools/cc")
+    assert native[i - 2:i] == ["--symlink", "/usr/bin/gcc"]
+    assert "/opt/tools/cc" not in isolate.offline(tmp_path, "rust")
 
 
 def test_native_pi_stream_uses_a_verified_menu_and_no_duplicate_edits(tmp_path):

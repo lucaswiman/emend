@@ -9,8 +9,9 @@ import {
   createReadTool, createBashTool, createEditTool, createWriteTool,
 } from "@earendil-works/pi-coding-agent"
 
+const project = "/project"
 const tools = [createReadTool, createBashTool, createEditTool, createWriteTool]
-  .map(make => make("/project"))
+  .map(make => make(project))
 
 async function worker() {
   const requests = createInterface({ input: process.stdin, crlfDelay: Infinity })
@@ -44,6 +45,11 @@ async function worker() {
 export default async function (pi) {
   if (process.env.EMEND_PI_WORKER === "1") return worker()
   const root = dirname(fileURLToPath(import.meta.url))
+  // Pi advertises the inference process's cwd in the system prompt. Here
+  // that's the random socket directory. Both tool workers run in /project.
+  pi.on("before_agent_start", ({ systemPrompt }) => ({
+    systemPrompt: systemPrompt.replaceAll(root, project),
+  }))
   const socket = createConnection(join(root, "socket"))
   const answers = createInterface({ input: socket, crlfDelay: Infinity })[Symbol.asyncIterator]()
   pi.on("agent_settled", () => socket.end())

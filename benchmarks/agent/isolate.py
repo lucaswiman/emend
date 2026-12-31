@@ -124,4 +124,9 @@ def offline(directory, language, *, writable=False, mathlib_only=False, emend=Tr
         tsc = Path(compiler).resolve()
         mounts.extend([(node, "/js/node"), (tsc.parents[1], "/typescript")])
         bins.extend(["/js", "/typescript/bin"])
-    return compiler_box(directory, writable=writable, lean=lean, mounts=mounts, bins=bins, emend=emend)
+    box = compiler_box(directory, writable=writable, lean=lean, mounts=mounts, bins=bins, emend=emend)
+    if language == "rust" and not emend:
+        # rustc uses cc, often a link through the unmounted /etc/alternatives.
+        # Keep GCC in its original location so it can find its linker plugins.
+        box.extend(["--symlink", "/usr/bin/gcc", "/opt/tools/cc"])
+    return box

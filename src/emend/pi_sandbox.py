@@ -50,7 +50,10 @@ def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=
         for package in packages:
             mount(package)
         path.insert(0, str(python.parent))
-        args.extend(["--setenv", "PYTHONPATH", os.pathsep.join(map(str, packages))])
+        # Keep the workspace off the trusted worker's import path. The
+        # isolated Pi shell can import its own files with python3 -c.
+        args.extend(["--setenv", "PYTHONPATH", os.pathsep.join(map(str, packages)),
+                     "--setenv", "PYTHONSAFEPATH", "1"])
     else:
         for name in ("rg", "fd"):
             tool = Path.home() / ".pi/agent/bin" / name
@@ -73,8 +76,7 @@ def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=
                     mount(lib)
         args.extend(["--setenv", "LEAN_PATH", os.pathsep.join(libs)])
         path.insert(0, str(executable.parent))
-    args.extend(["--setenv", "PATH", ":".join(path),
-                 "--setenv", "PYTHONSAFEPATH", "1", "--setenv", "PYTHONDONTWRITEBYTECODE", "1"])
+    args.extend(["--setenv", "PATH", ":".join(path), "--setenv", "PYTHONDONTWRITEBYTECODE", "1"])
     return args
 
 
