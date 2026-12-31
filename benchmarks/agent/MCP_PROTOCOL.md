@@ -293,7 +293,9 @@ Use an exact Pi model ID for all three conditions. For the two
 [interactive tool sets](README.md#which-tools-can-the-model-use), run
 `release-control` and `challenge-control` at low reasoning. Each changes
 the tools within one revision. For the separate single answer, use the
-same gym as the Luna control and copy only the model-selectable driver.
+same gym as the Luna control. Copy the comparison drivers into that
+snapshot so all three conditions support the same launcher options.
+The two interactive workers still run from their original snapshots.
 Use the [snapshot builder](#rebuild-and-replay-both-sides), the pinned
 compiler environment and a new output directory per model.
 
@@ -301,9 +303,12 @@ compiler environment and a new output directory per model.
 # Run once from this checkout. Reuse snapshots already built.
 build_mcp_snapshot 780b469
 build_mcp_snapshot 84d36df
-cp benchmarks/direct_pi.py "$base/84d36df/benchmarks/direct_pi.py"
+cp benchmarks/{compare_mcp,compare_results,direct_pi,proof_reminder}.py "$base/84d36df/benchmarks/"
 
 model=gpt-6.2-sol
+# The original studies used the sandbox defaults. For a separate study
+# without Pi's Guardian extension, set review=(--no-guardian) here.
+review=()
 out="$base/$model"
 mkdir "$out"
 for study in release challenge; do
@@ -313,17 +318,12 @@ for study in release challenge; do
         rev=780b469 split=challenge seed=932641
     fi
     (
-        cd "$base/$rev"
-        source .venv-rl/bin/activate
-        python -m benchmarks.compare_mcp --before "$PWD" --after "$PWD" \
-            --before-env raw --model "$model" --thinking low --jobs 5 \
-            --retries 2 --split "$split" --seed "$seed" --out "$out/$study"
-    )
-    (
-        # This controller reproduces both sets of prompts. It also keeps
-        # calls interrupted before dispatch out of the replay.
         cd "$base/84d36df"
         source .venv-rl/bin/activate
+        python -m benchmarks.compare_mcp --before "$base/$rev" --after "$base/$rev" \
+            "${review[@]}" \
+            --before-env raw --model "$model" --thinking low --jobs 5 \
+            --retries 2 --split "$split" --seed "$seed" --out "$out/$study"
         python -m benchmarks.compare_results "$out/$study.jsonl.gz" --export "$out/$study"
     )
 done
@@ -334,7 +334,7 @@ done
         study=release
         if [[ "$split" == challenge ]]; then study=challenge; fi
         python -m benchmarks.direct_pi run --model "$model" --split "$split" \
-            --jobs 2 --out "$out/direct-$split"
+            "${review[@]}" --jobs 2 --out "$out/direct-$split"
         python -m benchmarks.direct_pi check "$out/direct-$split/episodes.jsonl.gz" \
             --replay --against "$out/$study.jsonl.gz" --arm after
         python -m benchmarks.direct_pi check "$out/direct-$split/episodes.jsonl.gz" \
@@ -346,7 +346,8 @@ done
 Compare all three on the intersection of task IDs in each split. The
 single-answer driver checks the model reported by Pi during generation.
 The offline check reconstructs every request including the model flag and
-rejects a paired archive for a different model. Keep the two interactive
+rejects a paired archive for a different model or Guardian setting, or
+one missing any of the selected tasks. Keep the two interactive
 sessions even if one loses. Only a qualifying infrastructure failure
 allows the paired runner to replace a pair. Single answers get no retry.
 If Pi returns multiple assistant messages for one invocation, the driver
@@ -369,6 +370,21 @@ python -m benchmarks.compare_mcp --before "$base/780b469" --after "$base/780b469
     --before-env raw --split challenge --seed 932641 --model "$model" \
     --thinking low --jobs 1 --retries 0 --task-id "$task_id" \
     --no-guardian --out "$out/diagnostic"
+```
+
+For a single answer with no tools, use the same task ID in the
+`84d36df` snapshot prepared above. Both commands accept several
+`--task-id` arguments and retain the original schedule order. Each
+diagnostic gets a fresh output directory.
+
+```bash
+(
+    cd "$base/84d36df"
+    source .venv-rl/bin/activate
+    python -m benchmarks.direct_pi run --model "$model" --split challenge \
+        --task-id "$task_id" --no-guardian --out "$out/diagnostic-direct"
+    python -m benchmarks.direct_pi check "$out/diagnostic-direct/episodes.jsonl.gz" --replay
+)
 ```
 
 Here `--no-guardian` selects the sandbox launcher's per-run option for

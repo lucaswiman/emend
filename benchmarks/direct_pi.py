@@ -26,18 +26,34 @@ def tasks(split):
     return [by_id[r["id"]] for r in schedule(by_id.values(), seed)]
 
 
-def request(task, model=DEFAULT_MODEL):
+def selected_tasks(split, task_ids=None):
+    ordered = tasks(split)
+    if task_ids is None:
+        return ordered
+    if not isinstance(task_ids, list) or not task_ids or not all(isinstance(k, str) for k in task_ids):
+        raise ValueError("Expected a nonempty list of task IDs")
+    wanted = set(task_ids)
+    selected = [task for task in ordered if task.id in wanted]
+    if len(selected) != len(task_ids):
+        raise ValueError("Expected distinct task IDs from the selected schedule")
+    return selected
+
+
+def request(task, model=DEFAULT_MODEL, *, no_guardian=False):
     # Use the exact direct-answer messages. Pi has no server-side JSON grammar.
     initial = dict(prompt=task_prompt(task, "raw"), remaining={"proofs": 1} if task.language == "lean" else {})
     policy = Policy(initial, "direct", model, SEEDS[task.split])
     flags = agent_args(model, "low", *(m["content"] for m in policy.messages))
     i = flags.index("--tools")
     flags[i:i + 2] = ["--no-tools"]
-    return policy, ["pi-sandbox", "--", *flags]
+    sandbox = ["pi-sandbox"]
+    if no_guardian:
+        sandbox.append("--no-guardian")
+    return policy, [*sandbox, "--", *flags]
 
 
-def ask(task, model=DEFAULT_MODEL):
-    policy, cmd = request(task, model)
+def ask(task, model=DEFAULT_MODEL, *, no_guardian=False):
+    policy, cmd = request(task, model, no_guardian=no_guardian)
     result = run_agent(cmd, timeout=LONG["timeout"], max_output=LONG["max_output"])
     if result["calls"]:
         raise ValueError("Unexpected tool call")
@@ -58,8 +74,8 @@ def ask(task, model=DEFAULT_MODEL):
                 session=digest(result["session"]) if result["session"] else None, **usage)
 
 
-def validate(task, row, model=DEFAULT_MODEL):
-    policy, cmd = request(task, model)
+def validate(task, row, model=DEFAULT_MODEL, *, no_guardian=False):
+    policy, cmd = request(task, model, no_guardian=no_guardian)
     if row["id"] != task.id or row["request"] != digest(cmd):
         raise ValueError("Wrong task or request")
     status = row["status"]
@@ -98,14 +114,14 @@ def grade(task, action):
         return env.trace()
 
 
-def trial(folder, index, task, model=DEFAULT_MODEL):
+def trial(folder, index, task, model=DEFAULT_MODEL, *, no_guardian=False):
     path = folder / str(index)
     answer = path / "answer.json"
     if not answer.exists():
         path.mkdir()  # An interrupted request with no saved answer cannot be silently repeated.
-        publish(answer, canonical(ask(task, model)).encode())
+        publish(answer, canonical(ask(task, model, no_guardian=no_guardian)).encode())
     row = json.loads(answer.read_bytes())
-    action = validate(task, row, model)
+    action = validate(task, row, model, no_guardian=no_guardian)
     trace = path / "trace.json"
     if not trace.exists():
         publish(trace, canonical(grade(task, action)).encode())
@@ -130,18 +146,24 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
     if (not isinstance(model, str) or not model.strip() or header["thinking"] != "low"
             or header["records_hash"] != digest(rows)):
         raise ValueError("Changed archive or model")
+    if "no_guardian" in header and header["no_guardian"] is not True:
+        raise ValueError("Invalid sandbox setting")
+    no_guardian = header.get("no_guardian", False)
+    schedule = selected_tasks(split, header.get("task_ids"))
     sessions, partners, runtimes = set(), {}, {}
     if against:
         other, _, pairs, excluded = load(against)
-        if (split not in other["splits"] or
+        if (split not in other["splits"] or other.get("no_guardian", False) is not no_guardian or
                 any(other[k] != header[k] for k in ("model", "thinking", "budget", "launcher"))):
             raise ValueError("Incompatible comparison")
         partners = {p["id"]: p[arm] for p in pairs}
+        if any(t.id not in partners for t in schedule):
+            raise ValueError("Missing partner in paired archive")
         sessions.update(p[a]["session"] for p in pairs + excluded for a in ("before", "after"))
     groups = defaultdict(list)
     families = {}
-    for task, row in zip(tasks(split), rows, strict=True):
-        action = validate(task, row, model)
+    for task, row in zip(schedule, rows, strict=True):
+        action = validate(task, row, model, no_guardian=no_guardian)
         if row["session"]:
             if row["session"] in sessions:
                 raise ValueError("Repeated Pi session")
@@ -202,12 +224,17 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
 
 def run(args):
     folder, split = args.out, args.split
+    schedule = selected_tasks(split, args.task_id)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     plan = folder / "protocol.json"
     path = folder / "episodes.jsonl.gz"
     header = dict(split=split, seed=SEEDS[split], release=release(split), budget=LONG, model=args.model,
                   thinking="low", implementation=_implementation(), launcher=launcher(),
                   adapter=sha256(Path(__file__).read_bytes()).hexdigest())
+    if args.task_id:
+        header["task_ids"] = sorted(args.task_id)
+    if args.no_guardian:
+        header["no_guardian"] = True
     if not plan.exists() and not any(folder.iterdir()):
         publish(plan, canonical(header).encode())
     if path.exists() or json.loads(plan.read_bytes()) != header:
@@ -215,12 +242,12 @@ def run(args):
 
     def one(pair):
         i, task = pair
-        row = trial(folder, i, task, args.model)
+        row = trial(folder, i, task, args.model, no_guardian=args.no_guardian)
         print(i, task.id, row["status"], row["trace"]["steps"][-1]["reward"], flush=True)
         return row
 
     with ThreadPoolExecutor(args.jobs) as pool:
-        rows = list(pool.map(one, enumerate(tasks(split))))
+        rows = list(pool.map(one, enumerate(schedule)))
     header["records_hash"] = digest(rows)
     result = audit(header, rows)
     publish(path, gzip.compress("".join(canonical(r) + "\n" for r in [header, *rows]).encode(), mtime=0))
@@ -234,6 +261,9 @@ def main():
     sample.add_argument("--out", type=Path, required=True)
     sample.add_argument("--split", choices=SEEDS, required=True)
     sample.add_argument("--model", default=DEFAULT_MODEL, help="Exact Pi model ID, also checked during replay")
+    sample.add_argument("--task-id", action="append", help="Repeat an exact task in a new directory (repeatable)")
+    sample.add_argument("--no-guardian", action="store_true",
+                        help="Use pi-sandbox's per-run --no-guardian option for this isolated client")
     sample.add_argument("--jobs", type=int, default=3)
     check = commands.add_parser("check")
     check.add_argument("archive", type=Path)

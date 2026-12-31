@@ -88,19 +88,49 @@ def test_direct_model_is_bound_to_request_and_provider(monkeypatch):
         direct_pi.ask(task, model)
 
 
+def test_direct_selection_preserves_the_original_order():
+    from benchmarks import direct_pi
+
+    first, *_, last = direct_pi.tasks("challenge")
+    selected = direct_pi.selected_tasks("challenge", [last.id, first.id])
+    assert [t.id for t in selected] == [first.id, last.id]
+    for bad in ([], [first.id, first.id], ["missing"], first.id, [True]):
+        with pytest.raises(ValueError, match="task IDs"):
+            direct_pi.selected_tasks("challenge", bad)
+
+
+def test_direct_comparison_requires_matching_launch_settings_and_coverage(monkeypatch):
+    from benchmarks import direct_pi
+
+    header = dict(model=direct_pi.DEFAULT_MODEL, split="dev", seed=direct_pi.SEEDS["dev"],
+                  release=direct_pi.release("dev"), budget=direct_pi.LONG, thinking="low",
+                  launcher={}, records_hash=direct_pi.digest([]))
+    partner = dict(header, splits=["dev"], no_guardian=True)
+    monkeypatch.setattr(direct_pi, "load", lambda path: (partner, {}, [], []))
+    with pytest.raises(ValueError, match="Incompatible comparison"):
+        direct_pi.audit(header, [], against="paired")
+    with pytest.raises(ValueError, match="Missing partner"):
+        direct_pi.audit(dict(header, no_guardian=True), [], against="paired")
+
+
 def test_no_redraw_after_grader_interruption(tmp_path, monkeypatch):
     from benchmarks import direct_pi
 
     task = direct_pi.tasks("dev")[0]
     sampled = []
-    monkeypatch.setattr(direct_pi, "ask", lambda t, model: sampled.append((t.id, model)) or {"id": t.id})
-    monkeypatch.setattr(direct_pi, "validate", lambda *_: None)
+
+    def sample(task, model, *, no_guardian):
+        sampled.append((task.id, model, no_guardian))
+        return {"id": task.id}
+
+    monkeypatch.setattr(direct_pi, "ask", sample)
+    monkeypatch.setattr(direct_pi, "validate", lambda *a, **kw: None)
     monkeypatch.setattr(direct_pi, "grade", lambda *_: pytest.fail("interruption"))
     with pytest.raises(pytest.fail.Exception):
-        direct_pi.trial(tmp_path, 0, task, "other")
+        direct_pi.trial(tmp_path, 0, task, "other", no_guardian=True)
     monkeypatch.setattr(direct_pi, "grade", lambda *_: {"ok": True})
-    assert direct_pi.trial(tmp_path, 0, task, "other")["trace"] == {"ok": True}
-    assert sampled == [(task.id, "other")]
+    assert direct_pi.trial(tmp_path, 0, task, "other", no_guardian=True)["trace"] == {"ok": True}
+    assert sampled == [(task.id, "other", True)]
 
 
 def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypatch):
@@ -126,6 +156,20 @@ def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypa
         return direct_pi.audit(dict(header, records_hash=digest(rows)), rows)
 
     assert audit()["groups"]["all"] == dict(tasks=1, solved=0, tokens=5)
+    _, retry = direct_pi.request(task, no_guardian=True)
+    assert retry[:3] == ["pi-sandbox", "--no-guardian", "--"]
+    assert retry[3:] == direct_pi.request(task)[1][2:]
+    original = row["request"]
+    header.update(no_guardian=True, task_ids=[task.id])
+    with pytest.raises(ValueError, match="request"):
+        audit()
+    row["request"] = digest(retry)
+    assert audit()["groups"]["all"]["tasks"] == 1
+    header["no_guardian"] = 1
+    with pytest.raises(ValueError, match="sandbox"):
+        audit()
+    del header["no_guardian"], header["task_ids"]
+    row["request"] = original
     header["model"] = "gpt-6.1-sol"
     with pytest.raises(ValueError, match="request"):
         audit()
