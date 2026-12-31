@@ -12,14 +12,13 @@ from pydantic import Field
 from emend.cli_output import format_proof_state, hypothesis_lines
 from emend.component_selector import parse_extended_selector
 from emend.language_plugins import VerificationError
-from emend.languages.lean.verification import lean_command
+from emend.languages.lean.verification import STANDARD_AXIOMS, lean_command
 from emend.languages.lean.premises import (
     format_signatures, joint_plan, library_index, plan, relevant, search_library, simple_name,
 )
 from emend.mcp.dispatch import EmendServer
 from emend.transform import initial_proof_state, verify_component_edit
 
-STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 MAX_NAMES = 8
 MAX_RESULTS = 6
 
@@ -117,8 +116,8 @@ def _diagnostics(report, proof, *, shown, state):
     return message
 
 
-def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False):
-    """All proposals are in-memory. The controller decides what to publish."""
+def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False, save=False):
+    """Optionally save accepted proofs in a staged Pi workspace."""
     selector = parse_extended_selector(target)
     app = EmendServer("emend")
     remaining = attempts
@@ -203,6 +202,9 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
         remaining -= 1
         rejected = f"Rejected. {remaining} attempt{'s' if remaining != 1 else ''} left."
         state = None
+        if save:
+            from emend.pi_lean import Target
+            snapshot = Target.read(Path.cwd(), target)
         try:
             report = verify_component_edit(selector, proof, timeout=45)
         except VerificationError as error:
@@ -212,6 +214,9 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
         if report.verified:
             extra = set(report.details["axioms"]) - STANDARD_AXIOMS
             if not extra:
+                if save:
+                    snapshot.publish(proof)
+                    return "Verified and saved."
                 remaining = 0
                 return "VERIFIED"
             return f"{rejected} Disallowed dependencies: {sorted(extra)}"
@@ -223,6 +228,10 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                 feedback += "\n" + (goal if len(goal) <= 400 else goal[:399] + "…")
         return f"{rejected}\n{feedback}"
 
+    if save:
+        app._tool_manager.get_tool("prove").description = (
+            "Check a proof term for the target theorem, e.g. 'by simp'. Save just the proof on success. "
+            "Return diagnostics and leave the file unchanged on failure.")
     return app
 
 

@@ -46,7 +46,7 @@ def _implementation():
     directories = (Path(__file__).parent, Path(emend.__file__).parent, repo / "rust/src")
     source = [(i, str(p.relative_to(root)), sha256(p.read_bytes()).hexdigest())
               for i, root in enumerate(directories) for p in sorted(root.rglob("*"))
-              if p.name != "_version.py" and p.suffix in {".py", ".rs", ".lean", ".toml"}]
+              if p.name != "_version.py" and p.suffix in {".py", ".rs", ".lean", ".toml", ".js"}]
     return digest([source, sha256(Path(emend_core.__file__).read_bytes()).hexdigest()])
 
 
@@ -101,7 +101,7 @@ def read_sources(directory, names):
     return result
 
 
-def offline(directory, language, *, writable=False, mathlib_only=False):
+def offline(directory, language, *, writable=False, mathlib_only=False, emend=True):
     mounts = []
     bins = []
     lean = None
@@ -124,4 +124,4 @@ def offline(directory, language, *, writable=False, mathlib_only=False):
         tsc = Path(compiler).resolve()
         mounts.extend([(node, "/js/node"), (tsc.parents[1], "/typescript")])
         bins.extend(["/js", "/typescript/bin"])
-    return compiler_box(directory, writable=writable, lean=lean, mounts=mounts, bins=bins)
+    return compiler_box(directory, writable=writable, lean=lean, mounts=mounts, bins=bins, emend=emend)

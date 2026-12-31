@@ -1,4 +1,5 @@
 """Offline checks for the optional pi-sandbox launcher."""
+import json
 import sys
 from pathlib import Path
 
@@ -19,13 +20,18 @@ def test_isolated_invocation(tmp_path):
     assert "--no-context-files" in cmd and "--no-skills" in cmd
     assert cmd[cmd.index("--system-prompt")+1] == "special instructions"
     assert cmd[cmd.index("--model")+1] == "gpt-6-luna"
-    assert cmd[cmd.index("--tools")+1] == "mcp__emend__*"
+    assert set(cmd[cmd.index("--tools")+1].split(",")) == {
+        "read", "bash", "edit", "write", "search", "transform"}
+    assert "--no-mcp" in cmd and "--emend-stdio" in cmd
+    assert "mcp__" not in str(cmd)
     assert cmd[-2:] == ["--", "fix this"]
-    assert "search,transform" in cmd[cmd.index("--mcp")+1]
-    assert "--profile core" in cmd[cmd.index("--mcp")+1]
+    assert "search,transform" in cmd[cmd.index("--emend-stdio")+1]
+    core = json.loads(cmd[cmd.index("--emend-stdio")+1])
+    assert core[core.index("--profile")+1] == "core"
     compact = command(project, None, flags, apply=False)
-    assert "--profile agent" in compact[compact.index("--mcp")+1]
-    assert "EMEND_ANALYSIS_CACHE_DIR" in compact[compact.index("--mcp")+1]
+    agent = json.loads(compact[compact.index("--emend-stdio")+1])
+    assert agent[agent.index("--profile")+1] == "agent"
+    assert "EMEND_ANALYSIS_CACHE_DIR" in compact[compact.index("--emend-stdio")+1]
     assert command(project, ["search"], flags, apply=True)[1] == "--rw"
 
 
@@ -131,6 +137,9 @@ def test_lean_trial_masks_only_selected_proof(tmp_path):
     assert target.statement.strip() == "theorem ok : True :="
     assert b"True.intro" not in target.masked
     assert b"other : True := by trivial" in target.masked
+    assert target.extract(target.splice("by trivial")) == "by trivial"
+    assert target.extract(b"new imports\n" + target.masked) is None
+    assert target.extract(target.masked + b"new theorem") is None
     assert target.splice("by\n  trivial") == path.read_bytes().replace(
         b"by exact True.intro", b"by\r\n  trivial")
     with pytest.raises(ValueError):

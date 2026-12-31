@@ -30,7 +30,8 @@ from emend.mcp import (
 
 
 @pytest.fixture(autouse=True)
-def _core_profile():
+def _core_profile(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     configure_profile(profile="core")
     yield
     configure_profile(profile="core")
@@ -103,7 +104,7 @@ def test_tool_subset_can_identify_a_profile_but_cannot_widen_one():
     def schema(tools, profile=None):
         return {t["name"]: t["inputSchema"] for t in json.loads(dump_schema(profile, tools))["tools"]}
 
-    assert schema(["read", "search"]) == schema(["read", "search"], "agent")
+    assert schema(["rewrite", "search"]) == schema(["rewrite", "search"], "agent")
     assert schema(["search"]) == schema(["search"], "core")
     assert schema(["mappings", "search"]) == schema(["mappings", "search"], "expert")
     with pytest.raises(ValueError, match="mappings"):
@@ -116,14 +117,13 @@ def test_compact_project_tools_are_typed_and_preserve_general_tools():
     standard = json.loads(dump_schema())
     configure_profile("agent")
     schema = {t["name"]: t["inputSchema"] for t in json.loads(dump_schema("agent"))["tools"]}
-    assert set(schema) == {"search", "read", "references", "rewrite", "edit", "set_component", "rename", "check"}
+    assert set(schema) == {"search", "references", "rewrite", "set_component", "rename", "check"}
     published = asyncio.run(mcp_app.list_tools())
     assert schema == {t.name: t.input_schema for t in published}
-    assert {t.name for t in published if t.annotations.read_only_hint} == {"read", "search", "references", "check"}
+    assert {t.name for t in published if t.annotations.read_only_hint} == {"search", "references", "check"}
     assert sum(len(s["properties"]) for s in schema.values()) <= 24
     assert all(s["additionalProperties"] is False for s in schema.values())
     assert set(schema["rewrite"]["required"]) == {"path", "pattern", "replacement"}
-    assert set(schema["edit"]["required"]) == {"path", "old", "new"}
     assert set(schema["set_component"]["required"]) == {"selector", "value"}
     assert schema["rename"]["properties"]["apply"]["default"] is False
     assert "fix" not in schema["check"]["properties"]
@@ -196,27 +196,6 @@ def test_agent_symbol_edits_follow_references_across_line_endings(
     assert helper.read_bytes() == prefix + updated.replace(b"plus", b"increment")
     assert caller.read_bytes() == prefix + original.replace(b"plus", b"increment")
     assert caller.name in tools["references"](f"{helper}::increment", kind="calls")
-
-
-def test_project_agent_reads_whole_pages_and_rejects_ambiguous_or_invalid_edits(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    tools = _agent_tools()
-    path = tmp_path / "long.py"
-    source = 'title = "' + ("α" * 4800) + '"\nold(1)\nold(2)\n'
-    before = source.replace("\n", "\r\n").encode()
-    path.write_bytes(before)
-    first, marker = tools["read"](path.name).rsplit("\n", 1)
-    assert len(first) < 4000 and f"offset={len(first)}" in marker
-    assert first + tools["read"](path.name, offset=len(first)) == source
-    with pytest.raises(ToolError, match="supported source"):
-        tools["read"]("missing.py")
-    with pytest.raises(ToolError, match="2 occurrences"):
-        tools["edit"](path.name, "old", "fresh", apply=True)
-    with pytest.raises(ToolError, match="syntax"):
-        tools["edit"](path.name, "old(1)", "fresh(", apply=True)
-    assert path.read_bytes() == before
-    tools["edit"](path.name, "old", "fresh", all_matches=True, apply=True)
-    assert path.read_bytes() == before.replace(b"old", b"fresh")
 
 
 def test_project_agent_bounds_large_searches_and_rejects_ignored_scope(tmp_path, monkeypatch):
@@ -307,7 +286,7 @@ def test_project_agent_does_not_claim_to_have_checked_an_empty_scope(tmp_path, m
         tools["rename"]("client.py::missing", "fresh", apply=True)
 
 
-def test_agent_checks_syntax_without_rules_and_reports_proposed_edit_location(tmp_path, monkeypatch):
+def test_agent_checks_syntax_without_rules(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     tools = _agent_tools()
     source = "# heading\ndef λ():\n    pass\n"
@@ -319,8 +298,6 @@ def test_agent_checks_syntax_without_rules_and_reports_proposed_edit_location(tm
     assert "No tests" in tools["check"]("one.py")
     with pytest.raises(ToolError, match="rules.yaml"):
         tools["check"]("one.py", rule="missing")
-    with pytest.raises(ToolError, match="one.py:2:9"):
-        tools["edit"]("one.py", "    pass\n", "", apply=True)
     assert (tmp_path / "one.py").read_text() == source
 
 
@@ -590,27 +567,6 @@ def test_code_search_and_rewrite_match_embedded_identifiers(tmp_path, monkeypatc
     assert path.read_text() == source.replace("greet", "hello", 1)
 
 
-def test_literal_search_locates_text_for_edit_without_parsing_it_as_a_pattern(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    tools = _agent_tools()
-    needle = "old.py::fetch($X)"
-    (tmp_path / "client.py").write_text(f'# before\n# {needle}\n# after\n')
-    (tmp_path / "src").mkdir()
-    template = tmp_path / "src" / "view.j2"
-    template.write_bytes(f"hello 🌐\r\n<a>{needle}</a>\r\n<footer/>".encode())
-    assert tools["search"](needle, mode="text") == (
-        f"client.py:2 # {needle}\nsrc/view.j2:2 <a>{needle}</a>"
-    )
-    block = f"<a>{needle}</a>\n<footer/>"
-    assert tools["search"](block, mode="text", path="src") == f"src/view.j2:2 {block}"
-    tools["edit"]("src/view.j2", block, "<footer/>", apply=True)
-    assert tools["search"](needle, mode="text", path="src") == "No matches."
-    assert template.read_bytes() == "hello 🌐\r\n<footer/>".encode()
-    template.write_text("large " * 5000 + needle + "\n" + needle + "\n" + needle)
-    hits = tools["search"](needle, mode="text", path="src")
-    assert len(hits) < 300 and hits.count(needle) == 3 and f"view.j2:3 {needle}" in hits
-
-
 def test_one_migration_selects_the_right_rules_in_a_mixed_project(tmp_path, monkeypatch):
     from emend.language_registry import get_all_languages, get_extensions
     from emend.transform import find_pattern
@@ -671,13 +627,6 @@ def test_project_tools_over_stdio_across_registered_extensions(tmp_path, profile
                     path = tmp_path / ("example." + ext)
                     path.write_text(source)
                     if profile == "agent":
-                        assert await call("read", path=path.name) == source
-                        literal = dict(path=path.name, old=old, new=new)
-                        assert new in await call("edit", **literal)
-                        assert path.read_text() == source
-                        assert "applied" in await call("edit", **literal, apply=True)
-                        assert path.read_text() == expected
-                        path.write_text(source)
                         scope = dict(path=path.name)
                         operation, options = "rewrite", {}
                     else:
@@ -710,7 +659,6 @@ def test_focused_file_tools_across_registered_extensions(tmp_path, monkeypatch, 
     from argparse import Namespace
     from emend import pi
     from emend.language_registry import get_extensions
-    from emend.mcp.file import file_server
 
     monkeypatch.chdir(tmp_path)
     source, pattern, replacement, old, new = _LANGUAGE_EXAMPLES[language]
@@ -718,14 +666,9 @@ def test_focused_file_tools_across_registered_extensions(tmp_path, monkeypatch, 
 
     def propose(args, flags, folder):
         staged = folder / args.file
-        app = file_server(staged, lambda: "checked")
-        tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
-        assert source in tools["read"]()
-        assert "checked" in tools["rewrite"](pattern, replacement)
+        tools = _agent_tools()
+        assert "applied" in tools["rewrite"](str(staged), pattern, replacement, apply=True)
         assert staged.read_text() == expected
-        tools["undo"]()
-        assert staged.read_text() == source
-        tools["edit"](old, new)
         return {"status": "ok", "model": "test"}
 
     monkeypatch.setattr(pi, "_file_session", propose)
@@ -1107,7 +1050,7 @@ def test_migration_respects_positive_scope_in_reports_and_fixes(tmp_path, monkey
 def test_agent_preview_delimits_both_sides_without_trailing_newlines(tmp_path):
     path = tmp_path / "sample.py"
     path.write_text("old(1)")
-    preview = _agent_tools()["edit"](str(path), "old", "new")
+    preview = _agent_tools()["rewrite"](str(path), "old($X)", "new($X)")
     assert "-old(1)\n\\ No newline at end of file\n+new(1)\n\\ No newline at end of file\n" in preview
     assert path.read_text() == "old(1)"
 
@@ -1140,7 +1083,7 @@ def test_transform_replace_dry_run(tmp_path):
 ])
 def test_file_hints_distinguish_structural_names_from_literal_matches(tmp_path, filename, source, expected):
     from emend.file_context import with_source
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
 
     target = tmp_path / filename
     target.write_text(source)
@@ -1162,7 +1105,7 @@ def test_file_hints_distinguish_structural_names_from_literal_matches(tmp_path, 
     ("client.rs", "fn run(n: i64) -> i64 { old(1, n) + old(n + 1, 2) }\n"),
 ])
 def test_focused_structural_edits_and_undo(tmp_path, filename, source):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
 
     target = tmp_path / filename
     target.write_text(source)
@@ -1193,7 +1136,7 @@ def test_focused_structural_edits_and_undo(tmp_path, filename, source):
 
 
 def test_repeated_call_hints_are_copyable_in_frequency_order(tmp_path):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
 
     target = tmp_path / "client.py"
     target.write_text("old(f(1), f(2))\nold(f(3), single(4))\n")
@@ -1207,7 +1150,7 @@ def test_repeated_call_hints_are_copyable_in_frequency_order(tmp_path):
 
 
 def test_focused_servers_reject_stray_fields_and_coerced_flags_before_work(tmp_path):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
     from emend.mcp.proof import proof_server
     target = tmp_path / "target.py"
     source = "old(1)\nold(2)\n"
@@ -1226,7 +1169,7 @@ def test_focused_servers_reject_stray_fields_and_coerced_flags_before_work(tmp_p
 
 
 def test_file_edits_preserve_line_endings_and_reject_blank_matches(tmp_path):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
     target = tmp_path / "sample.py"
     source = b"def f(x):\r\n    return old(x)\r\n"
     target.write_bytes(source)
@@ -1244,19 +1187,15 @@ def test_file_edits_preserve_line_endings_and_reject_blank_matches(tmp_path):
 
 
 def test_literal_edits_need_a_unique_start_even_when_matches_overlap(tmp_path, monkeypatch):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
 
     monkeypatch.chdir(tmp_path)
     target = tmp_path / "message.py"
     original = 'message = "ababa"\n'
     target.write_text(original)
-    project = _agent_tools()
     focused = file_server(target, lambda: "checked")
     tools = {t.name: t.fn for t in focused._tool_manager.list_tools()}
 
-    for apply in (False, True):
-        with pytest.raises(ToolError, match="overlap"):
-            project["edit"](target.name, "aba", "x", apply=apply)
     assert "overlap" in tools["edit"]("aba", "x")
     assert "No matching edit" in tools["undo"]()
     assert target.read_text() == original
@@ -1266,7 +1205,7 @@ def test_literal_edits_need_a_unique_start_even_when_matches_overlap(tmp_path, m
 
 
 def test_ambiguous_edit_explains_scope_before_overwriting_unrelated_text(tmp_path, monkeypatch):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
     from emend.pi import FILE_PROMPT
 
     monkeypatch.chdir(tmp_path)
@@ -1276,13 +1215,10 @@ def test_ambiguous_edit_explains_scope_before_overwriting_unrelated_text(tmp_pat
     project = _agent_tools()
     focused = file_server(target, lambda: "checked")
     tools = {t.name: t.fn for t in focused._tool_manager.list_tools()}
-    with pytest.raises(ToolError) as err:
-        project["edit"](target.name, "part", "piece", apply=True)
     message = tools["edit"]("part", "piece")
-    assert str(err.value) == message
     for term in ("5 occurrences", "all_matches", "comments", "strings", "longer names"):
         assert term in message
-    assert target.read_text() == project["read"](target.name) == source
+    assert target.read_text() == source
     assert "final newline" in FILE_PROMPT
     project["rewrite"](target.name, "part", "piece", apply=True)
     assert target.read_text() == source.replace("part", "piece", 2)
@@ -1293,12 +1229,11 @@ def test_ambiguous_edit_explains_scope_before_overwriting_unrelated_text(tmp_pat
     (b"a = 1\rskip = 0\n\nb = 2\n", "skip = 0\n", ""),
 ])
 def test_mixed_endings_cannot_swallow_an_empty_line(tmp_path, monkeypatch, before, old, new):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
 
     monkeypatch.chdir(tmp_path)
     target = tmp_path / "lines.py"
     target.write_bytes(before)
-    project = _agent_tools()
     focused = file_server(target, lambda: "checked")
     tools = {t.name: t.fn for t in focused._tool_manager.list_tools()}
     expected = target.read_text().replace(old, new)
@@ -1309,15 +1244,10 @@ def test_mixed_endings_cannot_swallow_an_empty_line(tmp_path, monkeypatch, befor
     assert after.startswith(b"a = 1\r") and after.endswith(b"b = 2\n")
     tools["undo"]()
     assert target.read_bytes() == before
-    assert "Preview only" in project["edit"](target.name, old, new)
-    assert target.read_bytes() == before
-    project["edit"](target.name, old, new, apply=True)
-    assert project["read"](target.name) == expected
-    assert target.read_bytes() == after
 
 
 def test_focused_edits_respect_the_workspace_limit_before_publication(tmp_path):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
     target = tmp_path / "file.py"
     source = "old(0)\nold(0)\n"
     target.write_text(source)
@@ -2029,7 +1959,7 @@ class TestMapReadWriteTools:
 
 
 def test_concurrent_edits_check_each_intermediate_state_and_undo_in_order(tmp_path):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
 
     file = tmp_path / "main.py"
     lines = [f"var{i} = 0\n" for i in range(12)]
@@ -2074,7 +2004,7 @@ def test_concurrent_proofs_stop_at_first_verification(monkeypatch):
 
 
 def test_complete_program_interface_checks_each_new_submission(tmp_path):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
 
     target = tmp_path / "main.py"
     target.write_text("# starter\n")
@@ -2093,7 +2023,7 @@ def test_complete_program_interface_checks_each_new_submission(tmp_path):
     ("task.rs", "fn f() { old(1); }\n"),
 ])
 def test_agents_refuse_unbound_captures_and_invalid_templates(tmp_path, monkeypatch, filename, source):
-    from emend.mcp.file import file_server
+    from benchmarks.agent.file_actions import file_server
 
     monkeypatch.chdir(tmp_path)
     path = tmp_path / filename
@@ -2376,11 +2306,8 @@ def test_project_edits_preserve_line_endings(tmp_path, monkeypatch, endings):
     a, b, c = endings
     original = b"def f():" + a + b"    return old(1)" + b + b"f()" + c
     file.write_bytes(original)
-    fragment = tools["read"](file.name).splitlines()[1]
-    tools["edit"](file.name, fragment, "    return old(2)", apply=True)
-    assert file.read_bytes() == original.replace(b"1", b"2")
     tools["rewrite"](file.name, "old($X)", "fresh($X)", apply=True)
-    assert file.read_bytes() == original.replace(b"old(1)", b"fresh(2)")
+    assert file.read_bytes() == original.replace(b"old(1)", b"fresh(1)")
     tools["set_component"]("a.py::f[body]", "return old(3)", apply=True)
     assert file.read_bytes() == original.replace(b"1", b"3")
     tools["rename"]("a.py::f", "g", apply=True)
@@ -2441,7 +2368,6 @@ def test_each_agent_preview_explicitly_distinguishes_preview_and_publication(tmp
     path.write_text(before)
     tools = _agent_tools()
     for tool, args in [
-        ("edit", ("lib.py", "old(n)", "new(n)")),
         ("rewrite", ("lib.py", "old($N)", "new($N)")),
         ("set_component", ("lib.py::f[body]", "return new(n)")),
         ("rename", ("lib.py::f", "g")),
@@ -2450,7 +2376,6 @@ def test_each_agent_preview_explicitly_distinguishes_preview_and_publication(tmp
         assert "Preview only" in result and "apply=true" in result
         assert path.read_text() == before
     assert tools["rename"]("lib.py::f", "f") == "No change."
-    assert "Preview" not in tools["edit"]("lib.py", "old(n)", "old(n)")
 
 
 def test_mcp_graph_scopes_transitive_edges_to_the_selected_language(tmp_path, monkeypatch):
@@ -2475,8 +2400,8 @@ def test_mcp_graph_scopes_transitive_edges_to_the_selected_language(tmp_path, mo
     assert edges("both") == expected[::-1]
 
 
-def test_focused_editor_pages_large_unicode_sources_like_project_read(tmp_path, monkeypatch):
-    from emend.mcp.file import file_server
+def test_offline_editor_pages_large_unicode_sources(tmp_path, monkeypatch):
+    from benchmarks.agent.file_actions import file_server
 
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "source.py"
@@ -2484,11 +2409,9 @@ def test_focused_editor_pages_large_unicode_sources_like_project_read(tmp_path, 
     path.write_bytes(source.replace("\n", "\r\n").encode())
     app = file_server(path, lambda: "ok")
     read = app._tool_manager.get_tool("read").fn
-    project = _agent_tools()["read"]
     chunk = ""
     while len(chunk) < len(source):
         page = read(offset=len(chunk))
-        assert page == project(path.name, offset=len(chunk))
         assert 0 < len(page) <= 4096
         if len(chunk) + len(page) < len(source) or "\n… more source" in page:
             page, marker = page.rsplit("\n", 1)
@@ -2505,7 +2428,7 @@ def test_focused_editor_pages_large_unicode_sources_like_project_read(tmp_path, 
 
 @pytest.mark.parametrize("options,expected", [
     ([], ["--profile", "agent"]),
-    (["--tools", "read,edit"], ["--profile", "agent", "--tools", "read,edit"]),
+    (["--tools", "search,rewrite"], ["--profile", "agent", "--tools", "search,rewrite"]),
     (["--tools", "search"], ["--profile", "agent", "--tools", "search"]),
     (["--profile", "core", "--tools", "search"], ["--profile", "core", "--tools", "search"]),
     (["--tools", "search,transform"], ["--profile", "core", "--tools", "search,transform"]),
@@ -2513,11 +2436,12 @@ def test_focused_editor_pages_large_unicode_sources_like_project_read(tmp_path, 
     (["--profile", "expert"], ["--profile", "expert"]),
 ])
 def test_pi_wrapper_uses_one_project_profile(tmp_path, monkeypatch, options, expected):
-    import shlex
     from emend import pi
 
     def launch(args, **kwargs):
-        worker = shlex.split(args[args.index("--mcp") + 1])
+        worker = json.loads(args[args.index("--emend-stdio") + 1])
+        assert "--no-mcp" in args
+        assert set(args[args.index("--tools") + 1].split(",")) >= {"read", "bash", "edit", "write"}
         assert worker[worker.index("mcp") + 1:] == expected
         return {"status": "ok", "text": "done"}
 
@@ -2531,6 +2455,7 @@ def test_pi_wrapper_uses_one_project_profile(tmp_path, monkeypatch, options, exp
     ["--profile", "core", "--tools", "rewrite"],
     ["--profile", "core", "--tools", "mappings"],
     ["--tools", "read,transform"],
+    ["--tools", "read,edit"],
     ["--tools", "unknown"],
     ["--proof", ""],
     ["--profile", ""],

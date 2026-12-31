@@ -5,7 +5,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shlex
 import signal
 import subprocess
 import sys
@@ -16,29 +15,29 @@ import time
 
 
 DEFAULT_MODEL = "gpt-6-luna"
-DEFAULT_PROMPT = """If given a file, read it first. For literal text use search with mode=text and edit.
+DEFAULT_PROMPT = """Use read, edit, write and bash for ordinary work.
 Use rewrite for repeated expressions with varying arguments. For symbols use search,
 then the returned file.py::name for references or rename. Preview multi-file changes first.
 Stay in scope and report what you verified."""
-CUSTOM_TOOLS_PROMPT = """Work through the available emend tools. Check scope before editing.
+CUSTOM_TOOLS_PROMPT = """Use the available tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
 REWRITE_GUIDE = """For repeated calls, use one rewrite first if available. Match all sites together.
 Name captures by role, e.g. cost($PRICE, $QUANTITY). Derive each new argument
 from the old roles in order. Check units and a boundary example. Preserve arguments
 verbatim and parenthesize captures under new operators. If a rewrite fails a check,
 undo it before retrying with a corrected rule on the original calls."""
-FILE_PROMPT = REWRITE_GUIDE + """
-Use read if the source is missing or has changed. Prefer edit with unique text for
-small changes. Preserve formatting including whether the file has a final newline.
-Check feedback and correct errors. Report what changed."""
+FILE_PROMPT = """Edit the staged file. Preserve formatting including whether the file has a final newline.
+Use a structural rewrite for repeated expressions with different arguments if it helps.
+Use apply=true for emend changes. Check the result and report what changed."""
 
 
-def agent_args(model: str, thinking: str, system: str, task: str) -> list[str]:
+def agent_args(model: str, thinking: str, system: str, task: str, *, native=True) -> list[str]:
     """Never inherit a previous transcript or project-local agent instructions."""
     return [
         "--provider", "openai-codex", "--model", model, "--thinking", thinking,
         "--no-session", "--no-approve", "--no-context-files", "--no-skills",
-        "--no-prompt-templates", "--offline", "--tools", "mcp__emend__*",
+        "--no-prompt-templates", "--offline",
+        *([] if native else ["--tools", "mcp__emend__*"]),
         "--system-prompt", system, "--mode", "json", "--print", "--", task,
     ]
 
@@ -79,7 +78,17 @@ def command(project: Path, tools: list[str] | None, flags: list[str], *, apply: 
     if tools is not None:
         selection.extend(["--tools", ",".join(tools)])
     server = [str(python), "-I", "-B", "-c", bootstrap, "tool", "mcp", *selection]
-    return [*args, "--mcp", "emend=" + shlex.join(server), "--", *flags]
+    from emend.pi_workspace import BUILTINS, REFACTOR
+    names = tools
+    if names is None:
+        if profile == "agent":
+            names = REFACTOR
+        else:
+            from emend.mcp.dispatch import PROFILES
+            names = sorted(PROFILES[profile])
+    plugin = Path(__file__).with_name("pi_emend.js")
+    return [*args, "--", "--no-mcp", "--extension", str(plugin), "--emend-stdio", json.dumps(server),
+            "--tools", ",".join((*BUILTINS, *names)), *flags]
 
 
 def _visible(content):
@@ -226,6 +235,10 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
                             row["error"] = "Could not confirm provider usage at proof termination"
                     break
             code = proc.wait()
+            errors.seek(0)
+            menus = [json.loads(s.split(b"=", 1)[1]) for s in errors if s.startswith(b"EMEND_PI_TOOLS=")]
+            if len(menus) == 1:
+                row["tools"] = menus[0]
             if stop and stop != "settled":
                 row["status"] = stop
             elif (settled and not calls and (not code or stop == "settled") and row["session"]
@@ -245,13 +258,17 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
 
 
 def _file_session(args, flags, folder):
-    from emend.pi_sandbox import compiler_box, connection, python_command
+    from emend.pi_sandbox import compiler_box
+    from emend.pi_workspace import check_menu, project_server, workspace
 
-    server = [*compiler_box(folder, writable=True), "--", *python_command(),
-              "-m", "emend.mcp.file", args.file.name]
-    with connection(server) as prefix:
-        return run_agent([*prefix, *flags], timeout=args.timeout,
-                         max_calls=args.max_calls, max_output=args.max_output)
+    server = project_server(compiler_box(folder, writable=True))
+    native = compiler_box(folder, writable=True, emend=False)
+    with workspace(native, server, max_calls=args.max_calls, max_output=args.max_output) as prefix:
+        row = run_agent([*prefix, *flags], timeout=args.timeout,
+                        max_calls=args.max_calls, max_output=args.max_output)
+    if row["status"] == "ok":
+        check_menu(row, "refactor")
+    return row
 
 
 def edit_file(args, task, prompt):
@@ -269,15 +286,16 @@ def edit_file(args, task, prompt):
     system = (prompt or FILE_PROMPT) + (
         "\nEdit the temporary copy with the tools. Checks cover syntax only. Do not claim tests ran.")
     if prompt is None and len(original) <= 4096:
-        task = with_source(task, relative, normalize_newlines(original.decode()), assist=True)
+        task = with_source(task, Path(path.name), normalize_newlines(original.decode()), assist=False)
     else:
-        task = f"{relative}\n{task}"
+        task = f"{path.name}\n{task}"
     flags = agent_args(args.model, args.thinking, system, task)
     with tempfile.TemporaryDirectory(prefix="emend-edit-") as folder:
         staged = Path(folder) / path.name
         staged.write_bytes(original)
         result = _file_session(args, flags, Path(folder))
-        if staged.is_symlink() or not staged.is_file():
+        from emend.pi_sandbox import MAX_TRIAL_BYTES
+        if staged.is_symlink() or not staged.is_file() or staged.stat().st_size > MAX_TRIAL_BYTES:
             raise ValueError("Invalid staged source")
         edited = encode_like(original, staged.read_bytes().decode())
     issue = syntax_issue(relative, normalize_newlines(edited.decode()))
@@ -303,7 +321,7 @@ def main():
     group.add_argument("--system-file", type=Path)
     scope = parser.add_mutually_exclusive_group()
     parser.add_argument("--profile", help="Project MCP profile (default agent). Use core for standard schemas.")
-    scope.add_argument("--tools", help="Comma-separated project tools from one profile, e.g. read,search,edit")
+    scope.add_argument("--tools", help="Comma-separated project tools from one profile, e.g. search,rewrite")
     scope.add_argument("--proof", metavar="SELECTOR", help="Focus on file.lean::theorem[proof]")
     scope.add_argument("--file", type=Path, help="Stage a syntax-checked edit to one supported source file")
     parser.add_argument("--attempts", type=int, default=16, help="Proof submissions in --proof mode")
@@ -333,7 +351,7 @@ def main():
             profile = select_profile(args.profile, tools, default="agent")
             default = DEFAULT_PROMPT if profile == "agent" and tools is None else CUSTOM_TOOLS_PROMPT
             system = (prompt or default) + (
-                "\nSave each requested change with apply=true. A preview never changes the file." if args.apply else
+                "\nUse apply=true to save emend refactorings. Native edits save directly." if args.apply else
                 "\nThe project is read-only. Use dry runs only.")
             flags = agent_args(args.model, args.thinking, system, task)
             cmd = command(args.project, tools, flags, apply=args.apply, profile=profile)

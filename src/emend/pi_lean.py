@@ -12,7 +12,7 @@ from emend import emend_core
 from emend.component_selector import parse_extended_selector
 from emend.edit_session import encode_like, publish_verified_source
 from emend.pi import agent_args, run_agent
-from emend.pi_sandbox import compiler_box, connection, python_command
+from emend.pi_sandbox import MAX_TRIAL_BYTES, compiler_box, python_command
 from emend.project_config import LAKEFILES
 
 
@@ -70,6 +70,15 @@ class Target:
     def splice(self, proof: str) -> bytes:
         return self.original[:self.start] + encode_like(self.original, proof) + self.original[self.end:]
 
+    def extract(self, source: bytes) -> str | None:
+        """Accept changes to the proof only, including whitespace at its boundaries."""
+        head = self.original[:self.start].rstrip()
+        tail = self.original[self.end:].lstrip()
+        source = source.rstrip() if not tail else source
+        if not source.startswith(head) or not source.endswith(tail) or len(source) < len(head) + len(tail):
+            return None
+        return source[len(head):len(source) - len(tail)].decode().strip()
+
     def publish(self, proof: str):
         publish_verified_source(self.path, self.original, self.splice(proof))
 
@@ -111,39 +120,53 @@ def _checked(cmd, data: bytes) -> bytes:
 
 
 def solve(args, task: str, prompt: str | None):
-    """Give Pi a socket only. Replay the accepted proposal on a fresh snapshot."""
-    from emend.mcp.proof import accepted_proof
+    """Stage a masked theorem. Verify only the final proof on a fresh snapshot."""
+    from emend.pi_workspace import check_menu, project_server, workspace
 
     project = args.project.resolve(strict=True)
     target = Target.read(project, args.proof)
     tool = Path(__file__).parent / "languages/lean/Premises.lean"
-    system = proof_instructions(args.max_calls, args.attempts, prompt)
+    system = (prompt or PROOF_PROMPT) + (
+        f"\nEdit only the target proof in {target.relative}. A successful prove call saves it. "
+        f"Use up to {args.max_calls} tools, including up to {args.attempts} calls to prove. "
+        "The final file will be verified independently.")
     flags = agent_args(args.model, args.thinking, system, task + "\n\n" + target.statement + " by sorry")
     with tempfile.TemporaryDirectory(prefix="emend-proof-") as tmp:
         folder = Path(tmp) / "work"
         source = target.stage(folder)
-        box = compiler_box(folder, lean=toolchain(project))
-        catalog = _checked([*box, "--", "lean", "--run", str(tool), "--stdin"], target.masked)
+        lean = toolchain(project)
         index = Path(tmp) / "catalog"
-        index.write_bytes(catalog)
-        worker = [*python_command(), "-m", "emend.pi_lean", target.selector]
-        with connection([*box, "--ro-bind", str(index), "/catalog", "--", *worker,
-                         "serve", str(args.attempts)], proof=True) as prefix:
+        index.write_bytes(_checked([*compiler_box(folder, lean=lean), "--", "lean", "--run", str(tool),
+                                    "--stdin"], target.masked))
+        server = project_server(compiler_box(folder, lean=lean, writable=True),
+                                target=target.selector, catalog=index, attempts=args.attempts)
+        native = compiler_box(folder, lean=lean, writable=True, emend=False)
+        with workspace(native, server, max_calls=args.max_calls, max_output=args.max_output) as prefix:
             result = run_agent([*prefix, *flags], timeout=args.timeout,
                                max_calls=args.max_calls, max_output=args.max_output)
         result.update(verified=False, applied=False)
-        proof = accepted_proof(result["calls"])
-        if result["status"] == "ok" and proof and result.get("model") == args.model:
-            source.write_bytes(target.original)
-            replay = _checked([*box, "--", *worker, "verify"], proof.encode())
-            if replay != target.splice(proof):
-                raise ValueError("Replayed proof did not produce the expected source")
-            result.update(proof=proof, verified=True)
-            if args.apply and replay != target.original:
-                target.publish(proof)
-                result["applied"] = True
-        elif result["status"] == "ok":
-            result.update(status="unsolved", error="No verified proof was submitted.")
+        if result["status"] != "ok" or result.get("model") != args.model:
+            return result
+        check_menu(result, "lean")
+        if (source.resolve() != source or not source.is_file() or source.stat().st_size > MAX_TRIAL_BYTES):
+            raise ValueError("Invalid staged Lean file")
+        proof = target.extract(source.read_bytes())
+        if not proof or proof == "by sorry":
+            result.update(status="unsolved", error="No proof or changes outside the selected proof.")
+            return result
+        fresh = Path(tmp) / "verify"
+        target.stage(fresh)
+        worker = [*python_command(), "-m", "emend.pi_lean", target.selector, "verify"]
+        replay = _checked([*compiler_box(fresh, lean=lean), "--", *worker], proof.encode())
+        if not replay:
+            result.update(status="unsolved", error="Lean rejected the final proof.")
+            return result
+        if replay != target.splice(proof):
+            raise ValueError("Replayed proof did not produce the expected source")
+        result.update(proof=proof, verified=True)
+        if args.apply and replay != target.original:
+            target.publish(proof)
+            result["applied"] = True
         return result
 
 
@@ -159,7 +182,7 @@ def _worker():
         proof = sys.stdin.buffer.read().decode()
         report = verify_component_edit(parse_extended_selector(selector), proof)
         if not report.verified or set(report.details["axioms"]) - STANDARD_AXIOMS:
-            raise ValueError("The proposed proof did not pass re-verification")
+            return
         sys.stdout.buffer.write(target.splice(proof))
 
 

@@ -604,7 +604,8 @@ def test_rewrite_prompt_preserves_previous_studies_and_whole_program_guidance():
         task = select(language=language, suite="migration")[0]
         old = system(task, LONG, presentation="direct")
         assert "Start with an edit." in old
-        for prompt in (system(task, LONG), system(task, LONG, gym=True), FILE_PROMPT):
+        assert "apply=true" in FILE_PROMPT and "undo" not in FILE_PROMPT
+        for prompt in (system(task, LONG), system(task, LONG, gym=True)):
             assert "one rewrite" in prompt
             assert "undo" in prompt
             assert "Start with an edit." not in prompt

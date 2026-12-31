@@ -9,11 +9,6 @@ import subprocess
 import sys
 import tempfile
 
-from emend.component_selector import parse_extended_selector
-from emend.emend_core import require_component_range
-from emend.transform import find_pattern
-from emend.pi_sandbox import MAX_TRIAL_BYTES
-
 # /tmp is a private tmpfs in every worker. A candidate can print its
 # filename, so a random directory would make diagnostic feedback drift.
 BUILD = Path("/tmp/emend-build")
@@ -21,6 +16,9 @@ BUILD = Path("/tmp/emend-build")
 
 def outside_bodies(path, source, suite):
     """Pin the existing signatures and any code outside the editable functions."""
+    from emend.component_selector import parse_extended_selector
+    from emend.emend_core import require_component_range
+
     chunks = []
     data = source.encode()
     start = 0
@@ -126,6 +124,8 @@ def check(path, suite):
     except (LookupError, ValueError) as error:
         return f"Check the signatures: {error}"
     if name := suite["endpoint"]:
+        from emend.transform import find_pattern
+
         count = len(find_pattern(f"{name}($X, $Y)", str(path)))
         required = suite.get("count", 12)
         if count != required:
@@ -134,11 +134,22 @@ def check(path, suite):
 
 
 if __name__ == "__main__":
-    mode, language, arm = sys.argv[1:]
     public = json.loads(Path("public.json").read_text())
     target = Path(public["file"])
+    if len(sys.argv) == 1:
+        # Plain public test command in a Pi workspace, without emend installed.
+        failure = compile_and_run(target, public)
+        if failure:
+            sys.exit(failure)
+        print("Public checks passed.")
+        sys.exit(0)
+
+    mode, language, arm = sys.argv[1:]
     if mode == "serve":
-        from emend.mcp.file import file_server
+        from emend.pi_sandbox import MAX_TRIAL_BYTES
+
+        sys.path.insert(0, "/policy")
+        from file_actions import file_server
 
         def smoke():
             return check(target, public) or "Public checks passed."

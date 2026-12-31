@@ -13,6 +13,8 @@ import msgspec
 from emend.project_config import LAKEFILES, PROJECT_MARKERS, find_project_root
 from emend.language_plugins import EditCandidate, VerificationError, VerificationResult
 
+STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
 
 class _Goal(msgspec.Struct):
     goal: str

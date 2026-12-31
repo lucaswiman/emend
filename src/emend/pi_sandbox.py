@@ -15,7 +15,7 @@ from emend.pi import runtime
 MAX_TRIAL_BYTES = 100_000
 
 
-def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=()):
+def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=(), emend=True):
     """Mount only the task, interpreter, runtime and compiled dependencies."""
     args = [
         "bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL", "--die-with-parent",
@@ -34,12 +34,21 @@ def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=
     if Path("/usr/lib64").is_dir():
         mount("/usr/lib64")
         args.extend(["--symlink", "usr/lib64", "/lib64"])
-    python, packages = runtime()
-    if Path(sys.base_prefix) != Path("/usr"):
-        mount(Path(sys.base_prefix).resolve())
-    for path in packages:
-        mount(path)
-    path = [str(python.parent), "/usr/bin"]
+    path = ["/usr/bin"]
+    if emend:
+        python, packages = runtime()
+        if Path(sys.base_prefix) != Path("/usr"):
+            mount(Path(sys.base_prefix).resolve())
+        for package in packages:
+            mount(package)
+        path.insert(0, str(python.parent))
+        args.extend(["--setenv", "PYTHONPATH", os.pathsep.join(map(str, packages))])
+    else:
+        for name in ("rg", "fd"):
+            tool = Path.home() / ".pi/agent/bin" / name
+            if tool.is_file() and not tool.is_symlink():
+                mount(tool, f"/opt/tools/{name}")
+        path.insert(0, "/opt/tools")
     for source, target in mounts:
         mount(source, target)
     path[:0] = bins
@@ -57,7 +66,6 @@ def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=
         args.extend(["--setenv", "LEAN_PATH", os.pathsep.join(libs)])
         path.insert(0, str(executable.parent))
     args.extend(["--setenv", "PATH", ":".join(path),
-                 "--setenv", "PYTHONPATH", os.pathsep.join(map(str, packages)),
                  "--setenv", "PYTHONSAFEPATH", "1", "--setenv", "PYTHONDONTWRITEBYTECODE", "1"])
     return args
 
@@ -92,11 +100,11 @@ export default function (pi) {
 
 
 @contextmanager
-def connection(server, *, proof=False):
+def bridge(server):
     """One client, one disposable server, no ports or shared writable mounts."""
     with tempfile.TemporaryDirectory(prefix="emend-ipc-") as folder, socket.socket(socket.AF_UNIX) as sock:
-        endpoint = str(Path(folder) / "mcp")
-        sock.bind(endpoint)
+        endpoint = Path(folder) / "socket"
+        sock.bind(str(endpoint))
         sock.listen(1)
         sock.settimeout(.25)
         done = threading.Event()
@@ -125,22 +133,28 @@ def connection(server, *, proof=False):
                                 errors.append(stderr.read().decode(errors="replace")[-1000:])
                     break
                 else:
-                    errors.append("No Pi MCP connection")
+                    errors.append("Pi did not connect to the worker")
             except Exception as exc:
                 errors.append(str(exc))
 
-        flags = []
-        if proof:
-            hook = Path(folder) / "proof-stop.js"
-            hook.write_text(_PROOF_STOP)
-            flags = ["--extension", str(hook)]
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         try:
-            yield ["pi-sandbox", "--ro", folder, "--mcp",
-                   "emend=" + shlex.join(["/usr/bin/nc.openbsd", "-U", endpoint]), "--", *flags]
+            yield endpoint
         finally:
             done.set()
             thread.join(5)
         if errors or thread.is_alive():
-            raise RuntimeError(f"MCP server failed: {errors!r}")
+            raise RuntimeError(f"Pi worker failed: {errors!r}")
+
+
+@contextmanager
+def connection(server, *, proof=False):
+    with bridge(server) as endpoint:
+        flags = []
+        if proof:
+            hook = endpoint.with_name("proof-stop.js")
+            hook.write_text(_PROOF_STOP)
+            flags = ["--extension", str(hook)]
+        yield ["pi-sandbox", "--ro", str(endpoint.parent), "--mcp",
+               "emend=" + shlex.join(["/usr/bin/nc.openbsd", "-U", str(endpoint)]), "--", *flags]

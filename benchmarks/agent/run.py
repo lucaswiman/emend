@@ -117,6 +117,8 @@ def worker(folder, task, arm, mode, index, budget):
     cmd.extend(["--ro-bind", str(DIR / script), "/worker.py"])
     if task.language == "lean":
         cmd.extend(["--ro-bind", str(index), "/signatures"])
+    elif mode == "serve":
+        cmd.extend(["--ro-bind", str(DIR / "file_actions.py"), "/policy/file_actions.py"])
     extra = [str(budget["attempts"])] if task.language == "lean" else []
     if task.mathlib_only:
         extra.append("inspect")
@@ -215,7 +217,7 @@ def episode(task, arm, out, index, model, thinking, budget):
         with tempfile.TemporaryDirectory(prefix="emend-trial-") as tmp:
             workspace = Path(tmp) / "trial"
             write_sources(workspace, task.files)
-            flags = agent_args(model, thinking, prompt, request)
+            flags = agent_args(model, thinking, prompt, request, native=False)
             server = worker(workspace, task, arm, "serve", index, budget)
             with connection(server, proof=task.language == "lean") as prefix:
                 limits = {k: budget[k] for k in ("timeout", "max_output", "max_calls")}

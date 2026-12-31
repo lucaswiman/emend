@@ -8,12 +8,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field, StrictBool
 
 from emend.component_selector import parse_extended_selector
-from emend.edit_session import _generate_diff, encode_like, literal_edit, normalize_newlines, publish_verified_source
-from emend.file_context import PAGE_SIZE, read_page, syntax_issue
+from emend.file_context import syntax_issue
 from emend.language_registry import is_source_file
 from emend.mcp.analyze import reference_rows
 from emend.mcp.checks import CheckScope
-from emend.mcp.dispatch import EmendServer, PageOffset, source_file, source_files
+from emend.mcp.dispatch import EmendServer, source_files
 from emend.mcp.edit import modify, preview, replace, require_symbol
 from emend.mcp.find import code_matches, display_path, search as find
 from emend.transform import rename_symbol
@@ -33,11 +32,6 @@ def _bounded(fn):
             return result
         return result[:3400] + "\n… truncated, narrow the scope for details …\n" + result[-640:]
     return call
-
-
-def read(path: Nonempty, offset: PageOffset = 0) -> str:
-    """Read source verbatim. Use the character offset shown to fetch the next page."""
-    return read_page(source_file(path), offset)
 
 
 def _check_scope(target, path):
@@ -69,39 +63,11 @@ def _is_symbol_query(query):
     return True
 
 
-def _text_search(query: str, path: str) -> str:
-    """One excerpt per matching line, including comments, strings and mixed markup."""
-    needle = normalize_newlines(query)
-    rows = []
-    size = 0
-    for file in source_files([path]):
-        text = file.read_text(encoding="utf-8")
-        line, start = 1, 0
-        while (pos := text.find(needle, start)) >= 0:
-            line += text.count("\n", start, pos)
-            end = pos + len(needle)
-            left = max(pos - 100, text.rfind("\n", 0, pos) + 1)
-            right = text.find("\n", end, end + 100)
-            excerpt = text[left:right if right >= 0 else end + 100]
-            row = f"{display_path(file)}:{line} {excerpt}"
-            rows.append(row)
-            size += len(row) + 1
-            if size >= PAGE_SIZE:
-                return "\n".join(rows)[:PAGE_SIZE] + "\n… result limit, narrow the path or query …"
-            start = text.find("\n", pos) + 1
-            if start == 0:
-                break
-            line += 1
-    return "\n".join(rows) or "No matches."
-
-
-def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "text", "summary"] = "auto",
+def search(query: Nonempty, mode: Literal["auto", "symbol", "code", "summary"] = "auto",
            path: Nonempty = ".") -> str:
-    """Find a name (definitions first), file.py::name, path or pattern like old($X). Use mode=code for uses, text for literals."""
+    """Find a name (definitions first), file.py::name, path or pattern like old($X). Use mode=code for structural matches."""
     from emend.cli_base import detect_query_shape
 
-    if mode == "text":
-        return _text_search(query, path)
     if mode == "auto" and (Path(query).exists() or is_source_file(query) and "::" not in query):
         mode = "summary"
     if mode == "summary":
@@ -181,23 +147,6 @@ def rewrite(path: Nonempty, pattern: Nonempty, replacement: str, apply: StrictBo
     return replace(pattern, replacement, path, apply=apply, include_diff=not apply)
 
 
-def edit(path: Nonempty, old: Nonempty, new: str, all_matches: StrictBool = False,
-         apply: StrictBool = False) -> str:
-    """Preview exact text from read. Use unique text or all_matches including comments and strings. Set apply to write."""
-    file = source_file(path)
-    before = file.read_bytes()
-    source, count = literal_edit(before, old, new, all_matches=all_matches)
-    after = encode_like(before, source)
-    if before == after:
-        return "No change."
-    if issue := syntax_issue(file, source):
-        raise ToolError(f"Edit would produce invalid syntax near {issue}. No change.")
-    if not apply:
-        return preview(_generate_diff(path, before.decode(), after.decode()))
-    publish_verified_source(file, before, after)
-    return f"{count} replacement(s) applied."
-
-
 def set_component(selector: Nonempty, value: str, apply: StrictBool = False) -> str:
     """Preview replacing a component like file.py::name[body] with just its contents. Set apply to write."""
     require_symbol(selector, component=True)
@@ -222,6 +171,6 @@ def rename(selector: Nonempty, to: Nonempty, apply: StrictBool = False) -> str:
 
 def project_tools():
     server = EmendServer("emend")
-    for fn in (read, search, references, check, edit, rewrite, set_component, rename):
-        server.action(read_only=fn in (read, search, references, check))(_bounded(fn))
+    for fn in (search, references, rewrite, set_component, rename, check):
+        server.action(read_only=fn in (search, references, check))(_bounded(fn))
     return server._tool_manager.list_tools()

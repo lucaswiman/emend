@@ -290,7 +290,7 @@ def mcp_cmd(
     ] = None,
     tools: Annotated[
         Optional[str],
-        typer.Option("--tools", help="Comma-separated subset of a single profile, e.g. read,edit")
+        typer.Option("--tools", help="Comma-separated subset of a single profile, e.g. search,rewrite")
     ] = None,
 ):
     """Start an MCP (Model Context Protocol) server.
@@ -304,14 +304,14 @@ def mcp_cmd(
         core (default) and refactor include search, transform, references,
         analyze, check, facts_query and grammar_and_cookbook.
         expert and full also include mappings.
-        agent offers read, search, references, check, edit, rewrite, set_component and rename.
+        agent offers search, references, rewrite, set_component, rename and check.
 
     Examples:
         emend mcp
         emend mcp --transport sse --port 8080
         emend mcp --schema
         emend mcp --profile agent
-        emend mcp --tools read,edit
+        emend mcp --tools search,rewrite
         emend mcp --tools search,transform
     """
     tools_list = [t.strip() for t in tools.split(",")] if tools is not None else None

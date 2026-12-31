@@ -1,11 +1,9 @@
-"""The source view shared by single-file MCP, Pi and offline policies."""
+"""Structural source hints, syntax checks and starter-file formatting."""
 from collections import Counter
 from pathlib import Path
 from string import ascii_uppercase
 
 from emend.language_registry import detect_language, grammar_extension, load_config
-
-PAGE_SIZE = 3600
 
 
 def syntax_issue(path: Path, source: str) -> str | None:
@@ -15,24 +13,6 @@ def syntax_issue(path: Path, source: str) -> str | None:
     if point := first_syntax_error(source, grammar_extension(path)):
         return f"{path}:{point[0]}:{point[1]}"
     return None
-
-
-def read_page(path: Path, offset: int, *, assist=False) -> str:
-    """Page by decoded character, using the same newline normalization as edit."""
-    if offset < 0 or offset > path.stat().st_size:
-        raise ValueError("Offset outside file.")
-    with path.open(encoding="utf-8") as stream:
-        remaining = offset
-        while remaining:
-            block = stream.read(min(remaining, 65536))
-            if not block:
-                raise ValueError("Offset past end of file.")
-            remaining -= len(block)
-        page = stream.read(PAGE_SIZE + 1)
-    if len(page) > PAGE_SIZE:
-        return page[:PAGE_SIZE] + f"\n… more source, call read with offset={offset + PAGE_SIZE} …"
-    # Only a complete file can be parsed for structural suggestions.
-    return file_view(path, page, assist=assist and offset == 0)
 
 
 def _rewrite_hints(path: Path, source: str) -> str:

@@ -4,7 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from emend.mcp.proof import serve, STANDARD_AXIOMS
+from emend.languages.lean.verification import STANDARD_AXIOMS
+
 
 def check_proof(proof):
     """Fresh plain Lean process, independent of the interactive proof verifier."""
@@ -39,6 +40,7 @@ if __name__ == "__main__":
     if language == "lean":
         target = "Task.lean::trial[proof]"
         if mode == "serve":
+            from emend.mcp.proof import serve
             serve(target, "/signatures", arm == "emend", int(attempts), inspect="inspect" in extra)
         elif mode == "state":
             from emend.component_selector import parse_extended_selector
