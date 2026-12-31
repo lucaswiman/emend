@@ -241,6 +241,101 @@ basic proof session exceeded its wall clock allowance in the fresh run.
 The first eight request hashes and usage counts matched. Only the first
 seven replies reached the tools before the deadline. Both sessions failed.
 
+## Evaluation results
+
+The selected policy solved **0 / 2 / 1** of the 194 primary tasks with
+one answer, basic tools and assistance respectively. The development
+advantage did not carry over. The assisted arm saved 17.56% of the basic
+arm's tokens overall. It saved 4.08 million on Lean and spent an extra
+1.70 million on programs. Both paired intervals against basic tools
+include zero change.
+
+The two basic successes were a Python edit and a TypeScript edit. Each
+took one literal change and a finish. Assistance solved one topology
+proof with goal inspection followed by a proof. No task passed under two
+policies. There were too few successes here to rank the interfaces.
+
+* The assisted agent tried a structural rewrite on 47 of 48 programs.
+  At least one rewrite changed the file on 22 tasks. None of the 316
+  changes from 443 rewrite calls passed the public checks. This counts
+  changes that the editor applied, including repeated work after an undo.
+* All 146 assisted Lean sessions inspected the goal. Only 96 submitted
+  a proof. Basic tools got to a proof submission on 105 tasks. In the
+  single-answer arm, 86 of 146 proof tasks ended without a complete
+  schema-valid answer. All 48 program answers fit the schema.
+
+### Matched comparisons
+
+A win means only the assisted arm passed in that pair. A loss means
+only the named alternative passed. The 95% intervals resample whole
+families. Positive savings mean fewer total tokens with assistance.
+With very few successes the empirical intervals can collapse to zero.
+They describe sensitivity to the sampled families at fixed generations.
+
+| Sample | Comparison | Families | Wins / losses | Pass change, pp (95% interval) | Token saving (95% interval) |
+|---|---|---:|---:|---:|---:|
+| Test | vs direct | 99 | 1 / 0 | +0.52 [0, +1.62] | -844.51% [-1173.96, -592.23] |
+| Test | vs basic | 99 | 1 / 2 | -0.52 [-2.42, +1.08] | +17.56% [-5.29, +34.68] |
+
+### Languages and suites
+
+The counts include failures, incomplete replies and late turns. Rows
+overlap. All 48 programming tasks in the primary test are file edits.
+
+| Test | Tasks | Solves, direct / basic / assisted | Tokens, direct / basic / assisted | Wins / losses vs direct | Wins / losses vs basic |
+|---|---:|---:|---:|---:|---:|
+| All | 194 | 0 / 2 / 1 | 1,184,590 / 13,571,026 / 11,188,613 | 1 / 0 | 1 / 2 |
+| Programs | 48 | 0 / 2 / 0 | 40,777 / 3,525,666 / 5,224,542 | 0 / 0 | 0 / 2 |
+| Python | 16 | 0 / 1 / 0 | 13,034 / 1,433,396 / 2,023,728 | 0 / 0 | 0 / 1 |
+| Rust | 16 | 0 / 0 / 0 | 14,085 / 1,351,386 / 1,975,592 | 0 / 0 | 0 / 0 |
+| TypeScript | 16 | 0 / 1 / 0 | 13,658 / 740,884 / 1,225,222 | 0 / 0 | 0 / 1 |
+| Lean | 146 | 0 / 0 / 1 | 1,143,813 / 10,045,360 / 5,964,071 | 1 / 0 | 1 / 0 |
+| Lean with project | 114 | 0 / 0 / 1 | 907,817 / 8,410,726 / 5,233,104 | 1 / 0 | 1 / 0 |
+| Routes | 40 | 0 / 0 / 0 | 222,526 / 3,159,833 / 1,736,281 | 0 / 0 | 0 / 0 |
+| Transfers | 44 | 0 / 0 / 0 | 429,795 / 2,972,872 / 1,983,573 | 0 / 0 | 0 / 0 |
+| Topology | 30 | 0 / 0 / 1 | 255,496 / 2,278,021 / 1,513,250 | 1 / 0 | 1 / 0 |
+| Lean with Mathlib only | 32 | 0 / 0 / 0 | 235,996 / 1,634,634 / 730,967 | 0 / 0 | 0 / 0 |
+| Standalone | 20 | 0 / 0 / 0 | 170,975 / 857,233 / 458,239 | 0 / 0 | 0 / 0 |
+| Checkpoints | 12 | 0 / 0 / 0 | 65,021 / 777,401 / 272,728 | 0 / 0 | 0 / 0 |
+
+### How the sessions ended
+
+A normal exit can still fail the grader. An incomplete reply failed to
+produce an action in the required schema. A late reply arrived after
+the 900-second deadline. Its tokens count even though the controller
+did not submit the action. Budget means there was no time or generation
+allowance for another reply.
+
+| Sample | Policy | Normal | Tool or proof limit | Incomplete | Late | Budget | Context |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Test | Direct | 108 | 0 | 86 | 0 | 0 | 0 |
+| Test | Basic | 43 | 101 | 49 | 1 | 0 | 0 |
+| Test | Assisted | 38 | 90 | 62 | 3 | 1 | 0 |
+
+### Replaying shorter sessions
+
+Regrading at the [two silent cutoffs](#shorter-sessions) kept all three
+primary successes. A four-reply cutoff saved 89.7% of basic tokens
+and 86.7% of assisted tokens on that set.
+The savings below compare each arm with its own full run.
+
+| Sample | Policy | Stop | Shortened | Gained / lost | Solved | Tokens | Saved |
+|---|---|---|---:|---:|---:|---:|---:|
+| Test | Basic | Four | 135 | 0 / 0 | 2 | 1,398,073 | 89.7% |
+| Test | Basic | Repeats | 119 | 0 / 0 | 2 | 2,873,767 | 78.8% |
+| Test | Assisted | Four | 132 | 0 / 0 | 1 | 1,485,617 | 86.7% |
+| Test | Assisted | Repeats | 109 | 0 / 0 | 1 | 2,585,979 | 76.9% |
+
+### Verification
+
+All 582 evaluation episodes in the tables above replayed in fresh
+sandboxes without model calls. All observations, grader decisions and
+full-run totals matched. The digests identify the private archives.
+
+| Sample | Archive SHA-256 |
+|---|---|
+| Test | `d9a91d39a286f377eee5fa51a1af8d5e4c99ba07e9aad20415af055e1556dbca` |
+
 ## Inference host
 
 The test machine has an 8 GiB RTX 4060 Ti and CUDA 12.6. Everything
