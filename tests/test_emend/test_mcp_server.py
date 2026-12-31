@@ -252,7 +252,9 @@ def test_agent_keeps_check_counts_and_confirms_rewrite_without_repeating_preview
     assert report.count("Upgrade old calls") == 1 and "2 ×" in report
     args = dict(path="client.py", pattern="old($X)", replacement="new($X)")
     assert "new(n) + new(n + 1)" in tools["rewrite"](**args)
-    assert tools["rewrite"](**args, apply=True) == "2 replacement(s) applied."
+    assert tools["rewrite"](**args, apply=True) == (
+        "2 replacement(s) applied.\nOne added line: return new(n) + new(n + 1)"
+    )
     assert "new(n) + new(n + 1)" in path.read_text()
     assert tools["check"]("client.py") == "No violations."
     assert "No matches" in tools["rewrite"](**args, apply=True)
@@ -1313,6 +1315,12 @@ def test_proof_errors_use_the_submitted_proof_coordinates(monkeypatch):
         "by skip\n   done")
     assert "proof 1:3 first" in result and "proof 2:3 second" in result
     assert "file 69:2 unrelated" in result
+    assert "1 | by skip\n" in result and "2 |" not in result
+
+    source = "by\r\n  exact " + "α" * 240 + "h.2.1"
+    report.diagnostics = [dict(severity="error", line=72, column=250, message="Invalid projection")]
+    result = proof._diagnostics(report, source, shown=set(), state=None)
+    assert result.startswith("2 | …") and "h.2.1\nproof 2:250" in result and len(result) < 225
 
 
 def test_lookup_caps_combined_results_and_keeps_local_hits_on_timeout(monkeypatch):
@@ -1350,6 +1358,7 @@ def test_lean_lookup_spelling_ranking_and_labelled_fallback(monkeypatch):
     assert lookup("continuous_prod_mk") == "Continuous.prodMk"
     result = lookup("Continuous IsCompact image projection")
     assert "3/4" in result and result.count("IsCompact.image") == 1
+    assert "missing projection" in result
     assert "signatures" in result and " → " not in result
     assert "IsClosed.preimage" not in result
     assert lookup("Continuous IsCompact image projection projection") == result
@@ -1369,6 +1378,20 @@ def test_lookup_distinguishes_overlapping_concepts_and_offers_partial_hits(monke
     assert lookup("image preimage") == lookup("preimage image") == "second"
     partial = lookup("unusual absent")
     assert "1/2" in partial and "third" in partial and "signatures" in partial
+
+
+def test_partial_lookup_prefers_distinctive_type_constants(monkeypatch):
+    from emend.mcp import proof
+
+    library = {"MorphismProperty.inverseImage_map": "morphismproperty.inverseimage_map",
+               "precomp": "precomp ispropermap locallyfinite"}
+    monkeypatch.setattr(proof, "library_index", lambda p: library)
+    app = proof.proof_server("Task.lean::trial[proof]", [], inspect=True)
+    lookup = app._tool_manager.get_tool("lookup").fn
+    lines = lookup("LocallyFinite image proper map").splitlines()
+    assert "3/4" in lines[0]
+    assert lines[1:] == ["precomp (missing image)", "MorphismProperty.inverseImage_map (missing locallyfinite)"]
+    assert "missing image" in lookup("image inverseimage")
 
 
 def test_rejected_proof_keeps_full_context_on_demand(tmp_path, monkeypatch):

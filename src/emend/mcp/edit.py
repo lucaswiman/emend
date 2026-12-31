@@ -88,8 +88,15 @@ def replace(
     status = f"{total_count} replacement(s) {'applied' if apply else 'found (dry-run)'}."
     if omitted:
         status += f"\nReplacement omits {', '.join(omitted)}. Check that dropping these inputs is intentional."
-    result = diff + "\n" + status if include_diff else status
-    return result if apply else preview(result)
+    if include_diff:
+        status = diff + "\n" + status
+    elif total_count > 1:
+        # Show how the template expanded without repeating the whole preview.
+        for line in io.StringIO(diff):
+            if line.startswith("+") and not line.startswith("+++ ") and (added := line[1:].strip()):
+                status += "\nOne added line: " + (added if len(added) <= 200 else added[:199] + "…")
+                break
+    return status if apply else preview(status)
 
 
 def modify(

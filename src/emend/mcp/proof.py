@@ -14,7 +14,7 @@ from emend.component_selector import parse_extended_selector
 from emend.language_plugins import VerificationError
 from emend.languages.lean.verification import STANDARD_AXIOMS, lean_command
 from emend.languages.lean.premises import (
-    format_signatures, joint_plan, library_index, plan, relevant, search_library, simple_name,
+    format_signatures, joint_plan, library_index, missing_terms, plan, relevant, search_library, simple_name,
 )
 from emend.mcp.dispatch import EmendServer
 from emend.transform import initial_proof_state, verify_component_edit
@@ -93,13 +93,22 @@ def _diagnostics(report, proof, *, shown, state):
     start = report.details.get("proof_start")
     lines = proof.replace("\r\n", "\n").split("\n")
 
+    excerpt = ""
+
     def location(d):
+        nonlocal excerpt
         line, column = d["line"], d["column"]
         if not start:
             return f"{line}:{column}"
         offset = line - start["line"]
         pos = column - start["column"] if offset == 0 else column
         if 0 <= offset < len(lines) and 0 <= pos <= len(lines[offset]):
+            if not excerpt:
+                # Quote the candidate, since a rejected proof is never in the file.
+                source = lines[offset]
+                lo = max(0, min(pos - 80, len(source) - 160))
+                sample = ("…" if lo else "") + source[lo:lo + 160] + ("…" if len(source) > lo + 160 else "")
+                excerpt = f"{offset + 1} | {sample}\n"
             return f"proof {offset + 1}:{pos}"
         return f"file {line}:{column}"
 
@@ -109,7 +118,7 @@ def _diagnostics(report, proof, *, shown, state):
     # hypothesis lines confirmed by the current state and already displayed.
     context = {s for g in state["goals"] for s in hypothesis_lines(g)} if state else set()
     repeated = context & shown
-    message = "\n".join(line for line in message.split("\n") if line not in repeated)
+    message = excerpt + "\n".join(line for line in message.split("\n") if line not in repeated)
     if len(message) > 1200:
         message = message[:1199] + "…"
     shown.update(context.intersection(message.split("\n")))
@@ -130,7 +139,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
 
     @app.action(read_only=True)
     def lookup(query: Annotated[str, Field(description="1–3 name or type fragments, e.g. IsCompact image.")]) -> str:
-        """Find relevant theorems when you don't know the exact name."""
+        """Find theorems by fragments of their names or constants in their types."""
         nonlocal imported
         query = query.strip()
         if query in declarations:
@@ -149,9 +158,16 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                 candidates, coverage = search_library(imported, words, MAX_RESULTS)
                 best = max(score, coverage)
                 if 0 < best < len(words):
-                    nearest = (local if score == best else []) + (candidates if coverage == best else [])
-                    names = ", ".join(list(dict.fromkeys(nearest))[:3])
-                    return f"Closest names ({best}/{len(words)} terms). Use signatures for types.\n{names}"
+                    nearest = {}
+                    for names, hits, index in ((local, score, local_index), (candidates, coverage, imported)):
+                        if hits == best:
+                            for name in names:
+                                nearest.setdefault(name, index[name])
+                    lines = [f"Closest names ({best}/{len(words)} terms). Try fewer terms or use signatures for types."]
+                    for name in list(nearest)[:3]:
+                        missing = ", ".join(missing_terms(nearest[name], words))
+                        lines.append(f"{name} (missing {missing})")
+                    return "\n".join(lines)
                 if candidates and coverage >= score:
                     # Reserve at least half the slots for equally relevant local hits.
                     keep = min(len(local), MAX_RESULTS // 2) if coverage == score else 0
@@ -174,7 +190,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
         @app.action(read_only=True)
         def signatures(names: Annotated[list[str], Field(
             min_length=1, max_length=MAX_NAMES, description="Exact names, e.g. ['IsCompact.image'].")]) -> str:
-            """Run Lean #check on up to eight names in the current imports."""
+            """Run Lean #check on up to eight exact theorem or definition names in the current imports."""
             try:
                 return check_names(Path(selector.file_path), names)
             except subprocess.TimeoutExpired:

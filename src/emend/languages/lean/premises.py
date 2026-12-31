@@ -34,6 +34,21 @@ def library_index(source: Path) -> dict[str, str]:
     return index
 
 
+def _matches(word: str, text: str, words: tuple[str, ...]) -> bool:
+    if word not in text:
+        return False
+    # "preimage" alone is not a match for both "image" and "preimage".
+    for other in words:
+        if word != other and word in other:
+            text = text.replace(other, " ")
+    return word in text
+
+
+def missing_terms(text: str, words: tuple[str, ...]) -> list[str]:
+    """Explain which fragments a partially matching declaration lacked."""
+    return [word for word in words if not _matches(word, text, words)]
+
+
 def search_library(index: dict[str, str], words: tuple[str, ...], limit=6) -> tuple[list[str], int]:
     """Best-covered terms first, then prefer whole name segments to substrings.
 
@@ -46,18 +61,10 @@ def search_library(index: dict[str, str], words: tuple[str, ...], limit=6) -> tu
     phrase = compact("".join(words))
     alternative = len(words) == 1 and phrase and phrase != words[0]
     best = (len(words) + 1) // 2
-    # "preimage" alone is not a match for both "image" and "preimage".
-    nested = {word: [other for other in words if word != other and word in other]
-              for word in words}
-
-    def matches(word, text):
-        for other in nested[word]:
-            text = text.replace(other, " ")
-        return word in text
 
     hits = []
     for name, text in index.items():
-        score = sum(matches(word, text) for word in words)
+        score = sum(_matches(word, text, words) for word in words)
         if alternative and score == 0 and phrase in compact(name.casefold()):
             score = 1
         if score < best:
@@ -70,8 +77,14 @@ def search_library(index: dict[str, str], words: tuple[str, ...], limit=6) -> tu
     def rank(name):
         folded = name.casefold()
         segments = folded.replace(".", "_").split("_")
-        return (compact(folded) != phrase, -sum(word in segments for word in words),
-                -sum(matches(word, folded) for word in words), len(index[name]), len(name), name)
+        # In a partial hit, a distinctive constant in the type (LocallyFinite)
+        # carries more information than a substring (proper in MorphismProperty).
+        specificity = 0
+        if best < len(words):
+            terms = set(index[name].replace(".", " ").replace("_", " ").split())
+            specificity = sum(len(word) for word in words if word in terms)
+        return (compact(folded) != phrase, -specificity, -sum(word in segments for word in words),
+                -sum(_matches(word, folded, words) for word in words), len(index[name]), len(name), name)
 
     return nsmallest(limit, hits, key=rank), best if hits else 0
 

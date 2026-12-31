@@ -67,6 +67,21 @@ def test_prove_explains_tactic_blocks_and_keeps_term_proofs(monkeypatch):
     assert submitted == ["constructor", "by exact constructor", "h"]
 
 
+def test_rewrite_shows_one_bounded_example_of_a_repeated_change(tmp_path, monkeypatch):
+    from emend.mcp.agent import rewrite
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "client.py"
+    path.write_text("old(mix(x, 2), 7)\nold(3, 4)\n")
+    result = rewrite(path.name, "old($A, $B)", "new($B, $A)", apply=True)
+    assert result.splitlines() == ["2 replacement(s) applied.", "One added line: new(7, mix(x, 2))"]
+    assert path.read_text() == "new(7, mix(x, 2))\nnew(4, 3)\n"
+    result = rewrite(path.name, "new($A, $B)", 'f($A, $B, "' + "x" * 300 + '")', apply=True)
+    assert result.endswith("…") and len(result) < 250
+    result = rewrite(path.name, "f($...ARGS)", "", apply=True)
+    assert result == "2 replacement(s) applied."
+
+
 def test_rewrite_reports_omitted_inputs_without_blocking_intentional_removal(tmp_path, monkeypatch):
     from emend.mcp.agent import rewrite
     from emend.transform.patterns import unused_captures
