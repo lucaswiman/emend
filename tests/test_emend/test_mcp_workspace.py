@@ -15,21 +15,30 @@ def test_lean_can_save_only_a_verified_ordinary_proof(monkeypatch, tmp_path):
     path = tmp_path / "Task.lean"
     before = "theorem trial : True := by sorry\n"
     path.write_text(before)
-    app = workspace_server("Task.lean::trial[proof]", [], 40)
-    assert {tool.name for tool in app._tool_manager.list_tools()} == set(menu("lean")[4:])
 
     def verify(selector, value, **kwargs):
+        from pathlib import Path
+        assert Path(selector.file_path).read_text() == before
         return SimpleNamespace(verified=True, details={"axioms": [] if value == "by trivial" else ["extra"]})
 
     async def run():
         result = await app.call_tool("prove", {"proof": "by other"})
         assert "Disallowed" in result.content[0].text
         assert path.read_text() == before
+        path.write_text(before.replace("by sorry", "by exact ("))
         await app.call_tool("prove", {"proof": "by trivial"})
         assert path.read_text() == "theorem trial : True := by trivial\n"
 
+        path.write_text(before.replace("True", "False"))
+        result = await app.call_tool("prove", {"proof": "by trivial"})
+        assert "outside" in result.content[0].text
+        assert path.read_text() == before.replace("True", "False")
+
     monkeypatch.setattr(proof, "verify_component_edit", verify)
-    asyncio.run(run())
+    with workspace_server("Task.lean::trial[proof]", [], 40) as app:
+        assert {tool.name for tool in app._tool_manager.list_tools()} == set(menu("lean")[4:])
+        asyncio.run(run())
+
 
 def test_agent_profile_leaves_native_tools_to_the_harness():
     from emend.mcp.dispatch import dump_schema

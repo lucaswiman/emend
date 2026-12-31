@@ -257,7 +257,7 @@ def test_focused_editor_stages_and_validates_a_copy(tmp_path, monkeypatch, apply
         pi.edit_file(args, "update", None)
 
 
-@pytest.mark.parametrize("prompt,size", [("custom", 1), (None, 5000)])
+@pytest.mark.parametrize("prompt,size", [("custom", 1), (None, 5000), (None, 125_000)])
 def test_large_or_custom_file_prompt_leaves_source_on_demand(tmp_path, monkeypatch, prompt, size):
     from argparse import Namespace
     import emend.pi as pi
@@ -273,3 +273,40 @@ def test_large_or_custom_file_prompt_leaves_source_on_demand(tmp_path, monkeypat
     monkeypatch.setattr(pi, "_file_session", inspect)
     result = pi.edit_file(args, "Review", prompt)
     assert result["syntax_ok"] and not result["diff"]
+
+
+@pytest.mark.parametrize("model,status", [
+    ("test", "ok"), (None, "error"), ("other", "error"),
+])
+def test_focused_editor_requires_the_requested_model_and_preserves_lf(
+        tmp_path, monkeypatch, model, status):
+    from argparse import Namespace
+    from emend import pi
+
+    path = tmp_path / "source.py"
+    path.write_bytes(b"x = 1\n")
+    args = Namespace(project=tmp_path, file=Path(path.name), apply=True, thinking="low", model="test")
+
+    def session(args, flags, folder):
+        (folder / path.name).write_bytes(b"x = 1\r\n" if model == "test" else b"x = 2\n")
+        return {"status": "ok", "model": model}
+
+    monkeypatch.setattr(pi, "_file_session", session)
+    row = pi.edit_file(args, "review", None)
+    assert row["status"] == status
+    assert not row["applied"]
+    assert path.read_bytes() == b"x = 1\n"
+
+
+def test_read_staged_limits_growth_and_rejects_indirect_paths(tmp_path):
+    from emend.pi_sandbox import read_staged, MAX_TRIAL_BYTES
+
+    path = tmp_path / "staged"
+    path.write_bytes(b"x" * (MAX_TRIAL_BYTES + 1))
+    with pytest.raises(ValueError):
+        read_staged(path, b"")
+    assert read_staged(path, b"1") == path.read_bytes()
+    link = tmp_path / "indirect"
+    link.symlink_to(tmp_path)
+    with pytest.raises(ValueError):
+        read_staged(link / "staged", b"1")

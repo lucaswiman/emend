@@ -2443,7 +2443,8 @@ def test_pi_wrapper_uses_one_project_profile(tmp_path, monkeypatch, options, exp
         assert "--no-mcp" in args
         assert set(args[args.index("--tools") + 1].split(",")) >= {"read", "bash", "edit", "write"}
         assert worker[worker.index("mcp") + 1:] == expected
-        return {"status": "ok", "text": "done"}
+        return {"status": "ok", "model": pi.DEFAULT_MODEL, "text": "done",
+                "tools": args[args.index("--tools") + 1].split(","), "calls": []}
 
     monkeypatch.setattr(sys, "argv", ["emend-pi", *options, "--project", str(tmp_path), "review"])
     monkeypatch.setattr(pi, "run_agent", launch)

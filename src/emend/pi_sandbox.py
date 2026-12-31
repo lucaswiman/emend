@@ -15,6 +15,14 @@ from emend.pi import runtime
 MAX_TRIAL_BYTES = 100_000
 
 
+def read_staged(path: Path, original: bytes) -> bytes:
+    """Limit growth of a disposable file without rejecting large inputs."""
+    if (path.resolve() != path or not path.is_file()
+            or path.stat().st_size > len(original) + MAX_TRIAL_BYTES):
+        raise ValueError(f"Invalid staged source: {path.name}")
+    return path.read_bytes()
+
+
 def compiler_box(directory: Path, *, writable=False, lean=None, mounts=(), bins=(), emend=True):
     """Mount only the task, interpreter, runtime and compiled dependencies."""
     args = [

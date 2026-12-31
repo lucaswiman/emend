@@ -257,6 +257,12 @@ def run_agent(args: list[str], *, timeout: float, cwd: Path | None = None,
     return row
 
 
+def check_model(row, expected):
+    """A completed session must identify the requested model."""
+    if row["status"] == "ok" and row.get("model") != expected:
+        row.update(status="error", error=f"Expected model {expected}, received {row.get('model')!r}")
+
+
 def _file_session(args, flags, folder):
     from emend.pi_sandbox import compiler_box
     from emend.pi_workspace import check_menu, project_server, workspace
@@ -276,6 +282,7 @@ def edit_file(args, task, prompt):
     from emend.edit_session import _generate_diff, encode_like, normalize_newlines, publish_verified_source
     from emend.file_context import syntax_issue, with_source
     from emend.language_registry import is_source_file
+    from emend.pi_sandbox import read_staged
 
     project = args.project.resolve(strict=True)
     path = (project / args.file).resolve(strict=True)
@@ -294,17 +301,17 @@ def edit_file(args, task, prompt):
         staged = Path(folder) / path.name
         staged.write_bytes(original)
         result = _file_session(args, flags, Path(folder))
-        from emend.pi_sandbox import MAX_TRIAL_BYTES
-        if staged.is_symlink() or not staged.is_file() or staged.stat().st_size > MAX_TRIAL_BYTES:
-            raise ValueError("Invalid staged source")
-        edited = encode_like(original, staged.read_bytes().decode())
-    issue = syntax_issue(relative, normalize_newlines(edited.decode()))
-    result.update(syntax_ok=issue is None, applied=False,
-                  diff=_generate_diff(str(relative), original.decode(), edited.decode()))
-    if result["status"] == "ok" and issue:
+        result["applied"] = False
+        check_model(result, args.model)
+        if result["status"] != "ok":
+            return result
+        text = normalize_newlines(read_staged(staged, original).decode())
+    edited = encode_like(original, text)
+    issue = syntax_issue(relative, text)
+    result.update(syntax_ok=issue is None, diff=_generate_diff(str(relative), original.decode(), text))
+    if issue:
         result.update(status="error", error=f"Syntax error in the staged source near {issue}.")
-    if (result["status"] == "ok" and result.get("model") == args.model
-            and args.apply and original != edited):
+    elif args.apply and original != edited:
         publish_verified_source(path, original, edited)
         result["applied"] = True
     return result
@@ -357,8 +364,7 @@ def main():
             cmd = command(args.project, tools, flags, apply=args.apply, profile=profile)
             result = run_agent(cmd, timeout=args.timeout, cwd=args.project,
                                max_calls=args.max_calls, max_output=args.max_output)
-        if result.get("model") and result["model"] != args.model:
-            result.update(status="error", error=f"Pi selected {result['model']} instead of {args.model}")
+            check_model(result, args.model)
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
     if args.json:

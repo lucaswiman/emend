@@ -3,6 +3,7 @@ from contextlib import contextmanager, ExitStack
 import json
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 
 from emend.pi_sandbox import bridge, python_command
 
@@ -52,6 +53,7 @@ def project_server(box, *, target=None, catalog=None, attempts=40):
     return cmd
 
 
+@contextmanager
 def workspace_server(target=None, catalog=None, attempts=40):
     """Offer structural tools and, for a fixed Lean target, proof operations."""
     from emend.mcp.agent import project_tools
@@ -60,10 +62,21 @@ def workspace_server(target=None, catalog=None, attempts=40):
 
     app = EmendServer("emend")
     app._tool_manager._tools.update({t.name: t for t in project_tools()})
-    if target:
-        proof = proof_server(target, catalog, inspect=True, attempts=attempts, save=True)
+    if not target:
+        yield app
+        return
+
+    # Check against a private copy of the original theorem. A half-finished
+    # edit in Pi can make the live file impossible to parse.
+    from emend.pi_lean import Target
+    staged = Target.read(Path.cwd(), target)
+    with TemporaryDirectory(prefix="emend-goal-") as tmp:
+        root = Path(tmp) / "verify"
+        staged.stage(root)
+        proof = proof_server(str(root / staged.selector), catalog,
+                             inspect=True, attempts=attempts, save_to=staged)
         app._tool_manager._tools.update(proof._tool_manager._tools)
-    return app
+        yield app
 
 
 @contextmanager
@@ -90,8 +103,9 @@ def workspace(box, server=None, *, max_calls=40, max_output=12000):
 if __name__ == "__main__":
     import sys
 
-    if len(sys.argv) == 1:
-        workspace_server().run()
-    else:
+    args = ()
+    if len(sys.argv) > 1:
         items = [json.loads(line) for line in Path("/catalog").read_text().splitlines()]
-        workspace_server(sys.argv[1], items, int(sys.argv[2])).run()
+        args = (sys.argv[1], items, int(sys.argv[2]))
+    with workspace_server(*args) as app:
+        app.run()

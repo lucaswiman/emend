@@ -11,8 +11,8 @@ import tempfile
 from emend import emend_core
 from emend.component_selector import parse_extended_selector
 from emend.edit_session import encode_like, publish_verified_source
-from emend.pi import agent_args, run_agent
-from emend.pi_sandbox import MAX_TRIAL_BYTES, compiler_box, python_command
+from emend.pi import agent_args, check_model, run_agent
+from emend.pi_sandbox import compiler_box, python_command, read_staged
 from emend.project_config import LAKEFILES
 
 
@@ -145,12 +145,11 @@ def solve(args, task: str, prompt: str | None):
             result = run_agent([*prefix, *flags], timeout=args.timeout,
                                max_calls=args.max_calls, max_output=args.max_output)
         result.update(verified=False, applied=False)
-        if result["status"] != "ok" or result.get("model") != args.model:
+        check_model(result, args.model)
+        if result["status"] != "ok":
             return result
         check_menu(result, "lean")
-        if (source.resolve() != source or not source.is_file() or source.stat().st_size > MAX_TRIAL_BYTES):
-            raise ValueError("Invalid staged Lean file")
-        proof = target.extract(source.read_bytes())
+        proof = target.extract(read_staged(source, target.masked))
         if not proof or proof == "by sorry":
             result.update(status="unsolved", error="No proof or changes outside the selected proof.")
             return result

@@ -116,7 +116,7 @@ def _diagnostics(report, proof, *, shown, state):
     return message
 
 
-def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False, save=False):
+def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, inspect=False, save_to=None):
     """Optionally save accepted proofs in a staged Pi workspace."""
     selector = parse_extended_selector(target)
     app = EmendServer("emend")
@@ -202,9 +202,11 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
         remaining -= 1
         rejected = f"Rejected. {remaining} attempt{'s' if remaining != 1 else ''} left."
         state = None
-        if save:
-            from emend.pi_lean import Target
-            snapshot = Target.read(Path.cwd(), target)
+        if save_to:
+            from emend.pi_sandbox import read_staged
+            before = read_staged(save_to.path, save_to.original)
+            if save_to.extract(before) is None:
+                return f"{rejected} Restore changes outside the target proof before saving."
         try:
             report = verify_component_edit(selector, proof, timeout=45)
         except VerificationError as error:
@@ -214,8 +216,9 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
         if report.verified:
             extra = set(report.details["axioms"]) - STANDARD_AXIOMS
             if not extra:
-                if save:
-                    snapshot.publish(proof)
+                if save_to:
+                    from emend.edit_session import publish_verified_source
+                    publish_verified_source(save_to.path, before, save_to.splice(proof))
                     return "Verified and saved."
                 remaining = 0
                 return "VERIFIED"
@@ -228,7 +231,7 @@ def proof_server(target: str, catalog: list[dict], *, assist=True, attempts=16, 
                 feedback += "\n" + (goal if len(goal) <= 400 else goal[:399] + "…")
         return f"{rejected}\n{feedback}"
 
-    if save:
+    if save_to:
         app._tool_manager.get_tool("prove").description = (
             "Check a proof term for the target theorem, e.g. 'by simp'. Save just the proof on success. "
             "Return diagnostics and leave the file unchanged on failure.")
