@@ -1,4 +1,4 @@
-"""Audit and summarize Luna comparisons and editing probes without sampling the model."""
+"""Audit and summarize Pi comparisons and editing probes without sampling the model."""
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -40,7 +40,7 @@ def _check_reminder(row):
         raise ValueError("Proof reminder outcome disagrees with verification")
 
 
-def validate(records, plan, thinking, retries=None, *, reminder=False):
+def validate(records, plan, thinking, retries=None, *, reminder=False, no_guardian=None):
     """Match against the original order, including discarded sessions and every retry."""
     records = iter(records)
     seen = set()
@@ -64,6 +64,8 @@ def validate(records, plan, thinking, retries=None, *, reminder=False):
                 if row["status"] == "error":
                     failed = True
                     continue
+                if row.get("no_guardian") is not no_guardian:
+                    raise ValueError("Different Pi sandbox settings")
                 if not session or row["status"] not in STATUSES or type(row["verified"]) is not bool:
                     raise ValueError(f"Invalid outcome for {spec['id']}")
                 validate_meter(row, effort(thinking, arm))
@@ -186,10 +188,14 @@ def read_trial(path, task, arm, header):
         raise ValueError(f"Changed starter presentation in {arm}")
     if row["status"] != "error":
         fields["model"] = header["model"]
+        if row.get("no_guardian") is not header.get("no_guardian"):
+            raise ValueError("Different Pi sandbox settings")
     if any(row.get(k) != v for k, v in fields.items()):
         raise ValueError(f"Task, model or prompt changed for {task.id} {arm}")
 
     saved = {k: row.get(k) for k in METRICS}
+    if row.get("no_guardian"):
+        saved["no_guardian"] = True
     saved["session"] = digest(row["session"]) if row.get("session") else None
     if row["status"] == "error":
         saved["model_mismatch"] = row.get("model") != header["model"]
@@ -203,6 +209,8 @@ def read_trial(path, task, arm, header):
                       feedback=digest(call["result"]) if "result" in call else None)
         result = call.get("result", "")
         if call.get("error") and result.startswith("Guardian "):
+            if header.get("no_guardian"):
+                raise ValueError("Unexpected Guardian event on an opt-out run")
             if not result.startswith(f"Guardian could not review this {call['tool']} call, so it was blocked:"):
                 raise ValueError(f"Unclassified client rejection for {task.id}")
             # An unavailable review service stops the call before dispatch.
@@ -247,7 +255,10 @@ def _inputs(header):
     if "environments" in header and header["environments"] != {"before": "raw", "after": "emend"}:
         raise ValueError("Unknown environment assignment")
     tasks = {t.id: t for t in choose(header["splits"], header["seed"], **header.get("selection", {}))}
-    plan = schedule(tasks.values(), header["seed"])
+    if "no_guardian" in header and header["no_guardian"] is not True:
+        raise ValueError("Invalid Pi sandbox settings")
+    plan = schedule(tasks.values(), header["seed"], task_ids=header.get("task_ids"))
+    tasks = {p["id"]: tasks[p["id"]] for p in plan}
     if "after_reminder" in header and (any(t.language != "lean" for t in tasks.values())
             or header["after_reminder"] != sha256(REMINDER.read_bytes()).hexdigest()):
         raise ValueError("Different reminder policy or non-Lean task")
@@ -260,7 +271,8 @@ def export(root, destination):
     """Export a complete, checksummed archive. Never publish the raw Pi logs."""
     header = json.loads((root / "protocol.json").read_bytes())
     plan = header.pop("schedule")
-    header.update(schedule_hash=digest(plan), runtimes={}, splits=sorted({p["split"] for p in plan}))
+    header.setdefault("splits", sorted({p["split"] for p in plan}))
+    header.update(schedule_hash=digest(plan), runtimes={})
     tasks, plan = _inputs(header)
     if {int(p.name) for p in root.iterdir() if p.is_dir()} != set(range(len(plan))):
         raise ValueError("Missing or extra pair directories")
@@ -281,7 +293,8 @@ def export(root, destination):
                     raise ValueError(f"Changed outcome in {folder}")
                 pair[arm] = row
             records.append(pair)
-    validate(records, plan, header["thinking"], header.get("retries"), reminder="after_reminder" in header)
+    validate(records, plan, header["thinking"], header.get("retries"),
+             reminder="after_reminder" in header, no_guardian=header.get("no_guardian"))
     header["records_hash"] = digest(records)
     # Pi echoes arguments in the model's field order on validation errors.
     # Sorting their keys would change that feedback during offline replay.
@@ -297,7 +310,7 @@ def load(path):
         raise ValueError("Changed results archive")
     tasks, plan = _inputs(header)
     rows, excluded = validate(records, plan, header["thinking"], header.get("retries"),
-                              reminder="after_reminder" in header)
+                              reminder="after_reminder" in header, no_guardian=header.get("no_guardian"))
     return header, tasks, rows, excluded
 
 

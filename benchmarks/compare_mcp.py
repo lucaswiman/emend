@@ -25,6 +25,14 @@ from benchmarks.agent import run
 run.run_agent = runpy.run_path(sys.argv.pop(1))["run_agent"]
 if policy := sys.argv.pop(1):
     run.run_agent = runpy.run_path(policy)["attach"](run.run_agent)
+if sys.argv.pop(1) == "--no-guardian":
+    observe = run.run_agent
+    def isolated(args, **kwargs):
+        if args[0] != "pi-sandbox" or "--rw" in args[:args.index("--")]:
+            raise ValueError("Expected the isolated Pi benchmark launcher")
+        result = observe([args[0], "--no-guardian", *args[1:]], **kwargs)
+        return dict(result, no_guardian=True)
+    run.run_agent = isolated
 sys.exit(run.main())
 """
 REMINDER = Path(__file__).with_name("proof_reminder.py").resolve()
@@ -88,7 +96,7 @@ def choose(splits, seed, languages=None, per_suite=None, suites=None):
             for t in sorted(values, key=lambda t: digest([seed, "sample", t.id]))[:per_suite]]
 
 
-def schedule(tasks, seed):
+def schedule(tasks, seed, *, task_ids=None):
     """Balanced order in each stratum, stable across input order and Python versions."""
     groups = defaultdict(list)
     seen = set()
@@ -103,6 +111,13 @@ def schedule(tasks, seed):
         for j, name in enumerate(sorted(ids, key=lambda k: digest([seed, "arm", k]))):
             order = ARMS[::-1] if (j + offset) % 2 else ARMS
             pairs.append(dict(id=name, split=group[0], order=list(order)))
+    # Filter after balancing. A diagnostic rerun must preserve the original
+    # order within each pair, even when the remaining stratum has one task.
+    if task_ids is not None:
+        wanted = set(task_ids)
+        if not wanted or len(wanted) != len(task_ids) or not wanted <= seen:
+            raise ValueError("Expected distinct task IDs from the selected schedule")
+        pairs = [p for p in pairs if p["id"] in wanted]
     return sorted(pairs, key=lambda p: digest([seed, "order", p["id"]]))
 
 
@@ -160,6 +175,9 @@ def main():
     parser.add_argument("--languages", nargs="+", choices=["lean", "python", "rust", "typescript"])
     parser.add_argument("--suites", nargs="+", help="Include only these suites in the selected splits")
     parser.add_argument("--per-suite", type=int, help="Sample this many tasks per split, language and suite")
+    parser.add_argument("--task-id", action="append", help="Keep this exact task from the schedule. Repeatable.")
+    parser.add_argument("--no-guardian", action="store_true",
+                        help="Use pi-sandbox's per-run --no-guardian option for both isolated clients")
     parser.add_argument("--thinking", default="low", choices=THINKING)
     parser.add_argument("--after-thinking", choices=THINKING, help="Override reasoning for the after arm only")
     parser.add_argument("--after-reminder", action="store_true",
@@ -184,7 +202,7 @@ def main():
     if args.suites:
         selection["suites"] = args.suites
     try:
-        plan = schedule(choose(splits, args.seed, **selection), args.seed)
+        plan = schedule(choose(splits, args.seed, **selection), args.seed, task_ids=args.task_id)
     except ValueError as exc:
         parser.error(str(exc))
     if not plan:
@@ -199,6 +217,12 @@ def main():
                     implementations={a: identity(p, *splits) for a, p in versions.items()})
     if selection:
         protocol["selection"] = selection
+    if args.task_id:
+        # The retained tasks may cover only a subset of the input splits.
+        protocol["splits"] = sorted(splits)
+        protocol["task_ids"] = sorted(args.task_id)
+    if args.no_guardian:
+        protocol["no_guardian"] = True
     if args.after_reminder:
         protocol["after_reminder"] = sha256(REMINDER.read_bytes()).hexdigest()
     environments = dict(before=args.before_env, after="emend")
@@ -226,7 +250,8 @@ def main():
             environment = environments[arm]
             policy = str(REMINDER) if arm == "after" and args.after_reminder else ""
             result = checkout(
-                versions[arm], _OBSERVER, str(observer), policy, "--long", "--arms", environment, "--jobs", "1",
+                versions[arm], _OBSERVER, str(observer), policy, "--no-guardian" if args.no_guardian else "",
+                "--long", "--arms", environment, "--jobs", "1",
                 "--tasks", name, "--suite", suite, "--language", language, "--split", spec["split"],
                 "--thinking", level, "--model", args.model, "--seed", str(args.seed), "--out", str(out),
             )

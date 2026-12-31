@@ -54,6 +54,17 @@ def test_challenge_comparison_does_not_change_the_original_all_schedule():
     header = dict(release=release("challenge"), splits=splits, seed=seed,
                   schedule_hash=digest(plan), budget=LONG)
     assert _inputs(header) == ({t.id: t for t in tasks}, plan)
+    # Rerun these tasks in their original order, including which arm goes first.
+    subset = plan[2:9:2]
+    ids = [p["id"] for p in reversed(subset)]
+    assert schedule(tasks, seed, task_ids=ids) == subset
+    partial = dict(header, task_ids=sorted(ids), schedule_hash=digest(subset), no_guardian=True)
+    assert _inputs(partial) == ({t.id: t for t in tasks if t.id in ids}, subset)
+    for invalid in (["missing"], ids * 2, []):
+        with pytest.raises(ValueError):
+            schedule(tasks, seed, task_ids=invalid)
+    with pytest.raises(ValueError):
+        _inputs(dict(partial, no_guardian="false"))
     with pytest.raises(ValueError, match="curriculum"):
         _inputs(dict(header, release=release()))
 
@@ -387,11 +398,21 @@ def test_export_checks_fixture_hashes_and_preserves_only_public_actions(tmp_path
     saved = read_trial(tmp_path, task, "after", header)
     assert "private" not in str(saved)
     assert saved["actions"][0]["name"] == "read"
+    with pytest.raises(ValueError, match="sandbox"):
+        read_trial(tmp_path, task, "after", dict(header, no_guardian=True))
+    (trial / "result.json").write_text(json.dumps(dict(row, no_guardian=True)))
+    with pytest.raises(ValueError, match="sandbox"):
+        read_trial(tmp_path, task, "after", header)
+    opt_in = dict(header, no_guardian=True)
+    assert read_trial(tmp_path, task, "after", opt_in)["no_guardian"] is True
     interrupted = dict(tool="mcp__emend__read", args={"offset": 3}, error=True,
                        result="Guardian could not review this mcp__emend__read call, so it was blocked: offline")
     (trial / "result.json").write_text(json.dumps(dict(row, calls=[interrupted])))
     event, = read_trial(tmp_path, task, "after", header)["actions"]
     assert "arguments" not in event and event["client_interruption"] == "review_unavailable"
+    (trial / "result.json").write_text(json.dumps(dict(row, no_guardian=True, calls=[interrupted])))
+    with pytest.raises(ValueError, match="Guardian"):
+        read_trial(tmp_path, task, "after", opt_in)
     for key in ("system", "task_hash", "end", "model", "arm"):
         (trial / "result.json").write_text(json.dumps({**row, key: "wrong"}))
         with pytest.raises(ValueError):
@@ -451,7 +472,8 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
             "--out", str(root), "--limit", "1", "--after-thinking", "off", "--retries", "2",
             "--split", split]
     if control == "raw":
-        args.extend(["--before-env", control])
+        task_id = compare_mcp.choose([split], 8817)[0].id
+        args.extend(["--before-env", control, "--task-id", task_id, "--no-guardian"])
     if control == "reminder":
         args.extend(["--after-reminder", "--languages", "lean"])
     monkeypatch.setattr(sys, "argv", args)
@@ -459,6 +481,7 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
 
     def fake_runner(path, code, *flags):
         from subprocess import CompletedProcess
+        assert flags[2] == ("--no-guardian" if control == "raw" else "")
         sent[path.name] = flags[flags.index("--thinking") + 1]
         arm = flags[flags.index("--arms") + 1]
         assert arm == ("raw" if path.name == "before" and control == "raw" else "emend")
@@ -483,10 +506,71 @@ def test_arm_specific_protocol_keeps_original_order_and_pins_launcher(tmp_path, 
     assert header.get("environments", {}).get("before", "emend") == ("raw" if control == "raw" else "emend")
     assert ("after_reminder" in header) == (control == "reminder")
     assert header["launcher"] == compare_mcp.launcher()
+    if control == "raw":
+        assert header["no_guardian"] is True and header["task_ids"] == [task_id]
+        assert header["splits"] == [split]
+        assert len(header["schedule"]) == 1 and header["schedule"][0]["id"] == task_id
+        monkeypatch.setattr(sys, "argv", [*args[:-1], "--resume"])
+        with pytest.raises(SystemExit):
+            compare_mcp.main()
+    else:
+        assert "no_guardian" not in header
     monkeypatch.setattr(sys, "argv", [*args, "--resume"])
     monkeypatch.setattr(compare_mcp, "launcher", lambda: {"pi": "different"})
     with pytest.raises(SystemExit):
         compare_mcp.main()
+
+
+def test_targeted_export_rebuilds_selection_before_narrowing_splits(monkeypatch, tmp_path):
+    import json
+    from benchmarks import compare_mcp, compare_results
+    from benchmarks.agent.curriculum import release
+    from benchmarks.agent.run import LONG
+
+    splits, seed = ["dev", "test", "train"], 837421
+    selected = {"suites": ["topology", "migration"]}
+    tasks = compare_mcp.choose(splits, seed, **selected)
+    chosen = next(t for t in tasks if t.split == "train")
+    plan = compare_mcp.schedule(tasks, seed, task_ids=[chosen.id])
+    header = dict(splits=splits, selection=selected, task_ids=[chosen.id], schedule=plan,
+                  release=release(), budget=LONG, seed=seed, thinking="low")
+    (tmp_path / "protocol.json").write_text(json.dumps(header))
+    d = tmp_path / "0/0"
+    d.mkdir(parents=True)
+    (d / "status.json").write_text(json.dumps(dict.fromkeys(plan[0]["order"], "ok")))
+    monkeypatch.setattr(compare_results, "read_trial", lambda p, t, a, h: _observed(a, 10, True))
+    output = tmp_path / "targeted.jsonl.gz"
+    compare_results.export(tmp_path, output)
+    restored, by_id, _, _ = compare_results.load(output)
+    assert restored["splits"] == splits and list(by_id) == [chosen.id]
+
+
+def test_optional_sandbox_flag_reaches_only_the_isolated_pi_client(monkeypatch, tmp_path):
+    import sys
+    from benchmarks import compare_mcp
+    from benchmarks.agent import run
+
+    observer = tmp_path / "observer.py"
+    observer.write_text("def run_agent(args, **kwargs): return dict(args=args, **kwargs)\n")
+    monkeypatch.setattr(run, "run_agent", None)
+    prefix = ["pi-sandbox", "--ro", "ipc", "--mcp", "emend=bridge", "--"]
+
+    def launch():
+        assert sys.argv == ["compare", "--long"]
+        result = run.run_agent([*prefix, "--print"], timeout=123)
+        assert result["args"] == ["pi-sandbox", "--no-guardian", *prefix[1:], "--print"]
+        assert result["timeout"] == 123
+        assert result["no_guardian"] is True
+        for unsafe in (["pi", "--"], ["pi-sandbox", "--rw", "project", "--"]):
+            with pytest.raises(ValueError):
+                run.run_agent(unsafe)
+        return 0
+
+    monkeypatch.setattr(sys, "argv", ["compare", str(observer), "", "--no-guardian", "--long"])
+    monkeypatch.setattr(run, "main", launch)
+    with pytest.raises(SystemExit) as stopped:
+        exec(compare_mcp._OBSERVER, {})
+    assert stopped.value.code == 0
 
 
 def test_pi_preflight_requires_the_exact_client_error_and_matching_schema():

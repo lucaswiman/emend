@@ -355,6 +355,36 @@ sessions in `multiple_replies`, charge all reported tokens and submit
 nothing to the grader. A missing or inconsistent usage record still
 stops the audit.
 
+#### Repeating an interrupted pair
+
+For a separate diagnostic run, use the current comparison controller
+with the same two worker revisions, split, filters, model and seed.
+`--task-id` takes the full ID and can be repeated. It filters *after*
+balancing the schedule, preserving which condition ran first. Choose
+a new directory. This leaves the original recordings and scores intact.
+
+```bash
+# $task_id is a full ID from the original challenge protocol.
+python -m benchmarks.compare_mcp --before "$base/780b469" --after "$base/780b469" \
+    --before-env raw --split challenge --seed 932641 --model "$model" \
+    --thinking low --jobs 1 --retries 0 --task-id "$task_id" \
+    --no-guardian --out "$out/diagnostic"
+```
+
+Here `--no-guardian` selects the sandbox launcher's per-run option for
+both Pi clients. The benchmark still uses a fresh sandbox and an isolated
+worker per session. This option requires a compatible `pi-sandbox` and
+has no effect on the user's global settings. Pi's `--no-approve` is a
+different flag. The protocol records the choice and prevents changing
+it on resume. Leave it out to reproduce the earlier experiments.
+
+For a targeted run, use the current `benchmarks.compare_mcp` and
+`benchmarks.compare_results` modules together when exporting. To check
+older starter prompts, copy those two modules into a separate controller
+snapshot of `84d36df` before export. A change to the sandbox options or
+a fresh sample warrants reporting the new result separately, including
+the tokens spent on both attempts.
+
 #### Trying a single program first
 
 After studying the challenge we defined a second analysis for the original
