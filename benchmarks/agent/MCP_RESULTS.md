@@ -93,6 +93,68 @@ was 14.76%. There were no retries. Independent grading confirmed all
 328 outcomes and 667 rejections. Replay matched 326 sessions directly
 and the remaining two with Pi argument checks.
 
+## Harder challenges
+
+### Revised file instructions and lookup
+
+We froze the selected policy before Luna first saw the 73 challenge
+tasks. The [paired run](results/mcp/challenge-low.jsonl.gz) used low
+reasoning with specialized tools on both sides. Only the file-editing
+system messages changed. For Lean we retained the original prompt and
+fixed search for implicit imports and overlapping terms.
+
+| Tasks | Solved before → after | Wins / losses | Total tokens before → after |
+|---|---:|---:|---:|
+| Lean, Mathlib only (37) | 3 → 8 | 6 / 1 | 4,732,920 → 3,417,340 |
+| Python (12) | 8 → 11 | 4 / 1 | 86,068 → 139,910 |
+| Rust (12) | 6 → 11 | 5 / 0 | 136,483 → 226,877 |
+| TypeScript (12) | 8 → 11 | 3 / 0 | 117,655 → 189,676 |
+| **Total (73)** | **25 → 41** | **18 / 2** | **5,073,126 → 3,973,803** |
+
+Across 49 families the solve rate rose by 21.92 percentage points
+(95% family bootstrap interval 11.27 to 32.47). Total tokens fell by
+21.67% (0.63% to 39.39%). The 23 shared successes used 46.76% fewer
+tokens. Five interrupted pairs on four tasks were replaced in full.
+Scoring only the first attempts gives 25 → 42. Including all metered
+tokens from the superseded pairs gives a 20.26% saving.
+
+**File editing.** Luna attempted structural rewrites on 29 → 36 tasks
+and solved 22 → 33. The gain was 30.56 percentage points across 12
+families (16.67 to 44.44). Total usage went **up 63.57%**. Three
+unsolved sessions accounted for 304,861 of the revised 556,463 tokens.
+The 21 shared successes cost 28.79% less.
+
+**Proofs.** The gain of 13.51 points has a 95% interval of 0.00 to
+27.03. Luna solved 0 → 1 by call four, 1 → 3 by call eight, 2 → 8 by
+call sixteen and 3 → 8 by call forty. Both sides had the same 16-proof
+allowance. Twenty-nine theorems still defeated the revised agent.
+
+We replayed each side’s 37 Lean transcripts on the opposite build.
+On each side 20 matched and 17 first differed at a lookup. All three
+original successes and seven of the eight revised successes had
+matching feedback. Five of the six gains and the single loss occurred
+on tasks where **both** transcripts reproduced on the opposite build.
+The solve counts alone are weak evidence for a causal effect from
+the search changes. The one revised success with changed feedback was
+`finiteDimensional_iff_real_image`. The second call returned three close
+names in 173 characters instead of 1,583 characters of signatures.
+Both builds returned the same `Module.finBasis` signature at call seven.
+
+The independent grader checked 145 submissions and 890 rejected proofs.
+On the original runtimes 143 sessions replayed exactly, two more matched
+after reproducing Pi’s argument checks, and one had a scoring difference.
+On `rust/editing/rolling` Luna reached the passing file on call two, kept
+editing and restored the same file on call forty. That file independently
+passed. The Pi session hit its call limit and retained zero credit under
+the [recorded protocol](MCP_PROTOCOL.md#rebuild-and-replay-both-sides).
+
+After seeing that case, we [tested a silent stop](MCP_PROTOCOL.md#replaying-the-challenge)
+at the first passing public check. Replaying all 36 revised programs
+cut seven sessions short and reduced the number of tool calls from 206
+to 161. Hidden grades improved from 33 to 34, with no losses here.
+Public checks can miss errors. We kept the original scores and left
+the stop out of the policy.
+
 ## Eight complete comparisons
 
 Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The last five use the earlier assisted harness at low as the baseline.

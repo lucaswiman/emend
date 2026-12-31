@@ -203,6 +203,8 @@ the assisted arm of `completion-low`, and the challenge with both arms
 of `challenge-control`. Do not pick between the two challenge studies
 after seeing the no-tools results.
 
+Use the [snapshot builder](#rebuild-and-replay-both-sides) with revision
+`2f0c999`. The launcher and system messages must match the recorded run.
 Run Pi at low reasoning in a new sandbox with no workspace, no tools or
 session history. Give Luna the same system message and task as the
 local direct policy. Request a single JSON object containing the proof
@@ -221,6 +223,10 @@ and budget spent. This comparison estimates the value of the full loop.
 Use `challenge-control` to isolate the specialized tools.
 
 ```bash
+d=$(realpath benchmarks/agent/results/mcp)
+(
+cd "$base/2f0c999"
+source .venv-rl/bin/activate
 for split in dev test challenge train; do
     python -m benchmarks.direct_pi run --split "$split" --jobs 3 --out "$base/direct-$split"
 done
@@ -233,6 +239,7 @@ for arm in before after; do
     python -m benchmarks.direct_pi check "$base/direct-challenge/episodes.jsonl.gz" \
         --replay --against "$d/challenge-control.jsonl.gz" --arm "$arm"
 done
+)
 ```
 
 A second invocation on the same unfinished output path reuses saved replies
@@ -267,6 +274,76 @@ PY
 For replay use `--checkout "$base/challenge-base"` for that side. For
 `challenge-control` use the selected snapshot for both sides. Both series
 check the challenge lock independently of the original 855 tasks.
+
+### Replaying the challenge
+
+For a descriptive check of changed Lean feedback, replay each arm on the
+opposite build. Use the current controller, `build_mcp_snapshot 780b469`
+and the [challenge control](#building-the-challenge-control). The commands
+below intentionally return a nonzero status when feedback differs. Check
+the reported task IDs and distinguish changes at `lookup` from any other
+mismatch.
+
+```bash
+mapfile -t lean_args < <(python - <<'PY'
+from benchmarks.agent.curriculum import select
+for t in select(split="challenge", language="lean"):
+    print("--task", t.id, sep="\n")
+PY
+)
+test "${#lean_args[@]}" = 74
+archive="$d/challenge-low.jsonl.gz"
+python -m benchmarks.replay_mcp "$archive" --arm before "${lean_args[@]}" --pi-client \
+    --checkout "$base/780b469" \
+    --compare-build b5f8e119d0866c77a151992dfc9bd966031840240992cea5f7272499f8e966b2 || echo 'Check differences above'
+python -m benchmarks.replay_mcp "$archive" --arm after "${lean_args[@]}" --pi-client \
+    --checkout "$base/challenge-base" \
+    --compare-build c07d3b60e06e3b358937226c281e734d4c8bf41336f732047b817d40b62105eb || echo 'Check differences above'
+```
+
+After observing a call-limit failure we also replayed the revised programs
+until the first passing public check or the last recorded action. This
+is a post hoc analysis. Each prefix receives a fresh hidden grade. No new
+model outputs are involved. Run in the pinned environment.
+
+```bash
+archive=$(realpath "$archive")
+(
+cd "$base/780b469"
+export PYTHONPATH="$PWD/src"
+.venv-rl/bin/python - "$archive" <<'PY'
+from benchmarks.agent.curriculum import digest
+from benchmarks.agent.rl import EmendEnv
+from benchmarks.compare_results import load
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sys
+
+header, tasks, pairs, _ = load(Path(sys.argv[1]))
+def first(pair):
+    task, row = tasks[pair["id"]], pair["after"]
+    events = row["actions"]
+    with EmendEnv(split=task.split, language=task.language, suite=task.suite, arm="emend", seed=header["seed"]) as env:
+        env.reset(options={"id": task.id})
+        for i, event in enumerate(events, 1):
+            action = dict(name=event["name"], arguments=event["arguments"])
+            obs, score, done, cut, _ = env.step(action)
+            assert obs["error"] == event["error"] and digest(obs["result"]) == event["feedback"]
+            if obs["result"].endswith("\nPublic checks passed."):
+                break
+        if not done and not cut:
+            _, score, *_ = env.step({"name": "finish"})
+        assert env.trace()["runtime"] == dict(header["runtimes"][task.language],
+                                              implementation=header["implementations"]["after"])
+    return Counter(tasks=1, calls=i, saved=len(events)-i, shortened=int(i < len(events)), solved=int(score),
+                   gained=int(score and not row["verified"]), lost=int(row["verified"] and not score))
+
+with ThreadPoolExecutor(2) as pool:
+    print(sum(pool.map(first, (p for p in pairs if tasks[p["id"]].language != "lean")), Counter()))
+PY
+)
+```
 
 ### Final replication
 
