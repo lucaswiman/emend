@@ -111,6 +111,18 @@ def toolchain(project: Path):
     return binary, libs
 
 
+def mathlib_sources(search: list[Path]) -> Path | None:
+    """Match sources to the first compiled Mathlib in Lean's search path."""
+    for lib in search:
+        if not (lib / "Mathlib").is_dir():
+            continue
+        if lib.parts[-4:] != (".lake", "build", "lib", "lean"):
+            return None
+        source = lib.parents[3] / "Mathlib"
+        return source if source.is_dir() and not source.is_symlink() else None
+    return None
+
+
 def _checked(cmd, data: bytes) -> bytes:
     result = subprocess.run(cmd, input=data, capture_output=True, timeout=180)
     if result.returncode:
@@ -130,17 +142,23 @@ def solve(args, task: str, prompt: str | None):
         f"\nEdit only the target proof in {target.relative}. A successful prove call saves it. "
         f"Use up to {args.max_calls} tools, including up to {args.attempts} calls to prove. "
         "The final file will be verified independently.")
+    lean = toolchain(project)
+    sources = mathlib_sources(lean[1])
+    mounts = []
+    if sources and sources != project / "Mathlib" and not target.path.is_relative_to(sources):
+        mounts.append((sources, "/mathlib"))
+        system += (" Mathlib sources are read-only under /mathlib for search or rg."
+                   " Use signatures to check exact names against the imports.")
     flags = agent_args(args.model, args.thinking, system, task + "\n\n" + target.statement + " by sorry")
     with tempfile.TemporaryDirectory(prefix="emend-proof-") as tmp:
         folder = Path(tmp) / "work"
         source = target.stage(folder)
-        lean = toolchain(project)
         index = Path(tmp) / "catalog"
         index.write_bytes(_checked([*compiler_box(folder, lean=lean), "--", "lean", "--run", str(tool),
                                     "--stdin"], target.masked))
-        server = project_server(compiler_box(folder, lean=lean, writable=True),
+        server = project_server(compiler_box(folder, lean=lean, writable=True, mounts=mounts),
                                 target=target.selector, catalog=index, attempts=args.attempts)
-        native = compiler_box(folder, lean=lean, writable=True, emend=False)
+        native = compiler_box(folder, lean=lean, writable=True, emend=False, mounts=mounts)
         with workspace(native, server, condition="lean",
                        max_calls=args.max_calls, max_output=args.max_output) as prefix:
             result = run_agent([*prefix, *flags], timeout=args.timeout,

@@ -197,6 +197,48 @@ def test_pi_proof_timeouts_are_failed_candidates(monkeypatch):
         grade_proof("by trivial", verify_edit=True)
 
 
+@pytest.mark.parametrize("layout", ["dependency", "project", "compiled-only", "symlink", "target"])
+def test_pi_proof_shares_only_dependency_sources(tmp_path, monkeypatch, layout):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from emend import pi_lean, pi_workspace
+
+    package = tmp_path if layout == "project" else tmp_path / ".lake/packages/mathlib"
+    lib = package / ".lake/build/lib/lean"
+    (lib / "Mathlib").mkdir(parents=True)
+    sources = package / "Mathlib"
+    if layout == "symlink":
+        sources.symlink_to(tmp_path, target_is_directory=True)
+    elif layout != "compiled-only":
+        sources.mkdir()
+    path = (sources if layout == "target" else tmp_path) / "Task.lean"
+    path.write_text("theorem trial : True := by trivial\n")
+    args = SimpleNamespace(project=tmp_path, proof=f"{path.relative_to(tmp_path)}::trial[proof]",
+                           model="test", thinking="low", attempts=4, timeout=10,
+                           max_calls=40, max_output=12000)
+
+    monkeypatch.setattr(pi_lean, "toolchain", lambda project: (tmp_path / "lean/bin/lean", [lib]))
+    monkeypatch.setattr(pi_lean, "_checked", lambda cmd, data: b"")
+    workers = []
+
+    def workspace(native, server, **kwargs):
+        workers.extend((native, server))
+        return nullcontext([])
+
+    monkeypatch.setattr(pi_workspace, "workspace", workspace)
+    monkeypatch.setattr(pi_lean, "run_agent", lambda flags, **kw: dict(status="timeout", flags=flags))
+    result = pi_lean.solve(args, "prove it", None)
+    system = result["flags"][result["flags"].index("--system-prompt") + 1]
+    assert ("/mathlib" in system.split()) == (layout == "dependency")
+    assert len(workers) == 2
+    for cmd in workers:
+        if layout == "dependency":
+            i = cmd.index("/mathlib")
+            assert cmd[i - 2:i] == ["--ro-bind", str(sources)]
+        else:
+            assert "/mathlib" not in cmd
+
+
 def test_lean_workers_share_one_read_only_library(tmp_path, monkeypatch):
     from benchmarks.agent import pi_study as study
 

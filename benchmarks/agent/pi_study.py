@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 
 from emend.pi import DEFAULT_MODEL, agent_args, run_agent
+from emend.pi_lean import mathlib_sources
 from emend.pi_workspace import check_menu, menu, project_server, tool_worker, workspace
 from benchmarks.compare_mcp import THINKING, launcher, run_pair, validate_meter
 
@@ -102,9 +103,8 @@ def boxes(folder, task, condition):
 
     shared = []
     if task.language == "lean":
-        root = next(p for p in _lean_paths(False) if (p / "Mathlib").is_dir())
-        source = root.parents[3] / "Mathlib"
-        if not source.is_dir():
+        source = mathlib_sources(_lean_paths(False))
+        if source is None:
             raise ValueError("Use the pinned Mathlib checkout with sources and compiled libraries")
         shared = ["--ro-bind", str(source), "/mathlib"]
 

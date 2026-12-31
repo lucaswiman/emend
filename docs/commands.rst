@@ -540,6 +540,14 @@ Lean proof. Both focused modes use disposable workspaces. The latter adds
 saves the proof in the staged file. A fresh verifier checks the final
 proof before publication.
 
+When a Lake dependency provides both compiled Mathlib and its source tree,
+``--proof`` mounts that tree read-only at ``/mathlib`` for Pi and emend.
+Use ``search(query="isOpen_iUnion", path="/mathlib")`` to find a definition
+without building an index. A source match can come from a module outside
+the current imports. Use ``signatures`` to check exact names in Lean and
+``lookup`` to search by concepts. The first broader lookup builds an
+in-memory index of imported theorems for that session.
+
 For example, to migrate a call from end coordinates to lengths, rewrite
 ``interval($START, $END)`` as ``span($START, ($END) - ($START))`` if the end
 is exclusive and the arguments have no side effects. Inspect the diff
