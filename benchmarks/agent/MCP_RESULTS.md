@@ -245,6 +245,82 @@ to 161. Hidden grades improved from 33 to 34, with no losses here.
 Public checks can miss errors. We kept the original scores and left
 the stop out of the policy.
 
+## CarveLean paper control
+
+We ran **GPT-6 Luna at low reasoning** on three CarveLean notes. For
+each, we asked Luna to formalize the whole note from an empty Lean
+file. Separately we supplied definitions and fixed theorem statements,
+one per session, and asked for proofs. We repeated both tests with the
+informal proof blocks removed. We kept the abstracts, definitions,
+statements and other prose. This evaluation is separate from the gym
+and the [Qwen3-1.7B comparison](LOCAL.md).
+
+| Task | Fixed goals | Mathematical content |
+|---|---:|---|
+| Alternating closures | 4 | Show that iterating two monotone, inflationary maps on subsets of a finite set reaches the least common fixed point above the starting set. |
+| Stern–Brocot mediants | 4 | Prove a determinant invariant along tree paths and use it to show strict ordering and coprimality. |
+| Finite worklist | 3 | Show that expanding the reachable set stabilizes within the vertex count and captures every reachable vertex. |
+
+### Fixed statements
+
+| Input | Tools | Verified / 11 | Closed / 11 | Tool calls | Total tokens |
+|---|---|---:|---:|---:|---:|
+| Proof blocks removed | None | 2 | 1 | 0 | 17,155 |
+| Proof blocks removed | Basic | 6 | 4 | 90 | 482,244 |
+| Proof blocks removed | Assisted | 6 | 4 | 118 | 538,344 |
+| Full paper | None | 2 | 1 | 0 | 18,501 |
+| Full paper | Basic | 7 | 5 | 70 | 327,600 |
+| Full paper | Assisted | 8 | 7 | 74 | 293,297 |
+
+A **verified** proof can use earlier claims as hypotheses. A **closed**
+result also requires proofs of all prerequisites from the same arm and
+input. We recompiled the terms in dependency order with Lean 4.37.1 and
+`Init` only. Independently checked reference proofs were hidden from the
+agent. CarveLean's 15 automation attempts per goal solved one of the 11
+goals. Some tactics were unavailable under these imports.
+
+The one-answer control had no tools or feedback. Both interactive
+arms used the emend MCP with the same system prompt. Basic tools
+provided `prove` with Lean diagnostics and `signatures` to check exact
+names. Its `lookup` had an empty project catalog. Assistance added
+`goals` and extended `lookup` to search imported declarations.
+
+Eight claims had their own informal proof blocks. Showing the full
+paper changed results on those eight from 0 → 0 in one answer,
+4 → 5 with basic tools and 4 → 6 with assistance. No arm solved either
+cardinality bound. Across both views, basic tools led 9 to 6 by call
+four. By call 16 and at the end, assisted tools led 14 to 13. Three
+related notes and one sample per condition give little evidence of a
+general advantage from a single extra solve.
+
+### Whole papers
+
+**None of 18 whole-paper attempts** faithfully formalized every result.
+Basic tools could replace the file and receive Lean diagnostics.
+Assistance added reading, literal editing, undo and structural rewrites.
+Three final files compiled. Manual review found that two had no
+declarations and one proved only part of a note.
+
+With statements supplied, assisted Luna proved all four mediant-tree
+claims. The assembled file passed Lean with standard axioms. The four
+sessions used 31 calls, 25 proof proposals and 119,837 tokens in total.
+A whole-paper session had one budget and had to choose representations
+and statements. A comparison under a matched total budget remains open.
+
+CarveLean's earlier whole-paper experiment used a different controller
+and four 3,072-token steps per note. Its carved 48×768 model and its
+uncarved teacher each finished with empty files on all three notes.
+Neither has a score here on the fixed statements.
+
+### Accounting
+
+We ran 84 fresh sessions without retries, each limited to 900 seconds,
+12,000 output tokens checked per message and up to 40 calls. Fixed
+proof tasks allowed 16 proposals. Two output stops and one session
+error counted as failures. Total metered usage was 2,065,035 tokens.
+All 398 tool calls replayed. A fresh Lean process confirmed all 285
+rejected proposals. We report only aggregates for this evaluation.
+
 ## Eight complete comparisons
 
 Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The last five use the earlier assisted harness at low as the baseline.
