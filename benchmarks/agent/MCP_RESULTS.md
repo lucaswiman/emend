@@ -122,6 +122,69 @@ This is a useful baseline for the cost of interactive programming.
 
 ## Harder challenges
 
+### Same model and prompt with basic or specialized tools
+
+We ran [another 73 pairs](results/mcp/challenge-control.jsonl.gz) with
+the selected revision and low reasoning on both sides. The `raw` arm
+already had public checks, literal edits, proof submission and basic
+search. The `emend` arm added structural rewrites, repeated-call summaries
+and the specialized Lean retrieval tools. The separate
+[one-answer run](results/one-answer/direct-challenge.jsonl.gz) used the
+same tasks and launcher at a different time.
+
+| Task group | No tools | Basic tools | emend | Basic → emend wins / losses |
+|---|---:|---:|---:|---:|
+| Mathlib only (37) | 0 | 6 | 6 | 2 / 2 |
+| Python (12) | 10 | 6 | 11 | 6 / 1 |
+| Rust (12) | 9 | 5 | 10 | 7 / 2 |
+| TypeScript (12) | 6 | 6 | 12 | 6 / 0 |
+| **All (73)** | **25** | **23** | **39** | **21 / 5** |
+| **Tokens** | **95,848** | **3,588,735** | **3,988,284** | |
+
+**The net gain came entirely from programs.** Compared with basic tools,
+emend gained 21.92 percentage points overall (95% family interval 4.62 to
+37.33). Usage rose by 11.13% (−10.26% to 36.31%), and tokens per verified
+solution fell from 156,032 to 102,264. On the programs alone, 17 → 33 of
+36 solved, a gain of 44.44 points (13.89 to 72.22). Total programming
+tokens fell from 385,392 to 365,969, a 5.04% saving with considerable
+uncertainty (−57.55% to 44.55%). All 36 assisted sessions tried a
+structural rewrite. The basic arm submitted 68 whole-file writes.
+
+**Hard Lean proofs remain hard.** Each tool arm solved six tasks, four
+in common. The solve-rate interval for the difference is −10.81 to
+10.81 points. The selected assisted policy missed 28 statements in both
+of its runs. Across all four interactive arms 27 statements went unsolved.
+For example, the [dense discrete embedding theorem](https://github.com/DRMacIver/topology-by-example/blob/de360b1492ced1ef4763ee28d87023365a06d488/lean/TopologyByExample/Theorems/BanachCK/DiscreteBoundary.lean#L34)
+asks whether the image of a dense embedding from a discrete space into
+a T₁ space is precisely the set of isolated points. The four retained
+sessions tried 64 distinct proofs. Lean rejected all of them.
+
+**Cost matters.** Across the challenge, interactive emend had 15 wins
+and one loss against a single answer, using 41.6 times the tokens. A
+[retrospective test](MCP_PROTOCOL.md#trying-a-single-program-first) on
+programs kept the direct answer when public checks passed and otherwise
+used a fresh tool session. The same 11 failures triggered either fallback.
+
+| Challenge programs (36) | Solved | Total tokens |
+|---|---:|---:|
+| One answer | 25 | 61,089 |
+| Always basic tools | 17 | 385,392 |
+| Always emend | 33 | 365,969 |
+| One answer, then basic tools if needed | 30 | 216,944 |
+| One answer, then emend if needed | 34 | 138,802 |
+
+The emend fallback saved 62.07% over always running emend. No accepted
+public pass failed a hidden check here. This is where we chose the rule.
+The fallback receives a second budget and starts from a clean copy,
+without the first answer. Treat it separately from the single-session scores.
+
+Three provider interruptions led to three complete replacement pairs.
+The first-attempt counts were also 23 → 39. Including superseded usage
+increases the token premium from 11.13% to 13.84%. Independent grading
+verified all 146 retained outcomes and checked 896 rejected proofs.
+All feedback and grades replayed, with 143 exact gym matches and three
+sessions requiring Pi's field checks.
+
 ### Revised file instructions and lookup
 
 We froze the selected policy before Luna first saw the 73 challenge
