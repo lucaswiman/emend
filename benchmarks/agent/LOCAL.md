@@ -68,8 +68,20 @@ All 37 saved episodes replayed exactly. They included one success with
 basic tools and 1,474,888 tokens across all arms. The interrupted request
 had no meter. These observations are excluded from selection and scoring.
 
-Use the same corrected adapter at `abfcff0` for both complete pilots
-and subsequent evaluation. It allows 900 seconds for transport and
+At `abfcff0`, a sampled proof with over 100 errors triggered Lean's
+command-line diagnostic cap. Lean exited before the helper could return
+the rejection. This interrupted the run after 28 saved episodes, including
+one basic and one assisted success, using 2,256,125 tokens. All 28 replayed
+exactly. The partial episode is missing from that count. This second
+interrupted study is also excluded. The verifier now lets Lean report
+all diagnostics and always requires the normal verification receipt.
+
+Use the same build at `8530aef` for both complete pilots and subsequent
+evaluation. The gym implementation hash is
+`19d708ad78049e91fb1d9a4d9ba9e169bdea4f54e48bf0e7d6b685eef1c9cf90`
+and the SHA-256 of `benchmarks/local_mcp.py` is
+`4cb5433f0e0a7eae0f7a51cb196ac82a28356f3d060a1412713323a99e4a1950`.
+The controller allows 900 seconds for transport and
 applies the 900-second episode deadline separately, including time
 spent in the queue. Start both pilots afresh, preserving the full task
 list and greedy seed. Compare greedy against `--sampling qwen` with seed

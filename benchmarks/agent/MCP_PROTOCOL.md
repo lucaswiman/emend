@@ -298,6 +298,20 @@ PY
 sha256sum observations.jsonl
 ```
 
+For the challenge, iterate over `("challenge",)` and replace the final
+count assertion with `assert counts == {"goals": 37, "rewrite": 36, "with_patterns": 36}`.
+Here are the SHA-256 digests of the two-arm observation files. Across the
+928 tasks only the 174 original and 36 challenge file-editing rows changed
+between the earlier and selected builds. In each split all Lean rows
+were identical, as were the 360 standard I/O rows in the original set.
+
+| Split | Build | SHA-256 of `observations.jsonl` |
+|---|---|---|
+| Original | `f410a29` | `c782eb151d5a6ee446f3cac5b8c69a66c128daf23e12d03e7fca8c1d7c001858` |
+| Original | `780b469` | `14fbb25f74268a91ecb18b0a2f0c23f16cdebe020f8a4cd28a33b5ab4a4a705d` |
+| Challenge | `challenge-base` | `953fc285ceb592d6d58a6373bf5e9ef2b6a40f2a7ae344f128daf4cbc9a41926` |
+| Challenge | `780b469` | `a3d57f136efe3af96a69438d47dc8c15c82ebdc525f8d5cc83262056380a1b8b` |
+
 ### Interpreting tool activity
 
 The report includes `tools` (calls by name), `tool_errors` (responses marked as errors by Pi, including argument validation), `sessions_with_tool_errors` and `unanswered_calls` (no response recorded). A negative test or a rejected proof is ordinary feedback. The `rejected_proofs` count tracks the latter separately. A missing match or an edit that returns an explanation in normal text can also require a retry. The counts only cover observable calls and protocol errors. These diagnostics were added after `direct-low`.

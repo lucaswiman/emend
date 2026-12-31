@@ -22,11 +22,12 @@ python -m benchmarks.agent.rl manifest
 python -m benchmarks.agent.results
 ```
 
-The wheel and an independent editable build produced identical native extensions on the test machine. The [training examples](examples/) use the selected completion runtime. Use the current examples from this branch with the build at `780b469` or a checkout with the same implementation digest. For a study, build the specific revisions in the [study protocol](MCP_PROTOCOL.md#frozen-comparisons).
+The wheel and an independent editable build produced identical native extensions on the test machine. For the [training examples](examples/), use the files on this branch with the build at `8530aef` or a checkout with the same implementation digest. We recorded the actions from Luna on `780b469`, then replayed them on the corrected verifier and refreshed the traces. Only the implementation fingerprint changed. For a study, build the specific revisions in the [study protocol](MCP_PROTOCOL.md#frozen-comparisons).
 
 | Use | Revision | Native extension SHA-256 |
 |---|---|---|
-| Completion and local model | `780b469` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
+| Local model and refreshed examples | `8530aef` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
+| Luna completion comparisons | `780b469` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
 | Reviewed runtime | `f410a29` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
 | Selected sampling build | `0905cb3` | `cdae8823f2d005e245306385449d3ccc76681190504dcd47ae6fb44106abbfd2` |
 | Original baseline | `3211595` | `a5096011b07344d7c89bdf0016fb6407f231c453db58756fa544e9dc15480aef` |
