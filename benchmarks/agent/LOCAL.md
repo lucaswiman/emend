@@ -264,6 +264,40 @@ policies. There were too few successes here to rank the interfaces.
   single-answer arm, 86 of 146 proof tasks ended without a complete
   schema-valid answer. All 48 program answers fit the schema.
 
+### A formatting problem on the challenge
+
+All three policies scored **0 / 73**. Assistance used 2.87 times as many
+tokens as basic tools. Most of the extra cost came from programming.
+On 35 of 36 migrations the assisted arm exhausted its 12,000 generated
+tokens partway through a reply. All 36 had attempted a rewrite.
+
+The interface on the [recorded build](REPRODUCE.md#pinned-local-build)
+put the match count on the same line as each suggested pattern. On all
+36 first attempts Qwen copied a complete suggestion into the pattern
+argument, including the count and multiplication sign. Of 78 total
+rewrite attempts, 77 contained that separator and the editor rejected
+all 77. One call changed a file and failed the public checks. The same
+formatting problem affected 27 of 443 rewrites on the primary test.
+
+We changed the source view after freezing the study. Each suggestion is
+now a bare pattern on its own line, still ordered by frequency. This
+affects the first observation and later reads. In a mechanical check on
+the original and challenge curricula we copied each of the 259 suggested
+patterns into the editor and replaced just the callee, keeping its
+arguments. All rewrites matched at least two sites. Undo restored the
+starter every time. This checks the interface only. We have no model
+scores for the new format.
+
+We checked whether dropping the count would have fixed the first
+proposed change. We took the assisted sessions whose first action used
+a complete suggestion line as its pattern, including the count. We
+removed just the prefix, kept the proposed replacement and graded the
+result immediately on a fresh starter. On the primary test, 6 of 14
+attempts changed a file. On the challenge, 21 of 36 did. None passed
+the public checks or the independent grader. Both builds gave the
+same result in this diagnostic. The scored sessions retain all original
+actions.
+
 ### Matched comparisons
 
 A win means only the assisted arm passed in that pair. A loss means
@@ -276,11 +310,15 @@ They describe sensitivity to the sampled families at fixed generations.
 |---|---|---:|---:|---:|---:|
 | Test | vs direct | 99 | 1 / 0 | +0.52 [0, +1.62] | -844.51% [-1173.96, -592.23] |
 | Test | vs basic | 99 | 1 / 2 | -0.52 [-2.42, +1.08] | +17.56% [-5.29, +34.68] |
+| Challenge | vs direct | 49 | 0 / 0 | 0 [0, 0] | -2284.11% [-3741.87, -1253.93] |
+| Challenge | vs basic | 49 | 0 / 0 | 0 [0, 0] | -186.71% [-333.37, -84.08] |
 
 ### Languages and suites
 
 The counts include failures, incomplete replies and late turns. Rows
-overlap. All 48 programming tasks in the primary test are file edits.
+overlap. The program rows on test and challenge are all file edits.
+The challenge proofs all come from the standalone suite and have only
+Mathlib.
 
 | Test | Tasks | Solves, direct / basic / assisted | Tokens, direct / basic / assisted | Wins / losses vs direct | Wins / losses vs basic |
 |---|---:|---:|---:|---:|---:|
@@ -298,6 +336,15 @@ overlap. All 48 programming tasks in the primary test are file edits.
 | Standalone | 20 | 0 / 0 / 0 | 170,975 / 857,233 / 458,239 | 0 / 0 | 0 / 0 |
 | Checkpoints | 12 | 0 / 0 / 0 | 65,021 / 777,401 / 272,728 | 0 / 0 | 0 / 0 |
 
+| Challenge | Tasks | Solves, direct / basic / assisted | Tokens, direct / basic / assisted | Wins / losses vs direct | Wins / losses vs basic |
+|---|---:|---:|---:|---:|---:|
+| All | 73 | 0 / 0 / 0 | 335,781 / 2,792,204 / 8,005,393 | 0 / 0 | 0 / 0 |
+| Programs | 36 | 0 / 0 / 0 | 56,306 / 1,265,939 / 6,886,288 | 0 / 0 | 0 / 0 |
+| Python | 12 | 0 / 0 / 0 | 14,421 / 378,259 / 2,453,162 | 0 / 0 | 0 / 0 |
+| Rust | 12 | 0 / 0 / 0 | 15,372 / 184,264 / 2,157,875 | 0 / 0 | 0 / 0 |
+| TypeScript | 12 | 0 / 0 / 0 | 26,513 / 703,416 / 2,275,251 | 0 / 0 | 0 / 0 |
+| Lean | 37 | 0 / 0 / 0 | 279,475 / 1,526,265 / 1,119,105 | 0 / 0 | 0 / 0 |
+
 ### How the sessions ended
 
 A normal exit can still fail the grader. An incomplete reply failed to
@@ -311,6 +358,9 @@ allowance for another reply.
 | Test | Direct | 108 | 0 | 86 | 0 | 0 | 0 |
 | Test | Basic | 43 | 101 | 49 | 1 | 0 | 0 |
 | Test | Assisted | 38 | 90 | 62 | 3 | 1 | 0 |
+| Challenge | Direct | 50 | 0 | 23 | 0 | 0 | 0 |
+| Challenge | Basic | 38 | 9 | 26 | 0 | 0 | 0 |
+| Challenge | Assisted | 5 | 16 | 52 | 0 | 0 | 0 |
 
 ### Replaying shorter sessions
 
@@ -325,16 +375,21 @@ The savings below compare each arm with its own full run.
 | Test | Basic | Repeats | 119 | 0 / 0 | 2 | 2,873,767 | 78.8% |
 | Test | Assisted | Four | 132 | 0 / 0 | 1 | 1,485,617 | 86.7% |
 | Test | Assisted | Repeats | 109 | 0 / 0 | 1 | 2,585,979 | 76.9% |
+| Challenge | Basic | Four | 47 | 0 / 0 | 0 | 650,328 | 76.7% |
+| Challenge | Basic | Repeats | 19 | 0 / 0 | 0 | 1,210,583 | 56.6% |
+| Challenge | Assisted | Four | 56 | 0 / 0 | 0 | 533,912 | 93.3% |
+| Challenge | Assisted | Repeats | 53 | 0 / 0 | 0 | 1,167,862 | 85.4% |
 
 ### Verification
 
-All 582 evaluation episodes in the tables above replayed in fresh
+All 801 evaluation episodes in the tables above replayed in fresh
 sandboxes without model calls. All observations, grader decisions and
 full-run totals matched. The digests identify the private archives.
 
 | Sample | Archive SHA-256 |
 |---|---|
 | Test | `d9a91d39a286f377eee5fa51a1af8d5e4c99ba07e9aad20415af055e1556dbca` |
+| Challenge | `0c7012aa0e7054c4e9cfcaef829c4bced33fe039514f92f66bdae1d99e1e09d5` |
 
 ## Inference host
 

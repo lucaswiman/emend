@@ -530,7 +530,7 @@ def test_first_observation_contains_only_public_editable_source_and_optional_hin
             obs, _ = env.reset(options={"id": task.id})
             assert obs["prompt"] == task_prompt(task, arm)
             assert source in obs["prompt"] and task.prompt in obs["prompt"]
-            assert ("4 × tag($A)" in obs["prompt"]) == (arm == "emend")
+            assert ("tag($A)" in obs["prompt"].splitlines()) == (arm == "emend")
             assert task.tests not in obs["prompt"] and task.files["public.json"] not in obs["prompt"]
             assert obs["remaining"]["calls"] == 40
             assert "Use read to inspect" not in obs["system"]

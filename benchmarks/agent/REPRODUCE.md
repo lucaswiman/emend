@@ -22,11 +22,12 @@ python -m benchmarks.agent.rl manifest
 python -m benchmarks.agent.results
 ```
 
-The wheel and an independent editable build produced identical native extensions on the test machine. For the [training examples](examples/), use the files on this branch with the build at `8530aef` or a checkout with the same implementation digest. We recorded the actions from Luna on `780b469`, then replayed them on the corrected verifier and refreshed the traces. Only the implementation fingerprint changed. For a study, build the specific revisions in the [study protocol](MCP_PROTOCOL.md#frozen-comparisons).
+The wheel and an independent editable build produced identical native extensions on the test machine. For the eight [training examples](examples/), check out `f30a80b` before building. That commit includes the refreshed examples and the same code as `8530aef`. We recorded the actions from Luna on `780b469`, then replayed them on the corrected verifier. Only the implementation fingerprint changed. For a study, build the specific revisions in the [study protocol](MCP_PROTOCOL.md#frozen-comparisons).
 
 | Use | Revision | Native extension SHA-256 |
 |---|---|---|
-| Local model and refreshed examples | `8530aef` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
+| Local model | `8530aef` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
+| Refreshed training examples | `f30a80b` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
 | Luna completion comparisons | `780b469` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
 | Reviewed runtime | `f410a29` | `1fcb7051e0008945ce8570e4a8448213727468aac2d2c57856fd0c0acc1c1f10` |
 | Selected sampling build | `0905cb3` | `cdae8823f2d005e245306385449d3ccc76681190504dcd47ae6fb44106abbfd2` |
@@ -37,6 +38,8 @@ A different target, compiler, linker or build flags may produce a different bina
 * Python candidates use system `/usr/bin/python3` (3.12.3 here). Rust candidates use `rustc`, edition 2021, linked by `gcc`.
 * For TypeScript put Node 24.19.0 and the `tsc` executable from TypeScript 5.9.3 on `PATH`. The worker uses the compiler package enclosing the resolved script, strict mode, ES2022 and CommonJS. No npm install runs during a task.
 * Lean uses the pinned project below. Python-only episodes and the summary command need no Lean, Node or Pi installation.
+
+The current file editor presents a repeated call as a [copyable pattern](LOCAL.md#a-formatting-problem-on-the-challenge). The recorded builds included counts on the same line. For exact replay, keep the source tree and installed package at the same pinned version. You can [fetch the original commits](MCP_PROTOCOL.md#rebuild-and-replay-both-sides) from the PR. Use a fresh output directory for a new policy on the current interface.
 
 For all-language playback, make sure the controller can find Node and TypeScript after activating the virtual environment. These executables are separate from the Python lock file. With the pinned Node available, one way to prepare `tsc` locally is
 

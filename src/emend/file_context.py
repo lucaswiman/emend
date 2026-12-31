@@ -66,8 +66,10 @@ def _rewrite_hints(path: Path, source: str) -> str:
         if fn.isidentifier() and 1 <= arity <= 8:
             args = ", ".join("$" + c for c in ascii_uppercase[:arity])
             counts[f"{fn}({args})"] += 1
-    calls = [f"{n} × {pattern}" for pattern, n in counts.most_common(6) if n > 1]
-    return "Repeated calls for rewrite(pattern, replacement)\n" + "\n".join(calls) if calls else ""
+    # Keep every suggestion usable verbatim as the pattern argument.
+    calls = [pattern for pattern, n in counts.most_common(6) if n > 1]
+    heading = "Repeated calls for rewrite(pattern, replacement). One pattern per line, most frequent first."
+    return "\n".join([heading, *calls]) if calls else ""
 
 
 def file_view(path: Path, source: str, *, assist: bool) -> str:

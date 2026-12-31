@@ -1170,15 +1170,17 @@ def test_focused_structural_edits_and_undo(tmp_path, filename, source):
     app = file_server(target, lambda: checks.append(1) or "ok")
     tools = {t.name: t.fn for t in app._tool_manager.list_tools()}
     assert set(tools) == {"read", "edit", "write", "undo", "rewrite"}
-    assert "2 × old($A, $B)" in tools["read"]()
-    assert source in tools["read"]()
+    view = tools["read"]()
+    assert source in view
+    pattern = view.splitlines()[-1]
+    assert pattern == "old($A, $B)"
     plain = file_server(target, lambda: "", assist=False)
     raw = {t.name: t.fn for t in plain._tool_manager.list_tools()}
     assert set(raw) == set(tools) - {"rewrite"}
     assert raw["read"]() == source
     assert "No matches" in tools["rewrite"]("missing($X)", "other($X)")
     assert not checks
-    assert tools["rewrite"]("old($X, $Y)", "new_api($Y, $X)") == "Rewrote 2 sites.\nok"
+    assert tools["rewrite"](pattern, "new_api($B, $A)") == "Rewrote 2 sites.\nok"
     assert "new_api(n, 1) + new_api(2, n + 1)" in target.read_text()
     assert checks == [1]
     tools["undo"]()
@@ -1188,6 +1190,20 @@ def test_focused_structural_edits_and_undo(tmp_path, filename, source):
     updated = source.replace("old", "newer")
     assert "ok" in tools["write"](updated) and target.read_text() == updated
     assert checks == [1, 1]
+
+
+def test_repeated_call_hints_are_copyable_in_frequency_order(tmp_path):
+    from emend.mcp.file import file_server
+
+    target = tmp_path / "client.py"
+    target.write_text("old(f(1), f(2))\nold(f(3), single(4))\n")
+    server = file_server(target, lambda: "checked")
+    tools = {t.name: t.fn for t in server._tool_manager.list_tools()}
+    header, *patterns = tools["read"]().rsplit("\n--- End of source ---\n", 1)[1].splitlines()
+    assert header.startswith("Repeated calls for rewrite(")
+    assert patterns == ["f($A)", "old($A, $B)"]
+    assert tools["rewrite"](patterns[1], "new_api($B, $A)") == "Rewrote 2 sites.\nchecked"
+    assert target.read_text() == "new_api(f(2), f(1))\nnew_api(single(4), f(3))\n"
 
 
 def test_focused_servers_reject_stray_fields_and_coerced_flags_before_work(tmp_path):

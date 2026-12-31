@@ -541,8 +541,10 @@ edit or ``--proof`` for compiler verification of a single Lean proof.
 These focused modes supply their own tool sets.
 
 In ``--file`` mode, a short file can include suggestions below
-``--- End of source ---``. For repeated calls, name each capture by its
-role. For example, to migrate a call from end coordinates to lengths,
+``--- End of source ---``. The repeated calls list shows the most frequent
+patterns first. Each line can go directly into the ``pattern`` argument
+of ``rewrite``. You can also rename the captures to describe their roles.
+For example, to migrate a call from end coordinates to lengths,
 rewrite ``interval($START, $END)`` as
 ``span($START, ($END) - ($START))`` if the end is exclusive and the
 arguments have no side effects. Inspect the diff for duplicated evaluation.
