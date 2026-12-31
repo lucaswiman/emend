@@ -884,6 +884,33 @@ def test_lookup_prefilters_only_literal_names_and_still_checks_declarations(tmp_
     assert len(lookup("matchName", "other_name").splitlines()) == 2
 
 
+@pytest.mark.parametrize("suffix, options", [
+    ("", []), ("", ["--output", "metadata"]), ("", ["--output", "selector"]),
+    ("[proof]", []),
+])
+def test_directory_selectors_read_only_candidate_snapshots(tmp_path, monkeypatch, suffix, options):
+    from emend.transform import dispatch
+
+    (tmp_path / "A.lean").write_text("namespace Demo\ntheorem needle : True := by trivial\nend Demo\n")
+    (tmp_path / "B.lean").write_text("namespace Other\ntheorem needle : True := by trivial\nend Other\n")
+    (tmp_path / "C.lean").write_text("namespace Demo\ntheorem unrelated : True := by trivial\nend Demo\n")
+    snapshots = []
+    read = dispatch.read_pattern_sources
+
+    def collect(*args, **kwargs):
+        sources = read(*args, **kwargs)
+        snapshots.extend(sources)
+        # A second read would see a different theorem.
+        (tmp_path / "A.lean").write_text("theorem changed : True := by trivial\n")
+        return sources
+
+    monkeypatch.setattr(dispatch, "read_pattern_sources", collect)
+    result = runner.invoke(app, ["-L", "lean", "find", "Demo.needle" + suffix, str(tmp_path), *options])
+    assert result.exit_code == 0, result.output
+    assert ("by trivial" if suffix else "needle") in result.output
+    assert [path for path, _ in snapshots] == [str(tmp_path / "A.lean")]
+
+
 def test_lookup_reuses_one_cache_per_project_in_a_directory(tmp_path, monkeypatch):
     from emend.analysis_store import AnalysisStore
     from emend.transform.dispatch import cmd_lookup

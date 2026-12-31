@@ -19,8 +19,28 @@ if TYPE_CHECKING:
     from ..type_oracle import TypeOracle
 
 
+def _lookup_sources(
+    paths: list[str], target: ExtendedSelector | None, matching: str | None,
+    filters: QueryFilter | None = None,
+) -> Iterator[tuple[str, str]]:
+    """Read each candidate once for both the filter and the selected output."""
+    # Literal path segments are required even when namespaces are declared
+    # separately. Multiple name filters, on the other hand, are alternatives.
+    hints = [p for p in target.symbol_path if p.isidentifier()] if target else []
+    if filters and len(filters.names) == 1 and not (filters.case_insensitive or filters.smart_case):
+        literal = filters.names[0]
+        if literal and not any(c in literal for c in "*/?") and literal not in hints:
+            hints.append(literal)
+    if hints and len(paths) > 1 and not matching and current_edit_session() is None:
+        yield from read_pattern_sources(paths, hints, strict=True)
+    else:
+        for path in paths:
+            yield path, read_source(path)
+
+
 def _cmd_lookup_single_selector(  # noqa: C901
     selector: ExtendedSelector,
+    source: str,
     json_output: bool = False,
     metadata: bool = False,
     dedent: bool = False,
@@ -32,7 +52,6 @@ def _cmd_lookup_single_selector(  # noqa: C901
     from .patterns import _named_symbol, _symbol_source, find_pattern, get_symbol_source
 
     if metadata:
-        source = read_source(selector.file_path)
         if selector.line_start is None:
             symbol = _named_symbol(source, selector)
         else:
@@ -74,18 +93,17 @@ def _cmd_lookup_single_selector(  # noqa: C901
 
     if not selector.has_wildcards():
         if matching and selector.component and selector.symbol_path:
-            source = read_source(selector.file_path)
             symbol = _named_symbol(source, selector)
             contains = _body_filter(matching, selector.file_path, source, selector.language)
             if not contains(symbol.byte_range(selector.file_path)):
                 return ""
             return get_component(selector, source=source)
-        value = get_component(selector) if selector.component else get_symbol_source(selector, dedent=dedent)
+        value = (get_component(selector, source=source) if selector.component
+                 else get_symbol_source(selector, dedent=dedent, source=source))
         if matching and not find_pattern(matching, selector.file_path, source_override=value, language=selector.language):
             return ""
         return value
 
-    source = read_source(selector.file_path)
     symbols = find_nested_definitions(selector.file_path, ext=selector.extension, source_override=source)
     matches = expand_wildcard_path(symbols, selector.symbol_path)
     if not matches:
@@ -195,13 +213,13 @@ def cmd_lookup(
             return query_symbols(path, filters, type_oracle, source=source, language=language,
                                  store=store_for(path.parent))
 
+        sources = _lookup_sources(files_to_query, target, matching, filters)
         if declaration_component and target:
             from .components import declaration_components
 
             include_file = paths_only or target.has_file_glob() or Path(file_or_pattern).is_dir()
             rows = []
-            for file in files_to_query:
-                source = read_source(file)
+            for file, source in sources:
                 allowed = None
                 if has_filters:
                     symbols = symbols_in(file, source)
@@ -224,17 +242,6 @@ def cmd_lookup(
         all_output = []
         combined_symbols = []
         total_count = 0
-        # Every literal path segment is required, even when a namespace is
-        # declared separately. Multiple --name filters are alternatives.
-        hints = [p for p in target.symbol_path if p.isidentifier()] if target else []
-        if len(filters.names) == 1 and not (case_insensitive or smart_case):
-            literal = filters.names[0]
-            if literal and not any(c in literal for c in "*/?") and literal not in hints:
-                hints.append(literal)
-        if hints and len(files_to_query) > 1 and not matching and current_edit_session() is None:
-            sources = read_pattern_sources(files_to_query, hints, strict=True)
-        else:
-            sources = ((path, read_source(path)) for path in files_to_query)
         for fpath, source in sources:
             symbols = symbols_in(fpath, source)
             # A bare "file::*" query lists nested symbols too.
@@ -270,10 +277,10 @@ def cmd_lookup(
     files = target.expand_file_glob(language) if multiple else [target.file_path]
     results = []
     found = False
-    for file in files:
+    for file, source in _lookup_sources(files, target, matching):
         try:
             result = _cmd_lookup_single_selector(
-                target.with_file_path(file),
+                target.with_file_path(file), source,
                 json_output=json_output, metadata=metadata, dedent=dedent, matching=matching,
             )
         except ValueError as exc:

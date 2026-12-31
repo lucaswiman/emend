@@ -375,9 +375,10 @@ def _remove_symbols_from_source(file_path: str, source: str, symbols: list[Neste
     return b''.join([*kept, data[cursor:]]).decode()
 
 
-def get_symbol_source(selector: ExtendedSelector, dedent: bool = False) -> str:
+def get_symbol_source(selector: ExtendedSelector, dedent: bool = False, *, source: str | None = None) -> str:
     """Read a dedented symbol, or a line range with optional dedentation."""
-    source = read_source(selector.file_path)
+    if source is None:
+        source = read_source(selector.file_path)
     if selector.line_start is None:
         return _symbol_source(source.encode(), _named_symbol(source, selector), selector)
 
