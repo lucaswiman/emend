@@ -93,6 +93,33 @@ was 14.76%. There were no retries. Independent grading confirmed all
 328 outcomes and 667 rejections. Replay matched 326 sessions directly
 and the remaining two with Pi argument checks.
 
+## A single answer without tools
+
+We ran [the single-answer control](MCP_PROTOCOL.md#one-luna-response-without-tools)
+on exactly the tasks in the local-model comparison. Luna received a task
+and a starter file or theorem at low reasoning in a fresh Pi sandbox.
+It could not inspect a workspace or call tools. We waited for it to exit
+before submitting its JSON answer to the basic gym for grading.
+
+| Sample | Lean | Python | Rust | TypeScript | Solved | Total tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| [Development](results/one-answer/direct-dev.jsonl.gz) | 0/11 | 2/2 | 2/2 | 2/2 | 6/17 | 16,745 |
+| [Original tests](results/one-answer/direct-test.jsonl.gz) | 2/146 | 13/16 | 15/16 | 12/16 | 42/194 | 191,810 |
+| [Challenge](results/one-answer/direct-challenge.jsonl.gz) | 0/37 | 10/12 | 9/12 | 6/12 | 25/73 | 95,848 |
+| [Training sample](results/one-answer/direct-train.jsonl.gz) | 4/12 | 12/12 | 16/16 | 15/16 | 47/56 | 21,398 |
+
+All 340 sessions ended normally, without retries. One Lean challenge reply
+did not match the requested JSON format and received zero. Every recorded
+action, observation, submission and reward replayed on the pinned build.
+We checked that the session IDs were distinct across the paired runs,
+probes and one-answer controls.
+
+The original Lean test contained 114 project tasks and 32 Mathlib-only
+proofs. Both direct successes used the project imports. In all 144 other
+cases the model supplied a proof beginning with `by` and Lean rejected it.
+On programming tasks, 40 of 48 original programs passed from one response.
+This is a useful baseline for the cost of interactive programming.
+
 ## Harder challenges
 
 ### Revised file instructions and lookup

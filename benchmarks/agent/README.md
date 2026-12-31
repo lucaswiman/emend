@@ -1,10 +1,11 @@
 # Emend as a coding environment
 
-There are four entry points for agents and policies.
+There are five entry points for agents and policies.
 
 * `emend-pi` runs one agent in a trusted project, optionally limited to a proof or file.
 * `benchmarks.agent.rl` gives a policy an isolated task, tool observations and a terminal reward. It runs offline without Pi, model weights or an API key.
 * [`benchmarks.local_mcp`](LOCAL.md) compares a local model with no tools, basic tools and the focused emend MCP. It runs against a private llama.cpp socket.
+* [`benchmarks.direct_pi`](MCP_PROTOCOL.md#one-luna-response-without-tools) measures what Luna can solve in one response on those same tasks. The [results](MCP_RESULTS.md#a-single-answer-without-tools) include the individual traces.
 * `benchmarks.agent.run` compares two tool sets on the same tasks using Pi. [Results](RESULTS.md) includes the hard Topology by Example cases and the solver-only controls. The [MCP study](MCP_RESULTS.md) compares frozen revisions and provider reasoning levels.
 
 Run the Python examples from the repository root. The benchmarks and data are repository tools. Only `emend-pi` and its support modules ship as part of the Python package.
