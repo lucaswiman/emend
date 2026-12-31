@@ -48,8 +48,8 @@ overwritten. The offline check reconstructs the exact request and the
 allowed actions on each turn. Add `--replay` to verify the observations,
 submissions and rewards against the pinned toolchain.
 
-The initial development run uses all 17 dev tasks, greedy decoding and
-seed 412721. This small set is for interface tuning. Keep it separate
+The greedy development run uses all 17 dev tasks and seed 412721.
+This small set is for interface tuning. Keep it separate
 from final scores. Use all 194 original test tasks for the primary
 comparison. Report the 73 challenge tasks separately. Freeze the policy
 before either test. Report every arm, with wins and losses on matched
@@ -58,10 +58,22 @@ intervals measure task mix, with one sample per task and arm.
 
 ### Development protocol
 
-The first pilot at `a0a76bd` used greedy decoding. On the first
+The exploratory run at `a0a76bd` used greedy decoding. On its first
 topology exercise both interactive arms used their output allowance
-without completing a JSON action. Use a second pilot with `--sampling qwen`
-and seed 413321 on the same 17 tasks in fresh environments. Use the
+without completing a JSON action. A client timeout later interrupted
+the run. The 240-second socket timeout could expire while three long
+responses queued behind one GPU slot. The interrupted run yielded 12
+complete triples and one basic-tools episode on a thirteenth task.
+All 37 saved episodes replayed exactly. They included one success with
+basic tools and 1,474,888 tokens across all arms. The interrupted request
+had no meter. These observations are excluded from selection and scoring.
+
+Use the same corrected adapter at `abfcff0` for both complete pilots
+and subsequent evaluation. It allows 900 seconds for transport and
+applies the 900-second episode deadline separately, including time
+spent in the queue. Start both pilots afresh, preserving the full task
+list and greedy seed. Compare greedy against `--sampling qwen` with seed
+413321 on all 17 tasks. For the sampled policy use the
 [publisher's non-thinking settings](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF#best-practices)
 with temperature 0.7, top-p 0.8, top-k 20, min-p 0 and presence penalty
 1.5. Pair each turn's seed across the three arms. This pilot also keeps
@@ -196,14 +208,16 @@ python -m benchmarks.local_mcp run --socket "$private/qwen.sock" --seed 23 \
 python -m benchmarks.local_mcp check "$private/one/episodes.jsonl.gz" --replay
 ```
 
-For the two unrestricted development pilots, run the following commands.
+For the two unrestricted development pilots, run these sequentially.
 
 ```bash
 python -m benchmarks.local_mcp run --socket "$private/qwen.sock" \
-  --split dev --seed 412721 --jobs 3 --out "$private/dev"
-python -m benchmarks.local_mcp check "$private/dev/episodes.jsonl.gz" --replay --jobs 2
-python -m benchmarks.local_mcp run --socket "$private/qwen.sock" \
   --split dev --seed 413321 --sampling qwen --jobs 3 --out "$private/sampled"
+python -m benchmarks.local_mcp run --socket "$private/qwen.sock" \
+  --split dev --seed 412721 --jobs 3 --out "$private/greedy"
+for pilot in sampled greedy; do
+  python -m benchmarks.local_mcp check "$private/$pilot/episodes.jsonl.gz" --replay --jobs 2
+done
 ```
 
 The archive contains the protocol, public actions, exact gym traces,
