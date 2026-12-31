@@ -359,6 +359,29 @@ python -m benchmarks.replay_mcp "$archive" --arm after "${lean_args[@]}" --pi-cl
     --compare-build c07d3b60e06e3b358937226c281e734d4c8bf41336f732047b817d40b62105eb || echo 'Check differences above'
 ```
 
+To repeat the same diagnostic for the 321 Lean tasks in
+`completion-low`, use the original baseline without the challenge
+overlay and the [exported samples](#export-and-verify-the-selected-comparisons).
+Keep the control and revised builds fixed. As above, any first
+difference in the transcript stops that replay.
+
+```bash
+mapfile -t lean_args < <(python - <<'PY'
+from benchmarks.agent.curriculum import BASE_SPLITS, select
+for split in BASE_SPLITS:
+    for t in select(split=split, language="lean"):
+        print("--task", t.id, sep="\n")
+PY
+)
+test "${#lean_args[@]}" = 642
+python -m benchmarks.replay_mcp "$samples/completion-low.jsonl.gz" --arm before "${lean_args[@]}" --pi-client \
+    --checkout "$base/780b469" \
+    --compare-build b5f8e119d0866c77a151992dfc9bd966031840240992cea5f7272499f8e966b2 || echo 'Check differences above'
+python -m benchmarks.replay_mcp "$samples/completion-low.jsonl.gz" --arm after "${lean_args[@]}" --pi-client \
+    --checkout "$base/f410a29" \
+    --compare-build 45b08d02ecfff7f866a1b3a9452d019a5c6b154d7261c65aea170a116dd3f778 || echo 'Check differences above'
+```
+
 After observing a call-limit failure we also replayed the revised programs
 until the first passing public check or the last recorded action. This
 is a post hoc analysis. Each prefix receives a fresh hidden grade. No new

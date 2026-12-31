@@ -12,6 +12,14 @@ Start with [`emend-pi --thinking low`](README.md#one-agent-with-pi). For an RL e
 
 For a new project, check the [results by language](#results-by-language). For experiments on hard mathematics, report the [original Topology by Example tests](#low-reasoning) separately. Constructed routes and transfers account for 86% of the token saving in the low specialized-tools comparison. A deterministic planner can already solve all the test routes and transfers.
 
+The most recent [full comparison](#completion-on-the-original-curriculum)
+used specialized tools in both arms. The revised file instructions helped
+on editing tasks. We saw fewer Lean successes in that sample. For a
+comparison that changes only the tools, see the
+[73 harder tasks](#same-model-and-prompt-with-basic-or-specialized-tools).
+On the 36 programs specialized assistance raised the count from 17 to 33,
+with a 5.04% token saving. On the 37 proofs both policies solved six.
+
 ### Where the gains came from
 
 The earlier [low-reasoning control](results/mcp/release-control.jsonl.gz)
@@ -149,6 +157,34 @@ proofs. Both direct successes used the project imports. In all 144 other
 cases the model supplied a proof beginning with `by` and Lean rejected it.
 On programming tasks, 40 of 48 original programs passed from one response.
 This is a useful baseline for the cost of interactive programming.
+
+### Trying one program first on the other two samples
+
+We [fixed the rule](MCP_PROTOCOL.md#trying-a-single-program-first) after
+looking at the challenge, before joining the original tests and the
+training sample. We took the one-answer program if its public checks
+passed. Otherwise we used a fresh emend episode on the original starter,
+counting both sessions' tokens. The interactive data comes from the
+selected arm of [the full comparison](#completion-on-the-original-curriculum).
+
+| Programs | One answer | Always emend | Fallbacks | One answer then emend | Tokens saved over always emend |
+|---|---:|---:|---:|---:|---:|
+| Original tests (48) | 40 · 47,840 | 47 · 248,592 | 8 | 47 · 155,661 | 37.38% (15.76% to 69.76%) |
+| Training sample (44) | 43 · 17,287 | 44 · 88,335 | 1 | 44 · 18,760 | 78.76% (72.26% to 83.54%) |
+
+Each policy cell shows solves and total tokens. Every direct answer
+accepted by the public gate passed the private tests in these samples.
+The two-stage policy solved exactly the same programs as always using
+emend. A wrong public pass would prevent a recovery. This retrospective
+estimate gives the fallback a second budget. It also reuses sessions
+collected at different times.
+
+On the same original test split Luna went from 2 to 112 out of 114 Lean
+tasks with project imports and from 0 to 9 out of 32 Mathlib-only tasks
+when moving from one answer to the assisted loop. The loop cost 3,169,835
+tokens across the 146 proofs, compared with 143,970 for single responses.
+There is no corresponding public test gate for these proofs. Lean can
+check a submitted proof directly.
 
 ## Harder challenges
 
@@ -351,15 +387,72 @@ error counted as failures. Total metered usage was 2,065,035 tokens.
 All 398 tool calls replayed. A fresh Lean process confirmed all 285
 rejected proposals. We report only aggregates for this evaluation.
 
-## Eight complete comparisons
+## Completion on the original curriculum
 
-Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The last five use the earlier assisted harness at low as the baseline.
+We ran [855 fresh pairs](MCP_PROTOCOL.md#export-and-verify-the-selected-comparisons) at low
+reasoning with specialized tools on both sides. The selected revision
+uses the new editor prompt and the Lean lookup changes. It keeps the
+previous Lean prompt. The [improvement on the challenge](#revised-file-instructions-and-lookup)
+did not carry over to the full task mix.
+
+| Tasks | Solved before → after | Wins / losses | Total tokens before → after |
+|---|---:|---:|---:|
+| Lean with project imports (125) | 124 → 123 | 0 / 1 | 592,565 → 770,960 |
+| Mathlib only (196) | 166 → 159 | 6 / 13 | 3,689,105 → 4,113,757 |
+| File edits (174) | 168 → 173 | 6 / 1 | 437,613 → 500,176 |
+| Standard I/O (360) | 359 → 359 | 1 / 1 | 549,089 → 546,125 |
+| **Total (855)** | **817 → 814** | **13 / 16** | **5,268,372 → 5,931,018** |
+
+The pass rate fell 0.35 points (95% family interval −1.58 to +1.02).
+Total use rose 12.58% (−5.43% to +34.87%). Even on the 801 common
+successes, use rose 10.86%. The 194 original tests alone gave 167 → 168.
+
+**Programs.** The editing result replicated the pilot’s 48 → 53 of 54,
+this time with six gains, one loss and 226,404 → 262,937 tokens. All 72
+migrations passed again. Calls on those fell from 116 to 89 and tokens
+from 144,705 to 130,667. All 36 Exercism and 12 Multi-SWE tasks passed
+in both arms, at a combined cost of 66,504 → 106,572 tokens. Standard
+I/O used the same prompt and tools. Two Rust tasks switched outcomes in
+opposite directions.
+
+**Lean.** The changes were 17 → 16 of 24 practice proofs, 10 → 8 of 20
+standalone proofs, 2 → 1 of 12 checkpoints, 117 → 116 of 120 workbook
+exercises and 20 → 18 of 20 bridges. The difference across all 321
+proofs was −2.49 percentage points (−5.91 to −0.47). This interval
+measures how the result depends on the task families in this sample.
+Each policy ran only once per task.
+
+We [replayed both sets of Lean actions on the opposite build](MCP_PROTOCOL.md#replaying-the-challenge).
+Including Pi's argument checks, 286/321 earlier and 282/321 revised
+sessions matched throughout. Every first difference was at `lookup`.
+Of the 74 divergent sessions, 36 first differed on a query in which
+one search term contained another. The other 38 had two terms with
+neither contained in the other. The revised search can return a partial match for one of two
+terms when neither declaration set matches both.
+
+On 269 tasks both recorded sessions got identical feedback on either
+build. Those tasks account for eight of the 14 lost proofs and four of
+the six gains. The other 52 tasks had six losses and two gains. These
+groups depend on the model's own queries. Replay checks the effect on
+the recorded feedback. It cannot predict what Luna would have tried
+after seeing a different answer.
+
+Independent grading confirmed all 1,710 retained outcomes and 1,314
+rejected proof proposals. Of the 1,710 sessions, 1,705 matched directly
+on their recorded builds. The other five matched with Pi's argument
+checks. Three interrupted pairs were replaced. The solve counts were
+unchanged when scoring just the first attempts.
+
+## Complete comparisons
+
+Each row covers the same 855 tasks in fresh sessions. Positive savings mean fewer total provider tokens, including cache reads and failed sessions. A positive solve change means more independently verified submissions. The first two rows add specialized tools to a raw agent on the same revision. The third changes only reasoning. The fourth changes the file guidance and Lean lookup at low. The last five use the earlier assisted harness at low as the baseline.
 
 | Study | Comparison | Verified | Solve change in points (95% interval) | Total tokens saved (95% interval) |
 |---|---|---:|---:|---:|
 | [`release-control`](results/mcp/release-control.jsonl.gz) | Add specialized help · low | 786 → 815 | 3.39 (1.80 to 5.78) | 50.87% (37.16% to 63.10%) |
 | [`control-off`](results/mcp/control-off.jsonl.gz) | Add specialized help · off | 795 → 813 | 2.11 (0.89 to 3.82) | 44.13% (30.47% to 56.79%) |
 | [`release-effort`](results/mcp/release-effort.jsonl.gz) | Same tools · low → off | 807 → 813 | 0.70 (−0.33 to 1.72) | −13.65% (−37.77% to 2.42%) |
+| [`completion-low`](#completion-on-the-original-curriculum) | File instructions and Lean lookup · low | 817 → 814 | −0.35 (−1.58 to 1.02) | −12.58% (−34.87% to 5.43%) |
 | [`final-low`](results/mcp/final-low.jsonl.gz) | Repeat with proof stop · low | 823 → 815 | −0.94 (−1.85 to 0.00) | 33.49% (24.62% to 41.23%) |
 | [`final-off`](results/mcp/final-off.jsonl.gz) | Repeat with proof stop · low → off | 822 → 808 | −1.64 (−3.73 to −0.21) | 10.50% (−8.87% to 25.17%) |
 | [`direct-low`](results/mcp/direct-low.jsonl.gz) | Revise prompts and tools · low | 815 → 817 | 0.23 (−0.96 to 1.52) | 24.14% (13.17% to 34.04%) |
@@ -377,6 +470,7 @@ Counting only four calls would change the conclusion about the size of the effec
 | `release-control` | 155 → 244 | 209 → 268 | 243 → 285 | 266 → 287 | 111 → 43 |
 | `control-off` | 150 → 238 | 210 → 269 | 255 → 285 | 275 → 291 | 125 → 53 |
 | `release-effort` | 230 → 236 | 263 → 263 | 279 → 284 | 284 → 291 | 54 → 55 |
+| `completion-low` | 245 → 239 | 272 → 267 | 288 → 279 | 290 → 282 | 45 → 43 |
 | `final-low` | 243 → 243 | 269 → 273 | 286 → 286 | 292 → 288 | 49 → 45 |
 | `final-off` | 237 → 237 | 268 → 261 | 287 → 283 | 291 → 287 | 54 → 50 |
 | `direct-low` | 238 → 243 | 262 → 267 | 282 → 284 | 286 → 290 | 48 → 47 |
@@ -394,6 +488,7 @@ Each infrastructure error superseded the entire pair. Normal failures and budget
 | release-control | 1 | 1 | 787 → 815 | 60,213 | 10,607,303 → 5,257,466 | 50.44% |
 | control-off | 7 | 5 | 795 → 812 | 1,319,514 | 13,774,432 → 7,930,123 | 42.43% |
 | release-effort | 3 | 3 | 806 → 813 | 594,563 | 6,358,169 → 6,999,628 | −10.09% |
+| completion-low | 3 | 3 | 817 → 814 | 258,399 | 5,474,230 → 5,983,559 | −9.30% |
 | final-low | 5 | 5 | 823 → 814 | 720,643 | 7,766,285 → 5,361,868 | 30.96% |
 | final-off | 3 | 3 | 821 → 808 | 418,502 | 8,389,119 → 7,215,082 | 13.99% |
 | direct-low | 1 | 1 | 815 → 816 | 147,820 | 8,078,811 → 6,231,432 | 22.87% |
@@ -402,7 +497,7 @@ Each infrastructure error superseded the entire pair. Normal failures and budget
 
 ### Offline replay audit
 
-We [replayed both sides](MCP_PROTOCOL.md#rebuild-and-replay-both-sides) of the eight complete comparisons and seven pilots. Each retained episode counts once in the first row. The second row checks a subset of the same actions on the [reviewed build](MCP_PROTOCOL.md#compare-the-project-fixes-with-the-sampled-version). It adds no model samples.
+We [replayed both sides](MCP_PROTOCOL.md#rebuild-and-replay-both-sides) of the first eight complete comparisons and seven pilots. The [completion study](#completion-on-the-original-curriculum) has a separate audit. Each retained episode counts once in the first row. The second row checks a subset of the same actions on the [reviewed build](MCP_PROTOCOL.md#compare-the-project-fixes-with-the-sampled-version). It adds no model samples.
 
 | Runtime | Episodes | Direct match | Match with Pi checks | Interrupted | Feedback changed |
 |---|---:|---:|---:|---:|---:|
