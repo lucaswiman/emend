@@ -40,6 +40,14 @@ def _check_reminder(row):
         raise ValueError("Proof reminder outcome disagrees with verification")
 
 
+def _check_sandbox(row, no_guardian):
+    # Only a launch failure before a session starts can lack the opt-out marker.
+    if "no_guardian" not in row and row["status"] == "error" and not row.get("session") and not row.get("turns"):
+        return
+    if row.get("no_guardian") is not no_guardian:
+        raise ValueError("Different Pi sandbox settings")
+
+
 def validate(records, plan, thinking, retries=None, *, reminder=False, no_guardian=None):
     """Match against the original order, including discarded sessions and every retry."""
     records = iter(records)
@@ -61,11 +69,16 @@ def validate(records, plan, thinking, retries=None, *, reminder=False, no_guardi
                     if session in seen:
                         raise ValueError("Repeated Pi session")
                     seen.add(session)
+                _check_sandbox(row, no_guardian)
+                for i, action in enumerate(row.get("actions", []), 1):
+                    if "client_interruption" in action and (
+                            no_guardian or action["client_interruption"] != "review_unavailable"
+                            or action.get("error") is not True or "arguments" in action or not action.get("feedback")
+                            or i != len(row["actions"]) or row["verified"]):
+                        raise ValueError(f"Invalid client interruption for {spec['id']} at call {i}")
                 if row["status"] == "error":
                     failed = True
                     continue
-                if row.get("no_guardian") is not no_guardian:
-                    raise ValueError("Different Pi sandbox settings")
                 if not session or row["status"] not in STATUSES or type(row["verified"]) is not bool:
                     raise ValueError(f"Invalid outcome for {spec['id']}")
                 validate_meter(row, effort(thinking, arm))
@@ -186,10 +199,9 @@ def read_trial(path, task, arm, header):
         fields["prompt_hash"] = sha(task_prompt(task, environment))
     if header.setdefault("presentation", {}).setdefault(arm, presentation) != presentation:
         raise ValueError(f"Changed starter presentation in {arm}")
+    _check_sandbox(row, header.get("no_guardian"))
     if row["status"] != "error":
         fields["model"] = header["model"]
-        if row.get("no_guardian") is not header.get("no_guardian"):
-            raise ValueError("Different Pi sandbox settings")
     if any(row.get(k) != v for k, v in fields.items()):
         raise ValueError(f"Task, model or prompt changed for {task.id} {arm}")
 
@@ -444,6 +456,8 @@ def report(header, tasks, rows, excluded):
         if "/" not in name:
             summaries[name]["ci95"] = intervals(pairs, families)
     result = dict(model=header["model"], thinking=header["thinking"], release=header["release"],
+                **{k: header[k] for k in ("no_guardian", "task_ids") if k in header},
+                interrupted_pairs=len(rows) - len(uninterrupted),
                 environments=header.get("environments", dict.fromkeys(ARMS, "emend")),
                 excluded_pairs=len(excluded), all=summarize(rows), ci95=intervals(rows, families),
                 discarded_tokens={a: sum(p[a]["total_tokens"] or 0 for p in excluded) for a in ARMS},

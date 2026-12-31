@@ -60,7 +60,7 @@ def test_challenge_comparison_does_not_change_the_original_all_schedule():
     assert schedule(tasks, seed, task_ids=ids) == subset
     partial = dict(header, task_ids=sorted(ids), schedule_hash=digest(subset), no_guardian=True)
     assert _inputs(partial) == ({t.id: t for t in tasks if t.id in ids}, subset)
-    for invalid in (["missing"], ids * 2, []):
+    for invalid in (["missing"], ids * 2, [], {ids[0]: False}, [True], [[]]):
         with pytest.raises(ValueError):
             schedule(tasks, seed, task_ids=invalid)
     with pytest.raises(ValueError):
@@ -144,6 +144,37 @@ def test_audit_enforces_isolation_metering_and_complete_pairs():
     retry["session"] = "A"
     with pytest.raises(ValueError):
         validate([pair, replaced], plan, "low")
+
+
+def test_review_settings_apply_to_failed_sessions_and_saved_interruptions():
+    from benchmarks.compare_results import validate
+
+    plan = [dict(id="test", order=["before", "after"])]
+    before = dict(_observed("A", 20, False), no_guardian=True)
+    pair = dict(plan[0], attempt=0, before=before, after=dict(before, session="B"))
+    failed = dict(before, session="C", status="error")
+    original = dict(pair, before=failed, after=dict(before, session="D"))
+    repeat = dict(pair, attempt=1)
+    assert validate([original, repeat], plan, "low", no_guardian=True) == ([repeat], [original])
+    del failed["no_guardian"]
+    with pytest.raises(ValueError, match="sandbox"):
+        validate([original, repeat], plan, "low", no_guardian=True)
+    # A failed launch can precede creation of a Pi session.
+    failed.update(session=None, turns=0)
+    assert validate([original, repeat], plan, "low", no_guardian=True) == ([repeat], [original])
+    failed["no_guardian"] = False
+    with pytest.raises(ValueError, match="sandbox"):
+        validate([original, repeat], plan, "low", no_guardian=True)
+
+    event = dict(name="write", client_interruption="review_unavailable", error=True, feedback="digest")
+    before["actions"] = [event]
+    with pytest.raises(ValueError, match="interruption"):
+        validate([pair], plan, "low", no_guardian=True)
+    del before["no_guardian"], pair["after"]["no_guardian"]
+    assert validate([pair], plan, "low") == ([pair], [])
+    for change in (dict(client_interruption="other"), dict(arguments={}), dict(error=False)):
+        with pytest.raises(ValueError, match="interruption"):
+            validate([dict(pair, before=dict(before, actions=[event | change]))], plan, "low")
 
 
 def test_proof_reminder_hook_only_continues_one_nonterminal_stop():
@@ -290,6 +321,7 @@ def test_lean_progress_counts_all_calls_up_to_the_first_verified_submission():
     revised = report(header, tasks, [pairs[0], dict(pairs[1], after=interrupted)], [])
     assert revised["all"]["pairs"] == 2
     assert revised["groups"]["uninterrupted"]["pairs"] == 1
+    assert revised["interrupted_pairs"] == 1
     assert revised["groups"]["uninterrupted"]["before"]["total_tokens"] == 40
     late["submission"] = "by simp"
     with pytest.raises(ValueError, match="proof"):
@@ -306,6 +338,9 @@ def test_reports_keep_retry_costs_and_check_session_isolation_across_studies():
     active = dict(id="i", attempt=1, before=_observed("a", 40, True), after=_observed("b", 30, True))
     retry = dict(id="i", attempt=0, before=_observed("x", 11, False, "error"), after=_observed("y", 28, False))
     study = header, tasks, [active], [retry]
+    opt_out = report(dict(header, no_guardian=True, task_ids=["i"]), tasks, [active], [])
+    assert opt_out["no_guardian"] is True and opt_out["task_ids"] == ["i"]
+    assert opt_out["interrupted_pairs"] == 0
     result = report(*study)
     assert result["groups"]["test/rust"]["savings_pct"] == 25
     assert result["groups"]["programs"] == result["groups"]["file"] == result["groups"]["rust"]

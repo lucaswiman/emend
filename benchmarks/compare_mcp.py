@@ -114,6 +114,8 @@ def schedule(tasks, seed, *, task_ids=None):
     # Filter after balancing. A diagnostic rerun must preserve the original
     # order within each pair, even when the remaining stratum has one task.
     if task_ids is not None:
+        if not isinstance(task_ids, list) or not all(isinstance(k, str) for k in task_ids):
+            raise ValueError("Expected a list of task IDs")
         wanted = set(task_ids)
         if not wanted or len(wanted) != len(task_ids) or not wanted <= seen:
             raise ValueError("Expected distinct task IDs from the selected schedule")

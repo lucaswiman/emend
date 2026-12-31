@@ -70,6 +70,25 @@ def test_one_pi_answer_no_tool_context_or_extensions_added(language, monkeypatch
         direct_pi.ask(task)
 
 
+def test_failed_launcher_is_not_a_scored_model_answer(monkeypatch, tmp_path):
+    from benchmarks import direct_pi
+
+    task = direct_pi.tasks("dev")[0]
+    result = dict(calls=[], session="", turns=0, status="error", error="unknown option --no-guardian",
+                  input=0, cache_read=0, cache_write=0, output=0, reasoning=0, total_tokens=0,
+                  reported_turns=0, provider_levels={}, seconds=0)
+    monkeypatch.setattr(direct_pi, "run_agent", lambda *a, **kw: result)
+    monkeypatch.setattr(direct_pi, "grade", lambda *a: pytest.fail("No session to grade"))
+    with pytest.raises(RuntimeError, match="before starting a session"):
+        direct_pi.trial(tmp_path, 0, task, no_guardian=True)
+    assert not (tmp_path / "0" / "answer.json").exists()
+    result.update(session="started", error="provider disconnected")
+    row = direct_pi.ask(task, no_guardian=True)
+    assert direct_pi.validate(task, row, no_guardian=True) is None
+    with pytest.raises(ValueError, match="session"):
+        direct_pi.validate(task, dict(row, session=None), no_guardian=True)
+
+
 def test_direct_model_is_bound_to_request_and_provider(monkeypatch):
     from benchmarks import direct_pi
 
@@ -92,11 +111,11 @@ def test_direct_selection_preserves_the_original_order():
     from benchmarks import direct_pi
 
     first, *_, last = direct_pi.tasks("challenge")
-    selected = direct_pi.selected_tasks("challenge", [last.id, first.id])
+    selected = direct_pi.tasks("challenge", [last.id, first.id])
     assert [t.id for t in selected] == [first.id, last.id]
     for bad in ([], [first.id, first.id], ["missing"], first.id, [True]):
         with pytest.raises(ValueError, match="task IDs"):
-            direct_pi.selected_tasks("challenge", bad)
+            direct_pi.tasks("challenge", bad)
 
 
 def test_direct_comparison_requires_matching_launch_settings_and_coverage(monkeypatch):
@@ -139,7 +158,7 @@ def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypa
     from benchmarks.agent.rl import FORMAT
 
     task = next(t for t in direct_pi.tasks("dev") if t.language == "python")
-    monkeypatch.setattr(direct_pi, "tasks", lambda split: [task])
+    monkeypatch.setattr(direct_pi, "tasks", lambda split, task_ids: [task])
     action = {"name": "write", "arguments": {"source": "pass"}}
     trace = dict(info={"id": task.id}, format=FORMAT, runtime={"implementation": "abc"},
                  config=direct_pi.config(task), release=release("dev"),
@@ -164,6 +183,7 @@ def test_direct_audit_requires_one_real_submission_and_a_separate_grade(monkeypa
     with pytest.raises(ValueError, match="request"):
         audit()
     row["request"] = digest(retry)
+    assert audit()["no_guardian"] is True and audit()["task_ids"] == [task.id]
     assert audit()["groups"]["all"]["tasks"] == 1
     header["no_guardian"] = 1
     with pytest.raises(ValueError, match="sandbox"):
@@ -198,7 +218,7 @@ def test_direct_proof_reward_requires_a_matching_verifier_result(monkeypatch):
     sample = Path(__file__).resolve().parents[2] / "benchmarks/agent/examples/lean-raw.json"
     trace = json.loads(sample.read_bytes())
     task = next(t for t in select(split="train") if t.id == trace["info"]["id"])
-    monkeypatch.setattr(direct_pi, "tasks", lambda split: [task])
+    monkeypatch.setattr(direct_pi, "tasks", lambda split, task_ids: [task])
     trace["config"] = direct_pi.config(task)
     step, = trace["steps"]
     row = dict(id=task.id, request=digest(direct_pi.request(task)[1]), status="ok",

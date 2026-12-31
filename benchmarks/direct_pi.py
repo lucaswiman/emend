@@ -13,30 +13,17 @@ from benchmarks.agent.isolate import _implementation
 from benchmarks.agent.public_data import canonical
 from benchmarks.agent.rl import EmendEnv, FORMAT, replay
 from benchmarks.agent.run import LONG, task_prompt
-from benchmarks.compare_mcp import launcher, validate_meter
+from benchmarks.compare_mcp import launcher, schedule, validate_meter
 from benchmarks.compare_results import METRICS, intervals, load
-from benchmarks.local_mcp import Policy, checked_reward, publish, schedule, subset, valid_reply
+from benchmarks.local_mcp import Policy, checked_reward, publish, subset, valid_reply
 
 SEEDS = dict(dev=413321, test=437197, challenge=437453, train=420283)
 
 
-def tasks(split):
+def tasks(split, task_ids=None):
     seed = SEEDS[split]
     by_id = {t.id: t for t in subset(dict(split=split, seed=seed, per_suite=4 if split == "train" else None))}
-    return [by_id[r["id"]] for r in schedule(by_id.values(), seed)]
-
-
-def selected_tasks(split, task_ids=None):
-    ordered = tasks(split)
-    if task_ids is None:
-        return ordered
-    if not isinstance(task_ids, list) or not task_ids or not all(isinstance(k, str) for k in task_ids):
-        raise ValueError("Expected a nonempty list of task IDs")
-    wanted = set(task_ids)
-    selected = [task for task in ordered if task.id in wanted]
-    if len(selected) != len(task_ids):
-        raise ValueError("Expected distinct task IDs from the selected schedule")
-    return selected
+    return [by_id[r["id"]] for r in schedule(by_id.values(), seed, task_ids=task_ids)]
 
 
 def request(task, model=DEFAULT_MODEL, *, no_guardian=False):
@@ -60,6 +47,8 @@ def ask(task, model=DEFAULT_MODEL, *, no_guardian=False):
     # A transport failure can end the session before any provider response.
     if ("model" in result or result["turns"]) and result.get("model") != model:
         raise ValueError("Unexpected or missing provider model")
+    if not result["session"]:
+        raise RuntimeError(f"Pi failed before starting a session: {result.get('error') or result['status']}")
     answer = None
     if result["status"] == "ok":
         try:
@@ -71,7 +60,7 @@ def ask(task, model=DEFAULT_MODEL, *, no_guardian=False):
             pass
     usage = {k: result[k] for k in METRICS if k != "verified"}
     return dict(id=task.id, request=digest(cmd), answer=answer,
-                session=digest(result["session"]) if result["session"] else None, **usage)
+                session=digest(result["session"]), **usage)
 
 
 def validate(task, row, model=DEFAULT_MODEL, *, no_guardian=False):
@@ -82,7 +71,7 @@ def validate(task, row, model=DEFAULT_MODEL, *, no_guardian=False):
     turns = row["turns"]
     if status not in ("ok", "error", "output_limit", "timeout") or type(turns) is not int or turns < 0:
         raise ValueError("Invalid Pi status or turn count")
-    if status == "ok" and (not turns or not row["session"] or row["output"] > LONG["max_output"]):
+    if not row["session"] or (status == "ok" and (not turns or row["output"] > LONG["max_output"])):
         raise ValueError("Missing session, missing reply or output over budget")
     if turns:
         validate_meter(row, "low")
@@ -149,7 +138,7 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
     if "no_guardian" in header and header["no_guardian"] is not True:
         raise ValueError("Invalid sandbox setting")
     no_guardian = header.get("no_guardian", False)
-    schedule = selected_tasks(split, header.get("task_ids"))
+    schedule = tasks(split, header.get("task_ids"))
     sessions, partners, runtimes = set(), {}, {}
     if against:
         other, _, pairs, excluded = load(against)
@@ -164,10 +153,9 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
     families = {}
     for task, row in zip(schedule, rows, strict=True):
         action = validate(task, row, model, no_guardian=no_guardian)
-        if row["session"]:
-            if row["session"] in sessions:
-                raise ValueError("Repeated Pi session")
-            sessions.add(row["session"])
+        if row["session"] in sessions:
+            raise ValueError("Repeated Pi session")
+        sessions.add(row["session"])
         trace = row["trace"]
         steps = trace["steps"]
         key = task.language, task.mathlib_only
@@ -199,6 +187,7 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
             for _ in pool.map(replay, (r["trace"] for r in rows)):
                 pass
     result = dict(statuses=Counter(r["status"] for r in rows),
+                  **{k: header[k] for k in ("no_guardian", "task_ids") if k in header},
                   multiple_replies=sum(r["turns"] > 1 for r in rows),
                   invalid=sum(r["status"] == "ok" and r["turns"] == 1 and r["answer"] is None for r in rows),
                   groups={})
@@ -224,7 +213,7 @@ def audit(header, rows, *, jobs=0, against=None, arm="after"):
 
 def run(args):
     folder, split = args.out, args.split
-    schedule = selected_tasks(split, args.task_id)
+    schedule = tasks(split, args.task_id)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     plan = folder / "protocol.json"
     path = folder / "episodes.jsonl.gz"

@@ -303,7 +303,7 @@ compiler environment and a new output directory per model.
 # Run once from this checkout. Reuse snapshots already built.
 build_mcp_snapshot 780b469
 build_mcp_snapshot 84d36df
-cp benchmarks/{compare_mcp,compare_results,direct_pi,proof_reminder}.py "$base/84d36df/benchmarks/"
+cp benchmarks/{compare_mcp,compare_results,direct_pi}.py "$base/84d36df/benchmarks/"
 
 model=gpt-6.2-sol
 # The original studies used the sandbox defaults. For a separate study
@@ -363,27 +363,25 @@ with the same two worker revisions, split, filters, model and seed.
 `--task-id` takes the full ID and can be repeated. It filters *after*
 balancing the schedule, preserving which condition ran first. Choose
 a new directory. This leaves the original recordings and scores intact.
+Use the `84d36df` controller prepared above to match the original
+starter prompts. To include a single answer with no tools, run the two
+`direct_pi` commands with the same task ID and sandbox settings.
 
 ```bash
 # $task_id is a full ID from the original challenge protocol.
-python -m benchmarks.compare_mcp --before "$base/780b469" --after "$base/780b469" \
-    --before-env raw --split challenge --seed 932641 --model "$model" \
-    --thinking low --jobs 1 --retries 0 --task-id "$task_id" \
-    --no-guardian --out "$out/diagnostic"
-```
-
-For a single answer with no tools, use the same task ID in the
-`84d36df` snapshot prepared above. Both commands accept several
-`--task-id` arguments and retain the original schedule order. Each
-diagnostic gets a fresh output directory.
-
-```bash
 (
     cd "$base/84d36df"
     source .venv-rl/bin/activate
+    python -m benchmarks.compare_mcp --before "$base/780b469" --after "$base/780b469" \
+        --before-env raw --split challenge --seed 932641 --model "$model" \
+        --thinking low --jobs 1 --retries 0 --task-id "$task_id" \
+        --no-guardian --out "$out/diagnostic"
+    python -m benchmarks.compare_results "$out/diagnostic.jsonl.gz" \
+        --export "$out/diagnostic" --disjoint-with "$out/challenge.jsonl.gz"
     python -m benchmarks.direct_pi run --model "$model" --split challenge \
         --task-id "$task_id" --no-guardian --out "$out/diagnostic-direct"
-    python -m benchmarks.direct_pi check "$out/diagnostic-direct/episodes.jsonl.gz" --replay
+    python -m benchmarks.direct_pi check "$out/diagnostic-direct/episodes.jsonl.gz" \
+        --replay --against "$out/diagnostic.jsonl.gz"
 )
 ```
 
@@ -394,12 +392,10 @@ has no effect on the user's global settings. Pi's `--no-approve` is a
 different flag. The protocol records the choice and prevents changing
 it on resume. Leave it out to reproduce the earlier experiments.
 
-For a targeted run, use the current `benchmarks.compare_mcp` and
-`benchmarks.compare_results` modules together when exporting. To check
-older starter prompts, copy those two modules into a separate controller
-snapshot of `84d36df` before export. A change to the sandbox options or
-a fresh sample warrants reporting the new result separately, including
-the tokens spent on both attempts.
+The checks reject mixed sandbox settings and reused sessions. A failed
+launcher that never opens a Pi session stops single-answer sampling.
+Report the new result separately, including the tokens spent on
+both attempts.
 
 #### Trying a single program first
 
