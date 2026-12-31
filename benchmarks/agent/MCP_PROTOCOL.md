@@ -605,6 +605,22 @@ with ThreadPoolExecutor(max_workers=2) as pool:
 PY
 ```
 
+For the additional 36 clients on `780b469`, insert the following before
+the closing `PY` above. Parentheses protect captures under arithmetic
+operators. All templates come from the controller's answer key.
+
+```python
+from benchmarks.agent.challenge.clients import UPGRADES
+
+rules = {u.name: (u.old + "($A, $B, $C)", u.new + "(" +
+                  u.replacement.format(a="($A)", b="($B)", c="($C)") + ")")
+         for u in UPGRADES}
+clients = [t for t in select(split="challenge") if t.suite == "editing"]
+assert len(clients) == 36
+with ThreadPoolExecutor(max_workers=2) as pool:
+    print(Counter(pool.map(check, clients)))
+```
+
 ## Sample new sessions
 
 Sampling needs a logged-in Pi and the external `pi-sandbox` launcher. Budget for both sides of every pair. The launcher and provider can keep their own settings and caches. New samples need not match earlier generations.

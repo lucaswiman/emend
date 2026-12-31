@@ -241,7 +241,7 @@ def test_resume_checks_the_entire_schedule_before_any_sampling(tmp_path, monkeyp
     from benchmarks import local_mcp as local
 
     server = dict(total_slots=1, chat_template="fake", default_generation_settings={"n_ctx": 123})
-    args = SimpleNamespace(socket=None, out=tmp_path / "run", sampling="greedy", guided=False,
+    args = SimpleNamespace(socket=None, out=tmp_path / "run", sampling="greedy", guided=False, stop_repeats=False,
                            split="dev", seed=11, jobs=1, resume=False, task=None, per_suite=None)
     requests = []
     monkeypatch.setattr(local, "api", lambda path, route: server if route == "/props" else {"data": [{"id": "q"}]})
@@ -288,6 +288,116 @@ def test_local_archive_is_published_only_when_complete_and_never_replaced(tmp_pa
         publish(archive, b"second")
     assert archive.read_bytes() == b"first"
     assert list(tmp_path.iterdir()) == [archive]
+
+
+def test_repeat_stop_requires_three_consecutive_identical_blocks_with_arguments():
+    from benchmarks.local_mcp import repeat_limit
+
+    def limit(*actions):
+        return repeat_limit([dict(action=a, terminated=False, truncated=False) for a in actions])
+
+    a = dict(name="lookup", arguments={"query": "a"})
+    b = dict(name="lookup", arguments={"query": "b"})
+    c = dict(name="goals", arguments={})
+    assert limit(a, b, a, b) is None
+    assert limit(a, a, b, a, a) is None
+    assert limit(c, a, b, a, b, a, b, c) == 7
+    assert limit(a, b, c, a, b, c, a, b, c) == 9
+    assert limit(a, dict(reversed(a.items())), a) == 3
+    steps = [dict(action=a, terminated=False, truncated=False) for _ in range(3)]
+    steps[-1]["truncated"] = True
+    assert repeat_limit(steps) is None
+
+
+def test_local_repeat_stop_is_opt_in_and_uses_the_same_rule_as_replay(monkeypatch):
+    from benchmarks import local_mcp as local
+
+    trace = example("lean")
+    name = trace["info"]["id"]
+    header = dict(seed=23, model="tiny", split="train", release=trace["release"])
+    goal = dict(name="goals", arguments={})
+    requests = []
+
+    def reply(path, route, request):
+        requests.append(request)
+        action = goal if len(requests) <= 3 else dict(name="finish", arguments={})
+        return dict(model="tiny", timings={"cache_n": 0},
+                    choices=[dict(finish_reason="stop", message={"content": json.dumps(action)})],
+                    usage=dict(prompt_tokens=12, completion_tokens=8, total_tokens=20))
+
+    class Session:
+        def __init__(self, **config):
+            self.steps = []
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def reset(self, **kwargs):
+            return trace["initial"], trace["info"]
+        def step(self, action):
+            stop = action["name"] == "finish"
+            obs = dict(result="Submitted." if stop else "⊢ True", error=False)
+            self.steps.append(dict(action=action, observation=obs, reward=0.0, terminated=stop, truncated=False))
+            return obs, 0.0, stop, False, {}
+        def trace(self):
+            return dict(trace, steps=self.steps)
+
+    monkeypatch.setattr(local, "api", reply)
+    monkeypatch.setattr(local, "EmendEnv", Session)
+    full = local.episode(header, "emend", name, "private.sock")
+    assert full["status"] == "ok" and len(requests) == 4
+    original = requests.copy()
+    requests.clear()
+    guarded = dict(header, stop_repeats=True)
+    short = local.episode(guarded, "emend", name, "private.sock")
+    assert short["status"] == "repeat" and requests == original[:3]
+    assert short["trace"]["steps"][-1]["action"] == {"name": "finish"}
+    assert local.check(guarded, "emend", name, short) == {"verified": False, "total_tokens": 60}
+    assert local.check(header, "emend", name, full)["total_tokens"] == 80
+    with pytest.raises(ValueError, match="repeat"):
+        local.check(guarded, "emend", name, full)
+    with pytest.raises(ValueError, match="repeat"):
+        local.check(header, "emend", name, short)
+
+
+def test_shorter_budgets_count_both_lost_solutions_and_later_regressions(monkeypatch):
+    from benchmarks import local_mcp as local
+
+    def trial(language, reward):
+        trace = example(language)
+        trace["steps"] = [dict(action=dict(name="write", arguments={"source": x}),
+                               reward=0.0, terminated=False, truncated=False) for x in "aaabc"]
+        trace["steps"][-1].update(reward=reward, terminated=True)
+        return dict(trace=trace, turns=[dict(prompt=10, generated=i) for i in range(1, 6)])
+
+    prefixes = []
+    def grade(trace, length):
+        prefixes.append((trace["config"]["language"], length))
+        return length == 3
+
+    monkeypatch.setattr(local, "grade_prefix", grade)
+    row = dict(raw=trial("python", 0.0), emend=trial("lean", 1.0))
+    results = local.limit_report([row], jobs=1)
+    assert all(type(n) is int for n in results["four"]["emend"].values())
+    assert sorted(prefixes) == [("python", 3), ("python", 4)]
+    assert results["stop_repeats"]["raw"] == dict(shortened=1, gained=1, lost=0, solved=1, tokens=36)
+    assert results["four"]["raw"] == dict(shortened=1, gained=0, lost=0, solved=0, tokens=50)
+    assert results["stop_repeats"]["emend"] == dict(shortened=1, gained=0, lost=1, solved=0, tokens=36)
+    assert results["four"]["emend"]["lost"] == 1
+
+
+def test_limit_report_charges_the_unsubmitted_tail_only_for_an_unshortened_episode():
+    from benchmarks.local_mcp import _limits
+
+    trace = example("lean")
+    action = dict(name="lookup", arguments={"query": "Set"})
+    steps = [dict(action=action, reward=0, terminated=False, truncated=False) for _ in range(3)]
+    steps.append(dict(action={"name": "finish"}, terminated=True, truncated=False, reward=0))
+    turns = [dict(prompt=100, generated=5)] * 3 + [dict(prompt=200, generated=10000)]
+    report = _limits(dict(trace=dict(trace, steps=steps), status="incomplete", turns=turns))
+    assert report["stop_repeats"]["tokens"] == 315
+    assert report["four"]["tokens"] == 10515
+    assert report["four"]["shortened"] == 0
 
 
 def test_seeded_qwen_policy_is_paired_varies_by_turn_and_preserves_the_action_format():

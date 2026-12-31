@@ -145,6 +145,29 @@ with the curriculum's `digest` is
 `8b5cf27af640f57b46c36e98df634ec1763b8dbf95dd133f24b1c9962e72f853`.
 This is training data. Keep it separate from the primary comparison.
 
+### Shorter sessions
+
+Run the locked experiments at full budget. As a secondary analysis, use
+`check --limits` to replay the same model decisions under two silent
+cutoffs. One stops after four replies. The other stops after any block
+of one or more consecutive actions repeats three times in a row. The
+tool name and every argument must agree. Different object key order
+does not count as a change. We chose this rule after seeing repetitive
+edits, undo calls and proof attempts in development.
+
+Shorter sessions keep the full original prompt and feedback up to the
+cutoff, including the stated 40-call allowance. The controller submits
+the current state without another generation. Each shorter program is
+rebuilt from its original actions and graded, even if the full episode
+failed. A verified proof always ends an episode, so every strictly
+shorter Lean prefix scores zero. Report both recovered and lost solves.
+These estimates cannot predict how a model would adapt to being told
+about a smaller budget. They apply to the recorded decisions only.
+
+For live experiments the repeat rule is available as `run --stop-repeats`.
+It is opt-in. A repeated edit can change a file again, and a model can
+recover from a loop. No such stop applies to the primary results.
+
 ## Inference host
 
 The test machine has an 8 GiB RTX 4060 Ti and CUDA 12.6. Everything
@@ -207,6 +230,9 @@ python -m benchmarks.local_mcp run --socket "$private/qwen.sock" --seed 23 \
   --split train --task python/migration/load_8 --sampling qwen --guided --out "$private/one"
 python -m benchmarks.local_mcp check "$private/one/episodes.jsonl.gz" --replay
 ```
+
+Replace `--replay` with `--limits` to include the two early-stop reports
+with full replay. Both use the pinned gym and require no model.
 
 For the two unrestricted development pilots, run these sequentially.
 

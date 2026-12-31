@@ -291,6 +291,12 @@ The independent grader confirmed all 1,710 retained outcomes and 1,369 rejected 
 
 On `3b1552f`, `0905cb3`, `fb6c7fb` and `f410a29`, a [control with the correct rewrite templates](MCP_PROTOCOL.md#check-whether-the-tools-can-express-the-migrations) produced the exact reference file and earned the hidden-test reward on all 111 SDK migrations. Each episode used a single `rewrite` followed by `finish`. Each language contributed 24 training tasks and 13 development or test tasks. This establishes that the tools can express the required changes, including reordered and repeated captures under arithmetic operators. Luna had to infer the templates itself.
 
+The selected revision `780b469` passed the same check on all 111
+original clients and all 36 harder clients. Each language contributed
+12 harder cases with three arguments and nested expressions. A single
+rewrite produced the exact reference file in all 147 cases. We excluded
+these answer-key runs from every model score.
+
 ## What the specialized tools add
 
 The active controls keep the harness revision, prompts, grading and reasoning setting fixed. Both agents have working tools. The assisted one also has goal-directed Lean retrieval, expanded imported search where available, structural rewriting and repeated-call hints. The 360 complete programs have identical inputs on both sides. See the [protocol](MCP_PROTOCOL.md#isolate-the-specialized-assistance-at-low-reasoning).

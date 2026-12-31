@@ -266,10 +266,27 @@ def valid_reply(request, reply):
     return validator_for(schema)(schema).is_valid(reply)
 
 
+def repeats(actions):
+    """The last three blocks have identical names and arguments, including their order."""
+    return any(actions[-3 * k:-k] == actions[-2 * k:] for k in range(1, len(actions) // 3 + 1))
+
+
+def repeat_limit(steps):
+    actions = []
+    for step in steps:
+        if step["terminated"] or step["truncated"]:
+            break
+        actions.append(canonical(step["action"]))
+        if repeats(actions):
+            return len(actions)
+    return None
+
+
 def episode(header, arm, name, path):
     """Use the same sandbox and independent grader even for the model with no tools."""
     deadline = time.monotonic() + LONG["timeout"]
     turns = []
+    actions = []
     status = "ok"
     with EmendEnv(**_config(header, arm, name)) as env:
         initial, _ = env.reset(options={"id": name})
@@ -301,6 +318,11 @@ def episode(header, arm, name, path):
             # already been sampled before the grading adapter submits it.
             if arm == "direct":
                 break
+            if header.get("stop_repeats"):
+                actions.append(canonical(action))
+                if repeats(actions):
+                    status = "repeat"
+                    break
             policy.advance(action, observation, generated)
         env.step({"name": "finish"})
         return dict(status=status, turns=turns, trace=env.trace())
@@ -319,10 +341,13 @@ def check(header, arm, name, trial):
             or arm == "direct" and len(turns) > 1):
         raise ValueError("Unexpected task, settings or incomplete rollout")
     status = trial["status"]
-    stopped = status in ("budget", "context", "incomplete", "late")
+    stopped = status in ("budget", "context", "incomplete", "late", "repeat")
     if not stopped and status not in ("ok", "truncated"):
         raise ValueError("Unknown rollout status")
     submitted = len(turns) - int(status in ("incomplete", "late"))
+    limit = repeat_limit(steps) if header.get("stop_repeats") else None
+    if limit != (submitted if status == "repeat" else None):
+        raise ValueError("Inconsistent repeat stop")
     if submitted < 0 or not turns and status not in ("context", "budget"):
         raise ValueError("Missing model response")
     final = steps[-1]
@@ -349,6 +374,52 @@ def check(header, arm, name, trial):
                 raise ValueError("Action outside the offered response schema")
             policy.advance(action, step["observation"], generated)
     return dict(verified=bool(steps[-1]["reward"]), total_tokens=total)
+
+
+def grade_prefix(trace, length):
+    """Reproduce the file at the cutoff, then submit it to the independent grader."""
+    with EmendEnv(**trace["config"]) as env:
+        env.reset(options={"id": trace["info"]["id"]})
+        steps = trace["steps"][:length]
+        for step in steps:
+            env.step(step["action"])
+        env.step({"name": "finish"})
+        actual = env.trace()
+    for key in ("runtime", "initial", "info", "config"):
+        if canonical(actual[key]) != canonical(trace[key]):
+            raise ValueError(f"Prefix mismatch at {key}")
+    if canonical(actual["steps"][:-1]) != canonical(steps):
+        raise ValueError("Prefix actions or feedback changed")
+    return bool(actual["steps"][-1]["reward"])
+
+
+def _limits(trial):
+    trace, turns = trial["trace"], trial["turns"]
+    steps = trace["steps"]
+    original = bool(steps[-1]["reward"])
+    grades = {len(turns): original}
+    result = {}
+    for key, cap in (("four", 4), ("stop_repeats", repeat_limit(steps))):
+        n = min(cap or len(turns), len(turns))
+        if n not in grades:
+            # A verified proof immediately ends an episode. No shorter
+            # prefix of a replayed Lean session can already contain one.
+            grades[n] = trace["config"]["language"] != "lean" and grade_prefix(trace, n)
+        result[key] = dict(shortened=int(n < len(turns)), gained=int(grades[n] and not original),
+                           lost=int(original and not grades[n]), solved=int(grades[n]),
+                           tokens=sum(t["prompt"] + t["generated"] for t in turns[:n]))
+    return result
+
+
+def limit_report(records, jobs):
+    """Apply silent stops to the original turns. Never sample a new answer."""
+    totals = defaultdict(lambda: defaultdict(Counter))
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for arm in ("raw", "emend"):
+            for trial in pool.map(_limits, (r[arm] for r in records)):
+                for key, counts in trial.items():
+                    totals[key][arm].update(counts)
+    return totals
 
 
 def completed(folder):
@@ -451,6 +522,8 @@ def run(args):
                   split=args.split, seed=args.seed, jobs=args.jobs, budget=LONG, release=release(args.split))
     if args.task is not None or args.per_suite is not None:
         header.update(task=args.task, per_suite=args.per_suite)
+    if args.stop_repeats:
+        header["stop_repeats"] = True
     plan = schedule(subset(header), args.seed)
     manifest = args.out / "protocol.json"
     archive = args.out / "episodes.jsonl.gz"
@@ -501,11 +574,14 @@ def main():
     sample.add_argument("--seed", type=int, required=True)
     sample.add_argument("--sampling", choices=SAMPLING, default="greedy")
     sample.add_argument("--guided", action="store_true", help="Narrow each turn to actions suited to the public state")
+    sample.add_argument("--stop-repeats", action="store_true", help="Submit after three identical action cycles")
     sample.add_argument("--resume", action="store_true")
     sample.add_argument("--jobs", type=int, default=2)
     verify = commands.add_parser("check")
     verify.add_argument("archive", type=Path)
     verify.add_argument("--replay", action="store_true")
+    verify.add_argument("--limits", action="store_true",
+                        help="Replay and regrade with a four-turn cutoff and a repeat stop")
     verify.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
     if args.jobs < 1:
@@ -516,7 +592,9 @@ def main():
         header, *records = map(json.loads, gzip.decompress(args.archive.read_bytes()).splitlines())
         if digest(records) != header["records_hash"]:
             raise ValueError("Changed archive")
-        result = audit(header, records, args.jobs if args.replay else 0)
+        result = audit(header, records, args.jobs if args.replay or args.limits else 0)
+        if args.limits:
+            result["limits"] = limit_report(records, args.jobs)
     print(json.dumps(result, indent=2, sort_keys=True))
 
 
