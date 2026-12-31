@@ -20,11 +20,11 @@ from emend.project_config import LAKEFILES
 MATHLIB_MOUNT = "/mathlib/Mathlib"
 
 
-PROOF_PROMPT = """Fill the selected proof using the available Lean tools.
-Inspect goals first. Prefer imported results to re-proving them. Use lookup to
-search imports by fragments of theorem names and constants in their types.
-Use have to establish intermediate typeclass instances.
-Check implicit arguments. Correct errors using the compiler feedback.
+PROOF_PROMPT = r"""Start with goals and work backwards from the conclusion.
+Look up one theorem at a time with one or two fragments, e.g. lookup(query="IsCompact image").
+Check exact names together with signatures(names=["IsCompact.image"]) when available.
+Submit the whole term after := with prove. For tactics include by, e.g. prove(proof="by\n  exact h").
+If an error repeats, check the definitions and implicit arguments before retrying.
 Use ordinary proof terms only. No sorry, admit, native_decide, commands, IO or new axioms."""
 
 

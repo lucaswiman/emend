@@ -201,6 +201,26 @@ def test_proof_subset_preserves_the_order_and_locks_its_sources(monkeypatch):
     assert study.manifest(programs, "functions", "test", "low", 1, 2, 3, False)["mathlib_mount"] is None
 
 
+def test_small_pi_run_locks_task_selection_and_keeps_each_menu(monkeypatch):
+    from benchmarks.agent import pi_study as study
+
+    monkeypatch.setattr(study, "runtime", lambda task: "test")
+    monkeypatch.setattr(study, "launcher", lambda: {})
+    settings = ("challenge", "test", "low", 123, 2, 2, True)
+    ids = ["python/editing/timer", "lean/standalone/linear_factor"]
+    tasks, h = study.plan(*settings, ids)
+    assert sorted(t.id for t in tasks) == h["selected"] == sorted(ids)
+    assert h == study.plan(*settings, h["selected"])[1]
+    assert set(h["prompts"]) == set(ids)
+    assert {k: sorted(v) for k, v in h["schedule"]} == {
+        ids[0]: ["pi", "refactor"], ids[1]: ["lean", "pi", "refactor"]
+    }
+    for invalid in ([], ids[:1] * 2, ids + ["unknown"]):
+        with pytest.raises(ValueError):
+            study.plan(*settings, invalid)
+    assert "selected" not in study.plan(*settings)[1]
+
+
 def test_pi_guidance_keeps_the_task_and_limits_fixed():
     from benchmarks.agent.pi_study import instructions, tasks_for
 
@@ -247,6 +267,29 @@ def test_pi_records_validate_the_end_of_the_session_and_the_whole_block(tmp_path
         check()
 
 
+def test_verify_regrades_complete_blocks_even_if_a_later_block_exhausts_retries(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from benchmarks.agent import pi_study as study
+
+    calls = []
+    tasks = [SimpleNamespace(id="a"), SimpleNamespace(id="b")]
+
+    def blocks(root, manifest, *, include_exhausted):
+        assert include_exhausted
+        yield "a", {"pi": {"verified": False, "submission": "solution"}}, 0
+        yield "b", None, 1
+
+    def assess(task, submission):
+        calls.append((task.id, submission))
+        return False
+
+    monkeypatch.setattr(study, "records", blocks)
+    monkeypatch.setattr(study, "assess", assess)
+    with pytest.raises(ValueError, match="Excluded after retries: b"):
+        study.verify(tmp_path, {}, tasks, jobs=1)
+    assert calls == [("a", "solution")]
+
+
 def test_pi_stops_scheduling_after_infrastructure_retries(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from benchmarks.agent import pi_study as study
@@ -264,6 +307,17 @@ def test_pi_stops_scheduling_after_infrastructure_retries(monkeypatch, tmp_path)
     with pytest.raises(RuntimeError, match="retries"):
         study.play(tmp_path, h, tasks, jobs=1)
     assert calls == [("a", "pi"), ("a", "refactor")] * 2
+    # Neither a missing task nor unrecorded retries count as an exhausted block.
+    (tmp_path / "manifest.json").touch()
+    with pytest.raises(ValueError, match="Missing or unexpected"):
+        list(study.records(tmp_path, h, include_exhausted=True))
+    first = dict(h, schedule=h["schedule"][:1])
+    with pytest.raises(ValueError, match="Missing complete"):
+        list(study.records(tmp_path, first))
+    assert list(study.records(tmp_path, first, include_exhausted=True)) == [("a", None, 1)]
+    (tmp_path / study.digest("a") / "2").mkdir()
+    with pytest.raises(ValueError, match="Stray"):
+        list(study.records(tmp_path, first, include_exhausted=True))
 
 
 def test_pi_proof_timeouts_are_failed_candidates(monkeypatch):

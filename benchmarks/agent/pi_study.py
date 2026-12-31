@@ -68,17 +68,21 @@ def filename(task):
 
 
 # The same optional text goes to every condition, including Pi on its own.
-CODE_GUIDE = """Inspect the source first. For repeated calls with varying arguments, derive one
-transformation by argument role. If rewrite is listed, use it first for the repeated change.
-Example: pattern="old($A, $B)", replacement="new($B, ($A) + 1)", apply=true.
-Otherwise use a short script in bash or a batch of exact replacements in edit.
-Preserve grouping and check units and boundary cases. Inspect the result and test it."""
-LEAN_GUIDE = """Work backwards from the conclusion. If goals and prove are listed, start with
-goals, check relevant lemmas with lookup or signatures, and submit a complete proof
-with prove. A verified proof is saved in Task.lean. Otherwise read Task.lean, use
-rg in /mathlib and check candidate names with #check in a scratch file. Use edit to
-save the proof. Check implicit arguments. Use have for intermediate instances.
-Use compiler diagnostics to correct the proof and recheck the final file."""
+CODE_GUIDE = """Use rewrite for a repeated API change when available. Read the source.
+Derive the new arguments once. Check signs, units and grouping. Apply the formula
+directly to the original file in one call. The tool saves the edits itself with apply=true.
+For example, rewrite(path="client.py", pattern="old($A, $B)", replacement="new($B, ($A) + 1)", apply=true).
+Use the actual filename and APIs. Each capture includes nested calls and commas.
+Without rewrite use a short script in bash or a batch of exact edits.
+Test the result. If the numbers differ, recheck the formula against the API contract and correct it."""
+LEAN_GUIDE = r"""Work backwards from the conclusion. If goals is available, start there.
+Look up one theorem at a time with one or two fragments, e.g. lookup(query="IsCompact image").
+Check exact names, including definitions, with signatures(names=["IsCompact.image"]).
+A source match in Mathlib can be outside the imports. Submit the whole proof using
+prove(proof="by\n  ..."). Include by and indent tactics. A success saves the proof.
+Without proof tools, read Task.lean, use rg in /mathlib, check names with #check and use edit.
+If an error repeats, inspect the relevant definition before trying again. Mathlib.Topology.Basic
+is at /mathlib/Mathlib/Topology/Basic.lean. Check the final file with lean Task.lean."""
 
 
 def instructions(task, *, guided=False):
@@ -253,6 +257,22 @@ def manifest(tasks, group, model, thinking, seed, retries, jobs, guided):
                 conditions={k: list(menu(k)) for k in menus}, schedule=order)
 
 
+def plan(group, model, thinking, seed, retries, jobs, guided, selected=None):
+    """Keep complete tool comparisons even for a small debugging sample."""
+    tasks = tasks_for(group)
+    if selected is not None:
+        if not selected or len(set(selected)) != len(selected):
+            raise ValueError("Select one or more distinct task IDs")
+        unknown = set(selected) - {t.id for t in tasks}
+        if unknown:
+            raise ValueError(f"Tasks outside {group}: {', '.join(sorted(unknown))}")
+        tasks = [t for t in tasks if t.id in selected]
+    h = manifest(tasks, group, model, thinking, seed, retries, jobs, guided)
+    if selected is not None:
+        h["selected"] = sorted(selected)
+    return tasks, h
+
+
 def play(root, h, tasks, jobs):
     by_id = {t.id: t for t in tasks}
 
@@ -289,8 +309,8 @@ def play(root, h, tasks, jobs):
             stopped.set()
 
 
-def records(root, h):
-    """Validate every attempt, including superseded ones. Yield the retained blocks."""
+def records(root, h, *, include_exhausted=False):
+    """Validate all attempts. An exhausted block has no retainable sessions."""
     expected_paths = {"manifest.json", *(digest(tid) for tid, _ in h["schedule"])}
     if {p.name for p in root.iterdir()} != expected_paths:
         raise ValueError("Missing or unexpected task records")
@@ -328,22 +348,29 @@ def records(root, h):
                 yield tid, block, attempt
                 break
         else:
-            raise ValueError(f"Missing complete comparison for {tid}")
+            if {p.name for p in path.iterdir()} != {str(i) for i in range(h["retries"] + 1)}:
+                raise ValueError("Stray records after exhausted retries")
+            if not include_exhausted:
+                raise ValueError(f"Missing complete comparison for {tid}")
+            yield tid, None, h["retries"]
 
 
 def verify(root, h, tasks, jobs):
     by_id = {t.id: t for t in tasks}
-    entries = list(records(root, h))
+    entries = list(records(root, h, include_exhausted=True))
+    exhausted = [tid for tid, block, _ in entries if block is None]
 
     def regrade(item):
         tid, row = item
         if assess(by_id[tid], row["submission"]) != row["verified"]:
             raise ValueError(f"Grading drift in {tid} {row['condition']}")
 
-    trials = [(tid, row) for tid, block, _ in entries for row in block.values()]
+    trials = [(tid, row) for tid, block, _ in entries if block is not None for row in block.values()]
     with ThreadPoolExecutor(jobs) as pool:
         list(pool.map(regrade, trials))
-    print(f"Regraded {len(trials)} sessions from {len(entries)} complete blocks.")
+    print(f"Regraded {len(trials)} sessions from {len(entries) - len(exhausted)} complete blocks.")
+    if exhausted:
+        raise ValueError(f"Incomplete comparison. Excluded after retries: {', '.join(exhausted)}")
 
 
 def main():
@@ -351,6 +378,7 @@ def main():
     p.add_argument("action", choices=("run", "verify"))
     p.add_argument("directory", type=Path)
     p.add_argument("--group", choices=GROUPS, default="challenge")
+    p.add_argument("--task", action="append", help="Run all conditions for this task ID. Repeat for a small sample.")
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--thinking", choices=THINKING, default="low")
     p.add_argument("--guided", action="store_true", help="Append the same tool guidance to all conditions")
@@ -363,9 +391,11 @@ def main():
     os.umask(0o077)
     path = args.directory / "manifest.json"
     if args.action == "run":
-        tasks = tasks_for(args.group)
-        h = manifest(tasks, args.group, args.model, args.thinking, args.seed, args.retries,
-                     args.jobs, args.guided)
+        try:
+            tasks, h = plan(args.group, args.model, args.thinking, args.seed, args.retries,
+                            args.jobs, args.guided, args.task)
+        except ValueError as exc:
+            p.error(str(exc))
         if not path.exists():
             preflight(tasks, args.jobs)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -375,12 +405,13 @@ def main():
             p.error("Run settings changed. Use a new directory")
         play(path.parent, h, tasks, args.jobs)
     else:
+        if args.task:
+            p.error("verify uses the task selection stored in the manifest")
         h = json.loads(path.read_bytes())
-        tasks = tasks_for(h["group"])
         if h.get("format") != FORMAT:
             p.error("Use the original revision to verify this archive")
-        expected = manifest(tasks, h["group"], h["model"], h["thinking"], h["seed"], h["retries"],
-                            h["jobs"], h["guided"])
+        tasks, expected = plan(h["group"], h["model"], h["thinking"], h["seed"], h["retries"],
+                               h["jobs"], h["guided"], h.get("selected"))
         if digest(h) != digest(expected):
             p.error("Reconstruct the original build and toolchain to verify")
         verify(path.parent, h, tasks, args.jobs)

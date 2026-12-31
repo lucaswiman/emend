@@ -15,15 +15,18 @@ import time
 
 
 DEFAULT_MODEL = "gpt-6-luna"
-DEFAULT_PROMPT = """Use read, edit, write and bash for ordinary work.
-Use rewrite for repeated expressions with varying arguments. For symbols use search,
-then the returned file.py::name for references or rename. Preview multi-file changes first.
-Stay in scope and report what you verified."""
+REWRITE_GUIDE = """For repeated API changes derive the new arguments once. Check signs, units and grouping.
+Use rewrite directly on the original file. For example, pattern="old($A, $B)" and
+replacement="new($B, ($A) + 1)". Each capture includes nested calls and commas."""
+DEFAULT_PROMPT = f"""Use read, edit, write and bash for ordinary work.
+{REWRITE_GUIDE}
+Use search to find definitions and pass the returned file.py::name to references or rename.
+Preview multi-file changes first. Stay in scope and report what you verified."""
 CUSTOM_TOOLS_PROMPT = """Use the available tools. Check scope before editing.
 Preview changes and apply only if authorized. Report what you verified."""
-FILE_PROMPT = """Edit the staged file. Preserve formatting including whether the file has a final newline.
-Use a structural rewrite for repeated expressions with different arguments if it helps.
-Use apply=true for emend changes. Check the result and report what changed."""
+FILE_PROMPT = f"""Edit the staged file. Preserve formatting including whether the file has a final newline.
+{REWRITE_GUIDE}
+With apply=true emend saves the edits itself. Check the result and report what changed."""
 
 
 def agent_args(model: str, thinking: str, system: str, task: str, *options: str) -> list[str]:

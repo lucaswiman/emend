@@ -3,6 +3,7 @@
 [Compare Pi with and without emend](PI_STUDY.md) with `benchmarks.agent.pi_study`.
 It keeps Pi's native file editing and shell tools in every condition. The
 agent sees each emend tool under its short name, such as `rewrite` or `goals`.
+[Try a few problems](PI_STUDY.md#trying-a-few-problems) with repeated `--task` options before running a larger comparison.
 
 * `emend-pi` runs one agent in a trusted project, optionally limited to a proof or file.
 * `benchmarks.agent.rl` gives a policy an isolated task, tool observations and a terminal reward. It runs offline without Pi, model weights or an API key.

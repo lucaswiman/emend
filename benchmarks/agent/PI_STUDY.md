@@ -18,9 +18,37 @@ exact replacements. The agent can also write a script in `bash`. Both
 options work in every condition. A successful `prove` updates the proof
 in the staged file. It does not end the session or confer a passing grade.
 
+## Trying a few problems
+
+Use the [runtime setup](REPRODUCE.md). For prompt or tool development,
+select one to three problems by ID. Start in a new private directory
+after each change. For example, to try two migrations with a short guide
+in both conditions, run
+
+```bash
+umask 077
+out=../pi-results/try-01
+python -m benchmarks.agent.pi_study run "$out" --guided --jobs 2 \
+  --task python/editing/rolling --task rust/editing/checkpoint
+python -m benchmarks.agent.pi_study verify "$out" --jobs 2
+```
+
+Use `--group migrations` to add Pi with just `rewrite` to this comparison.
+A Lean example is `--task lean/standalone/linear_factor` in the default
+group. A selection keeps every condition for each chosen task. Verification
+reads the selection from the manifest and makes no model calls. If every
+task was attempted but retries ran out, it regrades the complete blocks,
+lists excluded tasks and exits unsuccessfully. It rejects missing records.
+
+Inspect the first failure before expanding the sample. Keep these runs
+separate from the estimates below. The current guided prompts and feedback
+have changed since those experiments. Use the original revisions for replay.
+
 ## Primary design
 
 Use GPT-6 Luna, GPT-6.1 Terra, GPT-6.1 Sol and GPT-6.2 Sol at low reasoning.
+For the original primary and prompt experiments use
+[5070da7](https://github.com/lucaswiman/emend/tree/5070da74f9e2257286732c0d799492c585b2e67d).
 For each model run the two groups below. Keep them separate when reporting.
 
 * `challenge` contains 36 migrations in Python, Rust and TypeScript (12 API
@@ -119,7 +147,7 @@ instructions with seed 121918, and append a short guide with seed 121919. Each
 schedule has 183 sessions. Within a schedule, only the tool list varies between
 conditions. The guide is identical for every condition on a given task. It
 describes both a Pi approach and how to use additional tools when present.
-See [the literal instructions](pi_study.py) in `CODE_GUIDE` and `LEAN_GUIDE`.
+See [the literal instructions](https://github.com/lucaswiman/emend/blob/5070da74f9e2257286732c0d799492c585b2e67d/benchmarks/agent/pi_study.py) in `CODE_GUIDE` and `LEAN_GUIDE`.
 
 Count how often the model requests `rewrite` on migrations and `goals` and
 `prove` on proofs. Measure the same paired differences in passes and tokens
@@ -183,6 +211,8 @@ python -m benchmarks.agent.pi_study verify "$out" --jobs 3
 
 ## Offering only the migration tool
 
+Use [2c1d1ed](https://github.com/lucaswiman/emend/tree/2c1d1ed0c8aa219bf2a20cfca03a262711e265b8)
+for the original three-way migration experiment.
 The question is whether offering just the relevant refactoring operation
 changes how often Luna uses it, how many migrations pass or how many tokens
 the model uses. Run a fresh comparison on all 36 migrations, keeping the
