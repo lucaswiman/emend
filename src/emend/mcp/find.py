@@ -12,7 +12,7 @@ from typing import Annotated
 
 from pydantic import Field
 
-from emend.component_selector import parse_extended_selector, parse_selector
+from emend.component_selector import ExtendedSelector, parse_extended_selector, parse_selector
 from emend.transform import find_pattern_in_project, cmd_lookup
 from emend import ast_commands
 
@@ -22,6 +22,15 @@ from emend.mcp.dispatch import mcp_app, source_files
 def display_path(path) -> str:
     """Shorten locations within this checkout, leaving source text untouched."""
     return str(path).removeprefix(os.path.join(os.getcwd(), ""))
+
+
+def symbol_query(query: str) -> ExtendedSelector | None:
+    # A bare name must obey the same grammar as the part after a file selector.
+    # This also distinguishes Rust paths like crate::run from file.rs::run.
+    try:
+        return parse_extended_selector("**::" + query)
+    except ValueError:
+        return None
 
 
 def code_matches(query, paths, *, strict=False, **filters):
@@ -35,7 +44,7 @@ def search(
     query: Annotated[str, Field(description=(
         "Search query payload. "
         "Code mode: pattern or literal code snippet. "
-        "Symbol mode: selector (file.py::sym) or bare symbol name. "
+        "Symbol mode: selector (file.py::sym), bare or qualified name (Class.method). "
         "Summary mode: optional selector filter when files is set."
     ))] = "",
     files: Annotated[list[str] | None, Field(description="File scope(s): file paths, globs, or directories.")] = None,
@@ -208,7 +217,14 @@ def search(
     elif query:
         if not files:
             file_or_pattern = "."
-        if name is None:
+        symbol = symbol_query(query) if "." in query else None
+        if symbol and len(symbol.symbol_path) > 1 and not symbol.component:
+            # Match the full path, including declarations in separate
+            # namespaces, while filtering on the leaf name.
+            selector_str = f"{file_or_pattern}::{query}"
+            if name is None:
+                name = symbol.symbol_path[-1]
+        elif name is None:
             name = query
 
     return cmd_lookup(

@@ -876,7 +876,11 @@ def test_lookup_prefilters_only_literal_names_and_still_checks_declarations(tmp_
 
     assert lookup("matchName").strip() == f"{tmp_path}/hit.lean::Demo.matchName"
     assert parsed == {"hit.lean", "comment.rs"}
+    for pattern in ("matchN*", "*Name", "mat?h*me", "*match*Name*"):
+        assert lookup(pattern).strip() == f"{tmp_path}/hit.lean::Demo.matchName"
+        assert parsed == {"hit.lean", "comment.rs"}
     assert not lookup("absent") and not parsed
+    assert not lookup("*absent*") and not parsed
     for pattern in ("other*", "other_nam?", "/^other/"):
         assert "plain.py::other_name" in lookup(pattern)
     assert "plain.py::other_name" in lookup("OTHER_NAME", case_insensitive=True)
@@ -884,16 +888,17 @@ def test_lookup_prefilters_only_literal_names_and_still_checks_declarations(tmp_
     assert len(lookup("matchName", "other_name").splitlines()) == 2
 
 
-@pytest.mark.parametrize("suffix, options", [
-    ("", []), ("", ["--output", "metadata"]), ("", ["--output", "selector"]),
-    ("[proof]", []),
+@pytest.mark.parametrize("name, options", [
+    ("needle", []), ("needle", ["--output", "metadata"]), ("needle", ["--output", "selector"]),
+    ("needle[proof]", []), ("nee*le", ["--output", "selector"]),
 ])
-def test_directory_selectors_read_only_candidate_snapshots(tmp_path, monkeypatch, suffix, options):
+def test_directory_selectors_read_only_candidate_snapshots(tmp_path, monkeypatch, name, options):
     from emend.transform import dispatch
 
     (tmp_path / "A.lean").write_text("namespace Demo\ntheorem needle : True := by trivial\nend Demo\n")
     (tmp_path / "B.lean").write_text("namespace Other\ntheorem needle : True := by trivial\nend Other\n")
     (tmp_path / "C.lean").write_text("namespace Demo\ntheorem unrelated : True := by trivial\nend Demo\n")
+    (tmp_path / "D.lean").write_text("theorem Demo.need : True := by trivial\n")
     snapshots = []
     read = dispatch.read_pattern_sources
 
@@ -905,9 +910,9 @@ def test_directory_selectors_read_only_candidate_snapshots(tmp_path, monkeypatch
         return sources
 
     monkeypatch.setattr(dispatch, "read_pattern_sources", collect)
-    result = runner.invoke(app, ["-L", "lean", "find", "Demo.needle" + suffix, str(tmp_path), *options])
+    result = runner.invoke(app, ["-L", "lean", "find", "Demo." + name, str(tmp_path), *options])
     assert result.exit_code == 0, result.output
-    assert ("by trivial" if suffix else "needle") in result.output
+    assert ("by trivial" if "[proof]" in name else "needle") in result.output
     assert [path for path, _ in snapshots] == [str(tmp_path / "A.lean")]
 
 

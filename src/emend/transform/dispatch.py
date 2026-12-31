@@ -24,15 +24,21 @@ def _lookup_sources(
     filters: QueryFilter | None = None,
 ) -> Iterator[tuple[str, str]]:
     """Read each candidate once for both the filter and the selected output."""
-    # Literal path segments are required even when namespaces are declared
-    # separately. Multiple name filters, on the other hand, are alternatives.
-    hints = [p for p in target.symbol_path if p.isidentifier()] if target else []
+    # A selector can span separate namespaces. Every literal fragment must
+    # occur somewhere in the file, but the dots need not occur at all.
+    hints = []
+    if target:
+        for segment in target.symbol_path:
+            if "[" not in segment and not segment.startswith("«"):
+                hints.extend(part for part in segment.split("*") if part.isidentifier())
+    # Multiple --name filters are alternatives. A single filter supports
+    # both * and ? globs as well as slash-delimited regular expressions.
     if filters and len(filters.names) == 1 and not (filters.case_insensitive or filters.smart_case):
-        literal = filters.names[0]
-        if literal and not any(c in literal for c in "*/?") and literal not in hints:
-            hints.append(literal)
+        pattern = filters.names[0]
+        if "/" not in pattern:
+            hints.extend(part for part in pattern.replace("?", "*").split("*") if part)
     if hints and len(paths) > 1 and not matching and current_edit_session() is None:
-        yield from read_pattern_sources(paths, hints, strict=True)
+        yield from read_pattern_sources(paths, list(dict.fromkeys(hints)), strict=True)
     else:
         for path in paths:
             yield path, read_source(path)

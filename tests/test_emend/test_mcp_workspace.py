@@ -53,8 +53,9 @@ def test_agent_profile_leaves_native_tools_to_the_harness():
             dump_schema("agent", [name])
 
 
-def test_short_search_uses_qualified_names_in_the_selected_scope(tmp_path, monkeypatch):
+def test_search_uses_qualified_names_in_the_selected_scope(tmp_path, monkeypatch):
     from emend.mcp.agent import search
+    from emend.mcp.find import search as full_search
 
     monkeypatch.chdir(tmp_path)
     (tmp_path / "Lib.lean").write_text(
@@ -68,3 +69,9 @@ def test_short_search_uses_qualified_names_in_the_selected_scope(tmp_path, monke
     assert search("::Container.empty") == "Lib.lean::Container.empty"
     assert search("Container.*") == "Lib.lean::Container.empty"
     assert len(search("empty").splitlines()) == 3
+
+    for query, scope in (("Container.empty", "."), ("Container.em*", "."), ("Box.empty", "*.py")):
+        expected = search(query, path=scope)
+        result = full_search(mode="symbol", query=query, files=[scope], output="selector")
+        assert result.strip().removeprefix(f"{tmp_path}/") == expected
+    assert full_search(mode="symbol", query="/^e.pty$/", files=["."], output="count") == "3\n"

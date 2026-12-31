@@ -81,10 +81,11 @@ Canonical syntax is ``emend find [FLAGS] QUERY [FILES...]``.
 
 The ``--name`` filter needs no prebuilt index. For example,
 ``emend -L lean find Mathlib/ --name isOpen_iUnion`` reads source files in
-parallel and parses only candidates containing the exact name. Directory
-searches share a symbol cache per project. If SQLite storage is unavailable,
-lookup still works with an in-memory cache. Broad patterns can require
-parsing many more files.
+parallel and parses only candidates containing the exact name. A glob like
+``--name 'isOpen_iUnion*'`` uses the literal prefix to narrow the same search.
+Directory searches share a symbol cache per project. If SQLite storage is
+unavailable, lookup still works with an in-memory cache. Broad patterns and
+regular expressions can require parsing many more files.
 
 Mode detection:
 
