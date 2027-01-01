@@ -76,6 +76,7 @@ def run_sequence_check(
             line=0, col=0,
             policy_name=policy.name,
             check_name=f"sequence:{check.name}:error",
+            evaluation_error=True,
             severity=policy.severity,
             message=f"Sequence check setup failed: {exc}",
         )]
@@ -95,6 +96,7 @@ def run_sequence_check(
             line=0, col=0,
             policy_name=policy.name,
             check_name=f"sequence:{check.name}:error",
+            evaluation_error=True,
             severity=policy.severity,
             message=f"Sequence check failed: {exc}",
         )]

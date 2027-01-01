@@ -57,6 +57,90 @@ def _py(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.mark.parametrize("file,source,pattern", [
+    ("style.css", "main { color: red; }\n", "color: $X;"),
+    ("page.html", "<main><p>Hello</p></main>\n", "<p>$X</p>"),
+    ("template.j2", "{% if user %}{{ username }}{% endif %}\n", "{{ $X }}"),
+    ("users.sql", "SELECT name FROM users;\n", "SELECT $X FROM users;"),
+    ("facts.dl", ".decl old(n:number)\nold(1).\n", "old($X)."),
+])
+def test_concrete_language_pattern_matches_python_cli(tmp_path, file, source, pattern):
+    (tmp_path / file).write_text(source)
+    args = ["find", pattern, file, "--output=count"]
+    actual, expected = _run(args, tmp_path), _py(args, tmp_path)
+    assert actual.returncode == expected.returncode == 0, (actual.stderr, expected.stderr)
+    assert actual.stdout.strip() == expected.stdout.strip() == "1"
+
+
+def test_literal_pattern_matches_python_cli(tmp_path):
+    (tmp_path / "sample.py").write_text(
+        'emit("hello", 42, name)\nemit("he" "llo", 0x2a, name)\n'
+        "emit('hello', 4_2, name)\nemit('hello', 0x2b, name)\n"
+    )
+    args = ["find", 'emit("hello", 42, $X)', "sample.py", "--output=count"]
+    native, python = _run(args, tmp_path), _py(args, tmp_path)
+    assert native.returncode == python.returncode == 0, (native.stderr, python.stderr)
+    assert native.stdout.strip() == python.stdout.strip() == "3"
+
+
+@pytest.mark.parametrize("pattern", ['f"{$X}"', 'f"{$X!r}"', 'f"{$X:.2f}"'])
+def test_fstring_pattern_matches_python_cli(tmp_path, pattern):
+    (tmp_path / "prices.py").write_text("a = f'{x}'\nb = f'{x!r}'\nc = f'{x:.2f}'\nd = f'{x:.3f}'\n")
+    args = ["find", pattern, "prices.py", "--output=count"]
+    native, python = _run(args, tmp_path), _py(args, tmp_path)
+    assert native.returncode == python.returncode == 0, (native.stderr, python.stderr)
+    assert native.stdout.strip() == python.stdout.strip() == "1"
+
+
+@pytest.mark.parametrize("file,source,pattern,replacement,expected", [
+    ("a.sql", "SELECT greet FROM users WHERE name = 'greet';\n", "greet", "hello",
+     "SELECT hello FROM users WHERE name = 'greet';\n"),
+    ("a.sql", "SELECT lower(name), lower(city) FROM users;\n", "lower($X)", "upper($X)",
+     "SELECT upper(name), upper(city) FROM users;\n"),
+    ("page.j2", '{{ greet(name) }} {{ "greet" }}', "greet", "hello", '{{ hello(name) }} {{ "greet" }}'),
+    ("page.j2", "{# keep #} {# old #}", "{# old #}", "{# new #}", "{# keep #} {# new #}"),
+    ("style.css", '.greet { content: "greet"; }\n', "greet", "hello", '.hello { content: "greet"; }\n'),
+    ("style.css", '.greet { color: red; }\n', ".greet", ".welcome", '.welcome { color: red; }\n'),
+    ("facts.dl", '.decl greet(x:symbol)\ngreet("greet").\n', "greet", "hello",
+     '.decl hello(x:symbol)\nhello("greet").\n'),
+    ("facts.dl", "old(1).\nold(2).\n", "old($X).", "fresh($X).", "fresh(1).\nfresh(2).\n"),
+    ("a.sql", "SELECT name FROM users;\nSELECT age FROM users ;\n", "SELECT $X FROM users;",
+     "SELECT $X FROM members;", "SELECT name FROM members;\nSELECT age FROM members ;\n"),
+    ("a.sql", "SELECT age FROM users;\n", "SELECT $X FROM users",
+     "SELECT $X FROM members", "SELECT age FROM members;\n"),
+    ("a.sql", "SELECT a FROM users /* keep */;\nSELECT b FROM users -- note\n;\n",
+     "SELECT $X FROM users;", "SELECT $X FROM members;",
+     "SELECT a FROM members /* keep */;\nSELECT b FROM members -- note\n;\n"),
+    ("page.html", "<div>Hello <em>world</em></div>", "<div>$...X</div>",
+     "<section>$...X</section>", "<section>Hello <em>world</em></section>"),
+    ("page.j2", "{{ user.name }}", "{{ $...X }}", "{{ $...X | upper }}", "{{ user.name | upper }}"),
+    ("users.sql", "SELECT name,  age FROM users;\n", "SELECT $...X FROM users;",
+     "SELECT $...X FROM members;", "SELECT name,  age FROM members;\n"),
+    ("facts.dl", "old(2,3).\n", "old($...X).", "fresh($...X).", "fresh(2,3).\n"),
+])
+def test_concrete_language_pattern_edits(tmp_path, file, source, pattern, replacement, expected):
+    args = ["edit", "replace", pattern, replacement, file, "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {file: source}, args)
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for root in (rust_root, py_root):
+        assert (root / file).read_text() == expected
+
+
+@pytest.mark.parametrize("file,source,pattern,replacement", [
+    ("page.j2", "<a>{{ x }}</a><b>{{ y }}</b>", "<a>{{ $X }}</a>", "<strong>{{ $X }}</strong>"),
+    ("a.sql", "SELECT x FROM old;\n", "SELECT $X FROM old; SELECT $X FROM other;", "SELECT $X FROM fresh"),
+    ("a.py", "f(1)\n", "f($X)\ng($X)", "fresh($X)"),
+    ("a.ts", "f(1);\n", "f($X); g($X);", "fresh($X)"),
+    ("a.rs", "fn test(){ f(1); }\n", "f($X); g($X);", "fresh($X)"),
+])
+def test_concrete_language_pattern_rejects_multiple_roots(tmp_path, file, source, pattern, replacement):
+    args = ["edit", "replace", pattern, replacement, file, "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {file: source}, args)
+    assert rust.returncode == py.returncode == 2
+    for root in (rust_root, py_root):
+        assert (root / file).read_text() == source
+
+
 def _project(root: Path, files: dict[str, str]) -> Path:
     """Create a project with a real project marker (pyproject.toml) and `files`."""
     root.mkdir(parents=True, exist_ok=True)
@@ -540,6 +624,42 @@ def test_rename_targets_the_selected_definition(tmp_path: Path) -> None:
     assert (rust_root / "pkg/c.py").read_text(encoding="utf-8") == RENAME_C
 
 
+@pytest.mark.parametrize(("file", "source"), [
+    ("app.ts", "class A { run() {} }\nconst a = new A(); a.run();\n"),
+    ("app.py", "class A:\n    def run(self): pass\nA().run()\n"),
+    ("app.rs", "struct A;\nimpl A { fn run(&self) {} }\nfn f() { let a = A; a.run(); }\n"),
+])
+def test_rename_local_method_uses_owner_at_the_call(tmp_path, file, source):
+    command = ["edit", "rename", file + "::A.run"]
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, {file: source}, command + ["start", "--apply"], command + ["--to", "start", "--apply"])
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for root in (rust_root, py_root):
+        assert (root / file).read_text() == source.replace("run(", "start(")
+
+
+@pytest.mark.parametrize(("file", "source", "call"), [
+    ("sample.py", "# note\r\n# old(3) café\rdef old(x): return x\rresult = old(3)\r", "result = old(3)"),
+    ("sample.rs", "// note\r\n// old(3) café\rfn old(x: i32) -> i32 { x }\rfn f() { old(3); }\r",
+     "fn f() { old(3); }"),
+])
+def test_find_and_rename_use_the_same_cr_boundaries(tmp_path, file, source, call):
+    root = _project(tmp_path, {file: source})
+    for run in (_py, _run):
+        result = run(["find", "old($X)", file, "--output=code"], root)
+        assert result.returncode == 0, result.stderr
+        assert call in result.stdout and "café" not in result.stdout
+    command = ["edit", "rename", file + "::old"]
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, {file: source}, command + ["next_name", "--apply"],
+        command + ["--to", "next_name", "--apply"],
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    expected = source.replace("old(", "next_name(").replace("next_name(3) café", "old(3) café")
+    for project in (rust_root, py_root):
+        assert (project / file).read_bytes() == expected.encode()
+
+
 def test_rename_method_selector_targets_the_method(tmp_path: Path) -> None:
     rust_root, py_root, rust, py = _apply_both(
         tmp_path,
@@ -576,7 +696,7 @@ def test_rename_conflict_aborts_before_writing_anything(tmp_path: Path, new_name
 
 
 def test_rename_conflicts_match_the_python_cli(tmp_path: Path) -> None:
-    for new_name in ("existing", "zap"):
+    for new_name in ("existing", "zap", "class"):
         _rust_root, py_root, rust, py = _apply_both(
             tmp_path / new_name,
             RENAME_FILES,
@@ -586,6 +706,35 @@ def test_rename_conflicts_match_the_python_cli(tmp_path: Path) -> None:
         assert py.returncode != 0 and rust.returncode != 0
         for rel, text in RENAME_FILES.items():
             assert (py_root / rel).read_text(encoding="utf-8") == text, rel
+
+
+@pytest.mark.parametrize("replacement", ["get", "value", "type"])
+def test_contextual_typescript_names_are_valid_bindings(tmp_path, replacement):
+    source = "export function greet(x: number) { return x; }\n"
+    args = ["edit", "rename", "a.ts::greet"]
+    rust_root, py_root, rust, py = _apply_both(
+        tmp_path, {"a.ts": source}, [*args, replacement, "--apply"], [*args, "--to", replacement, "--apply"],
+    )
+    assert rust.returncode == py.returncode == 0, (rust.stderr, py.stderr)
+    for root in (rust_root, py_root):
+        assert (root / "a.ts").read_text() == source.replace("greet", replacement)
+
+
+def test_references_and_rename_fail_on_a_skipped_client(tmp_path):
+    source = "def lookup(): pass\n"
+    broken = b"from lib import lookup\nlookup()\n# \xff\n"
+    for run, dest in ((_py, ["--to", "fetch"]), (_run, ["fetch"])):
+        project = _project(tmp_path / run.__name__, {"lib.py": source})
+        client = project / "client.py"
+        client.write_bytes(broken)
+        selector = "lib.py::lookup"
+        for args in (["analyze", "refs", selector], ["edit", "rename", selector, *dest, "--apply"]):
+            result = run(args, project)
+            assert result.returncode != 0 and "client.py" in result.stderr, (result.stdout, result.stderr)
+        assert (project / "lib.py").read_text() == source
+        assert client.read_bytes() == broken
+        client.write_text("from lib import lookup\nlookup()\n")
+        assert run(["analyze", "refs", selector], project).returncode == 0
 
 
 def test_rename_unknown_symbol_is_an_error(tmp_path: Path) -> None:
@@ -746,7 +895,7 @@ def test_component_edit_matches_python_cli(tmp_path: Path, edit: list[str]) -> N
         # definition's indentation (the Python CLI writes them at column 0).
         (["add", "m.py::K.q[decorators]", "staticmethod"], "    @staticmethod\n    def q(self, x):\n"),
         (["add", "m.py::K.p[decorators]", "functools.cache"], "    @property\n    @functools.cache\n    def p(self):\n"),
-        (["set", "m.py::K.q[body]", "return x * 2"], "    def q(self, x):\n\n        return x * 2\n"),
+        (["set", "m.py::K.q[body]", "return x * 2"], "    def q(self, x):\n        return x * 2\n"),
         (["set", "m.py::tail[decorators]", "functools.cache"], "@functools.cache\ndef tail():\n"),
         (["set", "m.py::Plain[bases]", "A"], "class Plain(A):\n"),
     ],
@@ -1155,9 +1304,14 @@ def test_check_honours_enabled_and_language(tmp_path: Path) -> None:
         "  ts-rule:\n    find: 'print($X)'\n    language: typescript\n"
     )
     root = _lint_project(tmp_path, rules, {"src/web.ts": "export function f(x: string) {\n  print(x);\n}\n"})
-    res = _run(["check", ".", "--json"], root)
-    assert res.returncode == 1, res.stderr
-    assert sorted((v["rule"], Path(v["file"]).name) for v in json.loads(res.stdout)) == [
+    args = ["check", ".", "--json"]
+    native = _run(args, root)
+    # A directory defaults to Python in the Typer CLI. Select both languages.
+    python = [_py(["-L", lang, *args], root) for lang in ("python", "typescript")]
+    for res in (native, *python):
+        assert res.returncode == 1, res.stderr
+    assert _violation_keys(native.stdout) == sorted(key for res in python for key in _violation_keys(res.stdout))
+    assert sorted((v["rule"], Path(v["file"]).name) for v in json.loads(native.stdout)) == [
         ("py-rule", "app.py"),
         ("ts-rule", "web.ts"),
     ]
@@ -1219,6 +1373,59 @@ def test_bad_pattern_or_missing_config_is_an_error(tmp_path: Path) -> None:
     assert "bad" in res.stderr
     root = _project(tmp_path / "none", {"src/app.py": "x = 1\n"})
     assert _run(["check", "."], root).returncode == 2
+
+
+def test_lint_positive_scope_matches_python_before_and_after_fix(tmp_path: Path) -> None:
+    source = "def keep(): old(1)\ndef test_run(): old(2)\n"
+    files = {
+        "app.py": source,
+        ".emend/rules.yaml": "rules:\n  upgrade:\n    find: old($X)\n    replace: fresh($X)\n    within: def test_*\n",
+    }
+    for run, directory in ((_py, "py"), (_run, "rust")):
+        root = _project(tmp_path / directory, files)
+        report = run(["check", ".", "--json"], root)
+        assert report.returncode == 1, report.stderr
+        assert [v["line"] for v in json.loads(report.stdout)] == [2]
+        run(["lint", ".", "--fix"], root)
+        assert (root / "app.py").read_text() == source.replace("old(2)", "fresh(2)")
+        assert run(["check", ".", "--json"], root).returncode == 0
+
+
+def test_lint_file_alias_and_exclusions_match_python(tmp_path: Path) -> None:
+    sources = ["src/app.py", "src/generated.py", "src/skip.py", "other.py"]
+    files = {file: "old(1)\n" for file in sources}
+    files[".emend/rules.yaml"] = (
+        "exclude-paths: [src/generated.py]\nrules:\n  upgrade:\n    find: old($X)\n"
+        "    file: src/**\n    exclude-paths: [src/skip.py]\n    replace: fresh($X)\n"
+    )
+    for run, directory in ((_py, "py"), (_run, "rust")):
+        root = _project(tmp_path / directory, files)
+        for scope in (".", "src", str(root / "src"), "src/app.py"):
+            report = run(["check", scope, "--json"], root)
+            assert report.returncode == 1, report.stderr
+            assert [Path(r["file"]).name for r in json.loads(report.stdout)] == ["app.py"]
+        (error, message), = _mcp_calls(root, [("check", {})])
+        assert not error, message
+        assert [Path(r["file"]).name for r in json.loads(message)["violations"]] == ["app.py"]
+        run(["lint", ".", "--fix"], root)
+        assert [(root / file).read_text() for file in sources] == ["fresh(1)\n"] + ["old(1)\n"] * 3
+
+
+@pytest.mark.parametrize("scope", [
+    "within: null", "inside: def\n    not-within: class", "not_inside: []", "files: []",
+    "language: null", "file: src/**\n    files: lib/**", "not-where: def",
+])
+def test_lint_refuses_ambiguous_fixes(tmp_path: Path, scope: str) -> None:
+    files = {
+        "app.py": "old(1)\n",
+        ".emend/rules.yaml": f"rules:\n  upgrade:\n    find: old($X)\n    replace: fresh($X)\n    {scope}\n",
+    }
+    for run, directory in ((_py, "py"), (_run, "rust")):
+        root = _project(tmp_path / directory, files)
+        failure = run(["lint", ".", "--fix"], root)
+        assert failure.returncode != 0
+        assert "upgrade" in failure.stderr + failure.stdout
+        assert (root / "app.py").read_text() == files["app.py"]
 
 
 def test_lint_fix_applies_valid_fixes_and_matches_python(tmp_path: Path) -> None:
@@ -1428,7 +1635,8 @@ def _mcp_calls(root: Path, calls: list[tuple[str, dict]]) -> list[tuple[bool, st
         }) + "\n"
         for i, (name, arguments) in enumerate(calls)
     )
-    res = _run(["tool", "mcp", "--project", str(root)], root, input_text=requests)
+    # Check that a server started from elsewhere honors its project.
+    res = _run(["tool", "mcp", "--project", str(root)], root.parent, input_text=requests)
     assert res.returncode == 0, res.stderr
     responses = [json.loads(line) for line in res.stdout.splitlines()]
     assert [r["id"] for r in responses] == list(range(1, len(calls) + 1))
@@ -1444,7 +1652,9 @@ def test_mcp_transform_schema_has_the_python_servers_arguments() -> None:
     python_arguments = {arg.arg for arg in transform.args.args + transform.args.kwonlyargs}
     res = _run(["tool", "mcp", "--schema"], REPO_ROOT)
     assert res.returncode == 0, res.stderr
-    tool = next(t for t in json.loads(res.stdout) if t["name"] == "transform")
+    tools = json.loads(res.stdout)
+    assert all(t["inputSchema"]["additionalProperties"] is False for t in tools)
+    tool = next(t for t in tools if t["name"] == "transform")
     assert set(tool["inputSchema"]["properties"]) == python_arguments
 
 
@@ -1469,6 +1679,99 @@ def test_mcp_transform_replace_touches_only_the_given_path(tmp_path: Path) -> No
     assert [Path(f["file"]).name for f in json.loads(text)["files"]] == ["api.py"]
     assert "log(n)" in (root / "pkg/api.py").read_text(encoding="utf-8")
     assert (root / "pkg/core.py").read_text(encoding="utf-8") == MCP_FILES["pkg/core.py"]
+
+
+def test_mcp_rejects_ambiguous_rewrites_before_saving(tmp_path: Path) -> None:
+    files = {"a.py": "print(1)\n", "data.txt": "print(2)\n", "app.ts": "print(3);\n",
+             "styles/a.css": ".print { color: red; }\n", "styles/page.py": "print(4)\n"}
+    root = _project(tmp_path, files)
+    replace = {"operation": "replace", "pattern": "print($X)", "replacement": "log($X)", "apply": True}
+    invalid = [
+        {"path": ""}, {"path": "data.txt"}, {"path": "."}, {"path": "styles"},
+        {"path": "a.py", "apply": None}, {"path": "app.ts", "replacement": "log($TYPO)"},
+        {"path": "app.ts", "replacement": "log('${X.content}')"},
+    ]
+    for (error, text), args in zip(_mcp_calls(root, [
+        ("transform", {**replace, **args}) for args in invalid
+    ]), invalid, strict=True):
+        assert error, (args, text)
+    assert {name: (root / name).read_text() for name in files} == files
+
+
+def test_mcp_rewrite_aborts_on_unreadable_source(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"pkg/a.py": "print(1)\n"})
+    (root / "pkg/b.py").write_bytes(b"\xff")
+    (error, message), = _mcp_calls(root, [
+        ("transform", {"operation": "replace", "pattern": "print($X)", "replacement": "log($X)",
+                       "path": "pkg", "apply": True}),
+    ])
+    assert error and "b.py" in message
+    assert (root / "pkg/a.py").read_text() == "print(1)\n"
+
+
+def test_mcp_scopes_search_check_and_replace_to_configured_grammars(tmp_path: Path) -> None:
+    rules = "rules:\n  old-style:\n    language: css\n    find: '.old'\n    message: 'migrate'\n"
+    root = _project(tmp_path, {"styles/site.css": ".old { color: red; }\n", ".emend/rules.yaml": rules})
+    search = {"query": ".old", "mode": "pattern"}
+    scoped, missing, unscoped, unknown, check, edit, recheck = _mcp_calls(root, [
+        ("search", {**search, "file": "styles/site.css"}),
+        ("search", {**search, "file": "missing.css"}),
+        ("search", search),
+        ("check", {"rule": "typo"}),
+        ("check", {"rule": "old-style"}),
+        ("transform", {"operation": "replace", "pattern": ".old", "replacement": ".new",
+                       "path": "styles", "apply": True}),
+        ("check", {}),
+    ])
+    assert missing[0] and unknown[0]
+    for error, text in (scoped, unscoped, check):
+        assert not error and json.loads(text)["count"] == 1, text
+    assert not edit[0] and (root / "styles/site.css").read_text() == ".new { color: red; }\n"
+    assert not recheck[0] and json.loads(recheck[1])["count"] == 0
+
+
+def test_mcp_search_and_graph_honor_file_and_see_renames(tmp_path: Path) -> None:
+    root = _project(tmp_path, {**MCP_FILES, "other/pkg/core.py": "def compute(): pass\n",
+                               "pkg/core.pyi": "def compute(a): ...\n"})
+    scope = {"file": "pkg/core.py", "mode": "symbol"}
+    before, graph, edit, after = _mcp_calls(root, [
+        ("search", {**scope, "query": "compute"}),
+        ("analyze", {"mode": "graph", "path": str(root / "pkg/api.py")}),
+        ("transform", {"operation": "rename", "selector": "pkg/core.py::compute", "to": "calc",
+                       "apply": True}),
+        ("search", {**scope, "query": "calc"}),
+    ])
+    assert not any(error for error, _ in (before, graph, edit, after))
+    for (_, result), name in [(before, "compute"), (after, "calc")]:
+        hits = json.loads(result)["items"]
+        assert [(r["name"], Path(r["file_path"])) for r in hits] == [(name, root / "pkg/core.py")]
+    assert ["pkg.api.endpoint", "pkg.core.compute"] in json.loads(graph[1])["edges"]
+    assert all(edge[0] == "pkg.api.endpoint" for edge in json.loads(graph[1])["edges"])
+
+
+def test_mcp_refuses_irrelevant_filters(tmp_path: Path) -> None:
+    root = _project(tmp_path, MCP_FILES)
+    results = _mcp_calls(root, [
+        ("analyze", {"mode": "deadcode", "path": "pkg/api.py"}),
+        ("analyze", {"mode": "cfg", "path": "pkg/core.py", "limit": 1}),
+        ("references", {"mode": "callers", "symbol": "pkg/core.py::compute", "reads_only": True}),
+        ("references", {"mode": "callees", "symbol": "pkg/api.py::endpoint", "max_depth": 2}),
+        ("mappings", {"action": "list_modules", "query": "foo"}),
+    ])
+    assert all(error for error, _ in results)
+
+
+def test_mcp_does_not_overwrite_links_or_partially_save_a_batch(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"pkg/a.py": "print(1)\n", "b.py": "print(2)\n"})
+    link = root / "pkg/b.py"
+    link.symlink_to(root / "b.py")
+    (error, message), = _mcp_calls(root, [
+        ("transform", {"operation": "replace", "pattern": "print($X)", "replacement": "log($X)",
+                       "path": "pkg", "apply": True}),
+    ])
+    assert error and "b.py" in message
+    assert (root / "pkg/a.py").read_text() == "print(1)\n"
+    assert link.is_symlink() and link.read_text() == "print(2)\n"
 
 
 def test_mcp_transform_operations(tmp_path: Path) -> None:
@@ -1597,13 +1900,23 @@ def test_check_does_not_judge_files_with_noqa_suppressions(tmp_path: Path) -> No
     assert [v["line"] for v in json.loads(res.stdout)] == [1, 2]
 
 
-def test_inline_body_method_is_refused_without_corrupting_header(tmp_path: Path) -> None:
-    """`edit set ...[body]` must not delete `def foo(self):` on an inline-body method."""
+@pytest.mark.parametrize("body", [" pass", "\n        pass"])
+def test_body_replacement_preserves_header_and_first_line_indent(tmp_path: Path, body: str) -> None:
+    source = f"class C:\n    def foo(self):{body}\n"
+    args = ["edit", "set", "src/app.py::C.foo[body]", "return 2", "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {"src/app.py": source}, args)
+    assert rust.returncode == py.returncode == 0
+    for root in (rust_root, py_root):
+        assert (root / "src/app.py").read_text() == source.replace("pass", "return 2")
+
+
+def test_multiline_body_in_inline_method_is_refused_without_corrupting_header(tmp_path: Path) -> None:
     source = "class C:\n    def foo(self): pass\n"
-    root = _project(tmp_path, {"src/app.py": source})
-    res = _run(["edit", "set", "src/app.py::C.foo[body]", "return 2", "--apply"], root)
-    assert res.returncode != 0
-    assert (root / "src/app.py").read_text(encoding="utf-8") == source
+    args = ["edit", "set", "src/app.py::C.foo[body]", "x = 2\nreturn x", "--apply"]
+    rust_root, py_root, rust, py = _apply_both(tmp_path, {"src/app.py": source}, args)
+    assert rust.returncode != 0 and py.returncode != 0
+    for root in (rust_root, py_root):
+        assert (root / "src/app.py").read_text() == source
 
 
 def test_policy_evaluates_unified_rules_section(tmp_path: Path) -> None:
@@ -1677,6 +1990,29 @@ def test_mcp_check_refuses_noqa_and_rejects_negative_limit(tmp_path: Path) -> No
     assert "noqa" in lines[0]["result"]["content"][0]["text"]
     assert lines[1]["result"]["isError"] is True
     assert "limit" in lines[1]["result"]["content"][0]["text"]
+
+
+def test_lean_wrapped_mutual_scope_matches_python_cli(tmp_path):
+    root = _project(tmp_path / "proj", {"Scoped.lean": """module
+public import Init.Data.Nat
+namespace A
+public section
+set_option pp.universes true in
+mutual
+def one := 1
+def two := 2
+end
+def visible := one + two
+end
+def hidden := 3
+end A
+"""})
+    for query in ("Scoped.lean", "Scoped.lean::A.visible", "Scoped.lean::A.hidden"):
+        args = ["find", query]
+        rust, py = _run(args, root), _py(args, root)
+        assert rust.returncode == py.returncode == 0
+        assert rust.stdout == py.stdout
+        assert ("hidden" if query.endswith("hidden") else "visible") in rust.stdout
 
 
 def test_lean_patterns_and_proof_edit(tmp_path):

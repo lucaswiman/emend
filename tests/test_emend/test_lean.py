@@ -702,7 +702,7 @@ def test_multiline_delimiters_and_literals_at_column_zero_remain_searchable_and_
     assert "def f : Nat :=\n3\n" in path.read_text()
 
 
-@pytest.mark.parametrize("prefix", ["private ", "@[simp]\n", "private\n", "@[simp] private\n"])
+@pytest.mark.parametrize("prefix", ["private ", "@[simp]\n", "private\n", "@[simp] private\n", "public "])
 def test_recovery_handles_bare_by_plus_broken_and_modifier_led_declarations(tmp_path, prefix):
     path = tmp_path / "RecoverAll.lean"
     before = (
@@ -888,3 +888,268 @@ def test_detached_facts_preserves_invalid_compiler_indexes(tmp_path):
         assert str(path.resolve()) in detached.invalid_compiler_indexes()
     finally:
         detached.close()
+
+
+@pytest.mark.parametrize("keyword,name,middle", [
+    ("theorem", "Sub.second", ["Ω", "Sub", "second"]),
+    ("lemma", "_root_.Global.second", ["Global", "second"]),
+    ("@[simp] theorem", "second", ["Ω", "second"]),
+    ("protected theorem", "second", ["Ω", "second"]),
+    ("public theorem", "second", ["Ω", "second"]),
+    ("public\ntheorem", "second", ["Ω", "second"]),
+    ("public -- attached to this theorem\ntheorem", "second", ["Ω", "second"]),
+    ("@[simp] private\ntheorem", "second", ["Ω", "second"]),
+    ("private theorem", "second", ["Ω", "second"]),
+    ("private\ntheorem", "second", ["Ω", "second"]),
+])
+def test_nested_proof_error_keeps_following_declaration_in_the_index(
+    tmp_path, keyword, name, middle
+):
+    # A closing parenthesis at the end of an indented tactic can cause
+    # tree-sitter to consume the next declaration as part of the proof.
+    path = tmp_path / "Nested.lean"
+    src = f"""namespace Ω
+theorem first : True := by
+  have h := id (α := True ∧ True ∧ True) (by
+    exact ⟨True.intro, by trivial, True.intro⟩)
+  trivial
+  /-
+theorem fake : True := by trivial
+  -/
+{keyword} {name}
+    (p : Prop) (a : p) (b : p)
+    {{q : Prop}} (c : q) (d : p) :
+    p ∧ q := by
+  have aux : p := by
+    exact a
+  exact ⟨aux, c⟩
+
+theorem third : True := by trivial
+end Ω
+"""
+    in_module = keyword.startswith("public")
+    if in_module:
+        src = "module\n" + src
+    path.write_text(src)
+    expected = [["Ω", "first"], middle, ["Ω", "third"]]
+    symbols = emend_core.collect_symbols_from_str(src, ext="lean")
+    assert [s["path"] for s in symbols] == expected
+    assert symbols[1]["line"] == 9 + in_module
+    assert symbols[1]["end_byte"] is None
+    assert symbols[1]["is_public"] is ("private" not in keyword)
+    items = emend_core.declaration_ranges(src, "proof", "lean")
+    assert [d["path"] for d in items] == expected
+    assert items[1]["kind"] == "theorem"
+    # A name alone cannot justify a source edit.
+    for item in items[:2]:
+        assert item["declaration"] is None and item["component"] is None
+        with pytest.raises(ValueError):
+            set_component(selector(f"{path}::{'.'.join(item['path'])}[proof]"), "by trivial", apply=True)
+    assert path.read_text() == src
+    assert get_component(selector(f"{path}::Ω.third[proof]")) == "by trivial"
+
+
+def test_module_visibility_inherits_public_sections_until_end():
+    src = """module
+public import Init.Data.Nat
+
+def hidden := 5
+public def visible := 1
+namespace N
+def inner := 7
+public section A.B
+def shown := 4
+private def fixed := 4
+namespace Z
+def inherited := 2
+end Z
+end B
+def remaining := 2
+end A
+def again := 5
+end N
+def last := 1
+"""
+    symbols = emend_core.collect_symbols_from_str(src, ext="lean")
+    assert [".".join(s["path"]) for s in symbols if s["is_public"]] == [
+        "visible", "N.shown", "N.Z.inherited", "N.remaining",
+    ]
+    assert [s["name"] for s in symbols if not s["is_public"]] == [
+        "hidden", "inner", "fixed", "again", "last",
+    ]
+
+
+def test_wrapped_mutual_opener_preserves_section_visibility_and_namespace():
+    src = """module
+public import Init.Data.Nat
+namespace A
+public section
+set_option pp.universes true in
+mutual
+def one := 1
+def two := 2
+end
+def visible := one + two
+end
+def hidden := 3
+end A
+"""
+    assert [(s["path"], s["is_public"]) for s in emend_core.collect_symbols_from_str(src, ext="lean")] == [
+        (["A", "one"], True),
+        (["A", "two"], True),
+        (["A", "visible"], True),
+        (["A", "hidden"], False),
+    ]
+
+
+@pytest.mark.parametrize("ending", ["end unknown", "end $name", "end\n\nunknownCmd"])
+def test_damaged_scope_does_not_discard_an_enclosing_public_section(ending):
+    # A malformed named end doesn't match an anonymous section. A separate
+    # unrecognized command after a bare end can parse as its name.
+    src = f"""module
+public section
+{ending}
+def x := 1
+"""
+    x, = emend_core.collect_symbols_from_str(src, ext="lean")
+    assert x["is_public"] is ("\n" not in ending)
+
+
+def test_local_commands_preserve_the_name_without_offering_a_partial_edit(tmp_path):
+    path = tmp_path / "Options.lean"
+    src = """module
+namespace Local
+open Classical in
+set_option pp.universes true in
+public theorem visible : True := by simpa using True.intro
+
+open Classical in
+def hidden := True
+
+def plain := False
+end Local
+"""
+    path.write_text(src)
+    symbols = emend_core.collect_symbols_from_str(src, ext="lean")
+    assert [s["path"] for s in symbols] == [["Local", k] for k in ("visible", "hidden", "plain")]
+    assert [s["is_public"] for s in symbols] == [True, False, False]
+    assert [s["line"] for s in symbols] == [5, 8, 10]
+    assert [s["end_byte"] is None for s in symbols] == [True, True, False]
+    with pytest.raises(ValueError):
+        set_component(selector(f"{path}::Local.visible[proof]"), "by exact True.intro", apply=True)
+    assert get_component(selector(f"{path}::Local.plain[body]")) == "False"
+    assert path.read_text() == src
+
+
+@pytest.mark.parametrize("scope", ["namespace A.B", "public section A.B"])
+def test_indented_end_name_closes_every_segment(scope):
+    src = f"module\n{scope}\ndef first := 1\nend\n  A.B\ndef last := 2\n"
+    _, last = emend_core.collect_symbols_from_str(src, ext="lean")
+    assert last["path"] == ["last"]
+    assert not last["is_public"]
+
+
+def test_public_modifier_survives_root_error():
+    src = "module\npublic theorem broken : True := by\n  " + "(" * 32 + "\npublic theorem last : True := by trivial\n"
+    last, = emend_core.collect_symbols_from_str(src, ext="lean")
+    assert last["path"] == ["last"]
+    assert last["is_public"]
+
+
+def test_truncated_local_class_command_is_not_a_declaration():
+    src = "variable (X) in\nclass abbrev MyClass (X : Type) := Inhabited X\n"
+    assert all(s["name"] != "abbrev" for s in emend_core.collect_symbols_from_str(src, ext="lean"))
+
+
+def test_reparse_scope_swallowed_by_preceding_open():
+    src = """assert_not_exists A.B C.D E F
+
+open Function (Surjective)
+
+namespace N
+
+variable {R : Type*}
+
+def test := 1
+end N
+"""
+    declaration, = emend_core.collect_symbols_from_str(src, ext="lean")
+    assert declaration["path"] == ["N", "test"]
+
+
+def test_malformed_local_command_cannot_publish_a_declaration():
+    src = "module\nopen $typeName (a) in\ninstance derived : Top $typeName := foo"
+    assert emend_core.collect_symbols_from_str(src, ext="lean") == []
+
+
+def test_local_binder_changes_preserve_visibility():
+    src = """module
+namespace Foo
+variable {p : Prop} (q : Prop)
+variable (p) in
+theorem fromGiven (h : p) : p := h
+include q
+omit q in
+public theorem always : True := by trivial
+end Foo
+"""
+    symbols = emend_core.collect_symbols_from_str(src, ext="lean")
+    assert [(s["path"], s["is_public"], s["end_byte"]) for s in symbols] == [
+        (["Foo", "fromGiven"], False, None),
+        (["Foo", "always"], True, None),
+    ]
+
+
+def test_command_keyword_misparsed_as_an_identifier(tmp_path):
+    # The mathematical notation puts the following "def" in an application
+    # inside ERROR. Recover the name only, keeping the earlier range closed.
+    code = "namespace N\ndef f (n : Int) := |n|\ndef next := 1\nend N\n"
+    f, nxt = emend_core.collect_symbols_from_str(code, ext="lean")
+    assert [f["path"], nxt["path"]] == [["N", "f"], ["N", "next"]]
+    assert f["end_byte"] is nxt["end_byte"] is None
+    assert nxt["line"] == 3
+    path = tmp_path / "Abs.lean"
+    path.write_text(code)
+    with pytest.raises(ValueError):
+        set_component(selector(f"{path}::N.next[body]"), "2", apply=True)
+    assert path.read_text() == code
+
+
+def test_recover_names_from_a_damaged_module_tail():
+    # Valid Lean with Mathlib. The static grammar loses all declarations
+    # after a tactic with nested norm and absolute value notation.
+    code = '''namespace N
+theorem first : True := by
+  have h (x : ℝ) : ‖x‖ ≤ ‖x‖ := (le_refl _).trans (le_refl _)
+  trivial
+theorem second (x : ℝ) (p q : ℕ) : True := by
+  have H : True := by
+    exact (by trivial)
+  have z : ¬|‖x‖ ^ p| ≤ ‖x‖ ^ q → 1 ≤ ‖x‖ → True := by
+    have h : 0 ≤ ‖x‖ ^ p := by positivity
+    simp
+  trivial
+
+/-
+def bogusComment := 0
+-/
+def label := "line
+def bogusString := 0
+"
+def outer : Nat :=
+  helper
+where
+  helper := 1
+end N
+namespace S
+def found : Inhabited Nat where
+  default := 0
+end S
+'''
+    items = emend_core.collect_symbols_from_str(code, ext="lean")
+    assert [item["path"] for item in items] == [
+        ["N", "first"], ["N", "second"], ["N", "label"], ["N", "outer"], ["S", "found"],
+    ]
+    assert [item["line"] for item in items[-3:]] == [16, 19, 25]
+    for item in emend_core.declaration_ranges(code, "body", "lean")[-3:]:
+        assert item["declaration"] is None and item["component"] is None

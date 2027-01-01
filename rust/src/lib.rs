@@ -27,6 +27,7 @@ pub mod fact_linker;
 pub mod fact_rows;
 pub mod flow_blob;
 pub mod flow_engine;
+mod literals;
 pub mod matcher;
 pub mod mcp;
 pub mod pattern;
@@ -143,26 +144,36 @@ fn find_name_in_files(files: Vec<String>, name: &str) -> PyResult<Vec<Match>> {
     Ok(results.into_iter().flatten().collect())
 }
 
+#[cfg(feature = "python")]
+fn read_source_file(path: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
+        .map_err(|error| std::io::Error::new(error.kind(), format!("Cannot read {path}: {error}")))
+}
+
 /// Read files in parallel and return (path, content) for files matching all hints.
 ///
 /// If hints is empty, reads all files (parallel I/O only).
 /// All hint strings must appear in the file content (AND logic).
 #[cfg(feature = "python")]
-#[pyfunction]
-fn read_and_filter_files(files: Vec<String>, hints: Vec<String>) -> PyResult<Vec<(String, String)>> {
-    let results: Vec<(String, String)> = files
+#[pyfunction(signature = (files, hints, *, strict=false))]
+fn read_and_filter_files(files: Vec<String>, hints: Vec<String>, strict: bool) -> PyResult<Vec<(String, String)>> {
+    let results: std::io::Result<Vec<(String, String)>> = files
         .into_par_iter()
         .filter_map(|path| {
-            let content = std::fs::read_to_string(&path).ok()?;
+            let content = match read_source_file(&path) {
+                Ok(content) => content,
+                Err(error) if strict => return Some(Err(error)),
+                Err(_) => return None,
+            };
             for hint in &hints {
                 if !content.contains(hint.as_str()) {
                     return None;
                 }
             }
-            Some((path, content))
+            Some(Ok((path, content)))
         })
         .collect();
-    Ok(results)
+    Ok(results?)
 }
 
 /// Extract all import statements from Python files in parallel.
@@ -206,31 +217,25 @@ fn files_importing_module(
     let project = PathBuf::from(project_root.unwrap_or("."));
     let modules = PathBuf::from(module_root.unwrap_or_else(|| project_root.unwrap_or(".")));
     let root_file = root_module_file.map(PathBuf::from);
-    let result: Vec<String> = files
+    let result: std::io::Result<Vec<String>> = files
         .into_par_iter()
-        .filter(|path| {
-            let file = PathBuf::from(path);
-            let Some(ext) = file.extension().and_then(|value| value.to_str()) else {
-                return false;
-            };
-            let Ok(content) = std::fs::read_to_string(&file) else {
-                return false;
-            };
-            let Ok(config) = scope::LanguageConfig::load_for_extension(ext, &project) else {
-                return false;
-            };
+        .map(|path| {
+            let file = Path::new(&path);
+            let ext = file.extension().and_then(|value| value.to_str()).unwrap_or_default();
+            let content = read_source_file(&path)?;
+            let config = scope::LanguageConfig::load_for_extension(ext, &project)
+                .map_err(std::io::Error::other)?;
             let separator = config.qualified_names.module_separator.clone();
-            let Some(tree) = pattern::parse_by_extension(&content, ext) else {
-                return false;
-            };
+            let tree = pattern::parse_by_extension(&content, ext)
+                .ok_or_else(|| std::io::Error::other(format!("Cannot parse {path}")))?;
             let mut resolver = scope::ScopeResolver::new_with_module_root(
                 config,
                 project.clone(),
                 modules.clone(),
                 root_file.clone(),
             );
-            resolver.index_file(&file, &content, &tree);
-            resolver.file_scopes.get(&file).is_some_and(|scope| {
+            resolver.index_file(file, &content, &tree);
+            let matches = resolver.file_scopes.get(file).is_some_and(|scope| {
                 scope
                     .scoped_imports
                     .iter()
@@ -242,10 +247,12 @@ fn files_importing_module(
                                 .name
                                 .starts_with(&format!("{target}{separator}"))
                     })
-            })
+            });
+            Ok(matches.then_some(path))
         })
+        .filter_map(Result::transpose)
         .collect();
-    Ok(result)
+    Ok(result?)
 }
 
 /// Collect identifier and attribute positions with the configured grammar.
@@ -339,6 +346,9 @@ pub fn validate_syntax_rs(code: &str, ext: &str, fragment: bool) -> bool {
     if !fragment {
         return false;
     }
+    if pattern::compile_fragment(code, ext, scope::config_for_ext(ext), |_, _| ()).is_some() {
+        return true;
+    }
     if let Some(wrapped) = wrap_as_expression(code, ext) {
         if parses_clean(&wrapped, ext) {
             return true;
@@ -372,12 +382,7 @@ fn validate_syntax(code: &str, ext: &str, fragment: bool) -> PyResult<bool> {
 }
 
 fn parses_clean(code: &str, ext: &str) -> bool {
-    match pattern::parse_raw(code, ext) {
-        Some(tree) => {
-            !has_error_or_missing(tree.root_node(), &scope::config_for_ext(ext).cfg.block_nodes)
-        }
-        None => false,
-    }
+    first_syntax_error(code, ext).is_none()
 }
 
 fn wrap_as_expression(code: &str, ext: &str) -> Option<String> {
@@ -406,29 +411,46 @@ fn wrap_as_statement(code: &str, ext: &str) -> Option<String> {
     }
 }
 
-fn has_error_or_missing(node: tree_sitter::Node, block_nodes: &[String]) -> bool {
-    // Some grammars emit an empty suite instead of an explicit missing node.
-    // Empty modules are valid; empty braced blocks have nonzero spans.
-    if node.is_error()
-        || node.is_missing()
-        || (node.parent().is_some()
-            && node.start_byte() == node.end_byte()
-            && block_nodes.iter().any(|kind| kind == node.kind()))
-    {
-        return true;
-    }
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            if has_error_or_missing(cursor.node(), block_nodes) {
-                return true;
-            }
-            if !cursor.goto_next_sibling() {
-                break;
+/// First whole-file Tree-sitter issue as (line, character column), both one-based.
+#[cfg_attr(feature = "python", pyfunction)]
+fn first_syntax_error(code: &str, ext: &str) -> Option<(usize, usize)> {
+    let Some(tree) = pattern::parse_raw(code, ext) else {
+        return Some((1, 1));
+    };
+    let blocks = &scope::config_for_ext(ext).cfg.block_nodes;
+    let issue = first_issue_node(tree.root_node(), blocks)?;
+    let start = issue.start_byte();
+    let point = issue.start_position();
+    let column = code[start - point.column..start].chars().count();
+    Some((point.row + 1, column + 1))
+}
+
+fn first_issue_node<'a>(
+    root: tree_sitter::Node<'a>,
+    blocks: &[String],
+) -> Option<tree_sitter::Node<'a>> {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        // Some grammars emit an empty suite instead of a missing node.
+        // Empty modules are valid and empty braced blocks have nonzero spans.
+        if node.is_error()
+            || node.is_missing()
+            || (node.start_byte() == node.end_byte()
+                && node.parent().is_some()
+                && blocks.iter().any(|kind| kind == node.kind()))
+        {
+            return Some(node);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
             }
         }
     }
-    false
 }
 
 /// Scan source files in parallel for candidate symbol names occurring inside string literals.
@@ -494,6 +516,8 @@ fn emend_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(collect_comments, m)?)?;
     m.add_function(wrap_pyfunction!(parse_string_literal, m)?)?;
     m.add_function(wrap_pyfunction!(validate_syntax, m)?)?;
+    m.add_function(wrap_pyfunction!(first_syntax_error, m)?)?;
+    m.add_function(wrap_pyfunction!(refactor::is_reserved_binding, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_pattern_spans_in_files, m)?)?;
     m.add_function(wrap_pyfunction!(matcher::find_multi_pattern_spans_in_files, m)?)?;

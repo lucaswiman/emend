@@ -4,25 +4,47 @@ from __future__ import annotations
 
 import io
 import json
+import os
+from collections import defaultdict
 from contextlib import redirect_stdout
-from typing import Annotated, Any
+from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field
 
-from emend.component_selector import parse_extended_selector, parse_selector
-from emend.transform import find_pattern, cmd_lookup
+from emend.component_selector import ExtendedSelector, parse_extended_selector, parse_selector
+from emend.transform import find_pattern_in_project, cmd_lookup
 from emend import ast_commands
 
-from emend.mcp.dispatch import mcp_app
+from emend.mcp.dispatch import mcp_app, source_files
 
 
-@mcp_app.tool()
+def display_path(path) -> str:
+    """Shorten locations within this checkout, leaving source text untouched."""
+    return str(path).removeprefix(os.path.join(os.getcwd(), ""))
+
+
+def symbol_query(query: str) -> ExtendedSelector | None:
+    # A bare name must obey the same grammar as the part after a file selector.
+    # This also distinguishes Rust paths like crate::run from file.rs::run.
+    try:
+        return parse_extended_selector("**::" + query)
+    except ValueError:
+        return None
+
+
+def code_matches(query, paths, *, strict=False, **filters):
+    files = source_files(paths, strict=strict)
+    return find_pattern_in_project(query, [str(f) for f in files], language=None, strict_files=strict, **filters)
+
+
+@mcp_app.action(read_only=True, structured_output=True)
 def search(
     mode: Annotated[str, Field(description="Search mode: code, symbol, summary, or auto (legacy inference).")] = "code",
     query: Annotated[str, Field(description=(
         "Search query payload. "
         "Code mode: pattern or literal code snippet. "
-        "Symbol mode: selector (file.py::sym) or bare symbol name. "
+        "Symbol mode: selector (file.py::sym), bare or qualified name (Class.method). "
         "Summary mode: optional selector filter when files is set."
     ))] = "",
     files: Annotated[list[str] | None, Field(description="File scope(s): file paths, globs, or directories.")] = None,
@@ -42,7 +64,7 @@ def search(
 ) -> str:
     """Search for code or symbols with explicit modes."""
     import re as _re
-    from emend.cli_base import resolve_files, resolve_file_scopes, parse_where_clause, detect_query_shape
+    from emend.cli_base import parse_where_clause, detect_query_shape
 
     mode = (mode or "code").lower()
     if mode not in {"code", "symbol", "summary", "auto"}:
@@ -67,7 +89,8 @@ def search(
     if mode == "auto":
         _shape = detect_query_shape(query, files[0] if files else None)
         query = _shape.query
-        files = [str(_shape.path)] if _shape.path else files
+        if not files and _shape.path:
+            files = [str(_shape.path)]
         is_pattern_mode = _shape.is_pattern_mode
         has_selector = _shape.has_selector
         is_line_selector = _shape.is_line_selector
@@ -118,62 +141,30 @@ def search(
 
     # --- Summary mode ---
     if mode == "summary" or (effective_output == "summary" and not is_pattern_mode):
+        from emend.language_registry import detect_language
+
         tree_depth = int(depth) if depth else None
-        file_for_summary = files[0] if files else query
-        selector_for_summary = None
-        if "::" in query and not files:
-            file_for_summary, sym_part = parse_selector(query)
-            selector_for_summary = sym_part or None
-
-        from pathlib import Path
-
-        file_path_obj = Path(file_for_summary)
-        if file_path_obj.is_dir() or "*" in file_for_summary or "?" in file_for_summary:
-            files, _ = resolve_files(file_for_summary, language=None)
-            from emend import emend_core
-            from emend.language_registry import detect_language, get_module_separator
-            from emend.transform import _find_project_root, _find_source_root
-
-            file_strs = [str(fp) for fp in files]
-            if not file_strs:
-                return ""
-            batch_results = emend_core.collect_symbols_batch(
-                file_strs, max_depth=tree_depth, selector=selector_for_summary
-            )
-            from os.path import commonpath
-            project_root = _find_project_root(commonpath(file_strs))
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                for file_path_str, symbol_dicts in batch_results:
-                    language = detect_language(file_path_str) or "python"
-                    source_root = _find_source_root(project_root, language=language)
-                    separator = get_module_separator(language)
-                    module_path = ast_commands.derive_module_path(
-                        file_path_str, source_root, language
-                    )
-                    symbols = ast_commands.dicts_to_tree_symbols(
-                        symbol_dicts, module_path, separator=separator
-                    )
-                    print(f"\nModule: {file_path_str}")
-                    if symbols:
-                        if flat_output:
-                            ast_commands._print_symbol_flat(symbols, separator=separator)
-                        else:
-                            ast_commands._print_symbol_tree(symbols, indent=1)
-            return buf.getvalue()
+        if files:
+            selector = "" if query in files else query
         else:
-            symbols = ast_commands.collect_symbols(
-                file_for_summary, tree_depth=tree_depth, selector=selector_for_summary
-            )
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                print(f"\nModule: {file_for_summary}")
-                if symbols:
+            scope, selector = parse_selector(query)
+            files = [scope or "."]
+        # CLI symbol resolvers are specific to a language. A directory can mix languages.
+        grouped: dict[str | None, list[Path]] = defaultdict(list)
+        for file in source_files(files, strict=False):
+            grouped[detect_language(file)].append(file)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            for language, selected in grouped.items():
+                for file, symbols, separator in ast_commands.symbol_summaries(
+                    selected, selector or None, language=language,
+                ):
+                    print(f"\nModule: {display_path(file)}")
                     if flat_output:
-                        ast_commands._print_symbol_flat(symbols)
+                        ast_commands._print_symbol_flat(symbols, max_depth=tree_depth, separator=separator)
                     else:
-                        ast_commands._print_symbol_tree(symbols, indent=1)
-            return buf.getvalue()
+                        ast_commands._print_symbol_tree(symbols, indent=1, max_depth=tree_depth)
+        return buf.getvalue()
 
     # --- Code pattern mode ---
     if is_pattern_mode or mode == "code":
@@ -182,28 +173,12 @@ def search(
             if _shape.is_pattern_mode:
                 query = _shape.query
                 files = [str(_shape.path)] if _shape.path else None
-        target_paths = files or ["."]
-
-        resolved_files, is_multi_file = resolve_file_scopes(target_paths)
-        all_matches: list[tuple[str, Any]] = []
-        for file_path in resolved_files:
-            file_path_str = str(file_path)
-            try:
-                file_matches = find_pattern(
-                    query,
-                    file_path_str,
-                    scope=where_scope,
-                    inside=where_inside,
-                    not_inside=where_not_inside,
-                    imported_from=imported_from,
-                    scope_local=scope_local,
-                )
-                for match in file_matches:
-                    all_matches.append((file_path_str, match))
-            except (FileNotFoundError, UnicodeDecodeError):
-                if not is_multi_file:
-                    raise
-                continue
+        results = code_matches(
+            query, files,
+            scope=where_scope, inside=where_inside, not_inside=where_not_inside,
+            imported_from=imported_from, scope_local=scope_local,
+        )
+        all_matches = [(r.file_path, r.match) for r in results]
 
         if count_output:
             return str(len(all_matches))
@@ -240,7 +215,16 @@ def search(
             if m:
                 file_or_pattern = m.group(1)
     elif query:
-        if name is None:
+        if not files:
+            file_or_pattern = "."
+        symbol = symbol_query(query) if "." in query else None
+        if symbol and len(symbol.symbol_path) > 1 and not symbol.component:
+            # Match the full path, including declarations in separate
+            # namespaces, while filtering on the leaf name.
+            selector_str = f"{file_or_pattern}::{query}"
+            if name is None:
+                name = symbol.symbol_path[-1]
+        elif name is None:
             name = query
 
     return cmd_lookup(

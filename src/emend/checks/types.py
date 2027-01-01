@@ -65,6 +65,7 @@ def run_type_check(
             col=0,
             policy_name=policy.name,
             check_name=f"type:unavailable:{check.kind}",
+            evaluation_error=True,
             severity=policy.severity,
             message=f"{policy.description}: type oracle unavailable ({reason})",
             witness=[],

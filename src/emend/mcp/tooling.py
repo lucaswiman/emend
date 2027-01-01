@@ -10,10 +10,10 @@ from pydantic import Field
 from emend.mcp.dispatch import mcp_app
 
 
-@mcp_app.tool()
+@mcp_app.action(read_only=True, structured_output=True)
 def facts_query(
     project: Annotated[str, Field(description="Project root directory.")] = ".",
-    limit: Annotated[int, Field(description="Maximum number of result rows to return.")] = 200,
+    limit: Annotated[int, Field(ge=0, description="Maximum rows per result list.")] = 200,
     fact_type: Annotated[str | None, Field(description="Fact type (symbols, calls, references, trace_flows, types, imports).")] = None,
     name: Annotated[str | None, Field(description="Filter by name.")] = None,
     kind: Annotated[str | None, Field(description="Filter by kind.")] = None,
@@ -21,7 +21,7 @@ def facts_query(
     symbol: Annotated[str | None, Field(description="Symbol qualified name.")] = None,
     label: Annotated[str | None, Field(description="Trace label filter.")] = None,
     transitive: Annotated[bool, Field(description="Compute transitive closure.")] = False,
-    max_depth: Annotated[int, Field(description="Max depth for transitive queries.")] = 10,
+    max_depth: Annotated[int, Field(ge=0, description="Max depth for transitive queries.")] = 10,
 ) -> str:
     """Query the project fact graph via structured parameters."""
     from emend.analysis_store import AnalysisStore
@@ -41,7 +41,7 @@ def facts_query(
             return json.dumps({"error": "Provide 'symbol' parameter for call queries."})
         if transitive:
             callers = graph.transitive_callers(symbol, max_depth=max_depth)
-            return json.dumps({"symbol": symbol, "transitive_callers": sorted(callers)}, indent=2)
+            return json.dumps({"symbol": symbol, "transitive_callers": sorted(callers)[:limit]}, indent=2)
         from_calls = graph.calls_from(symbol)
         to_calls = graph.calls_to(symbol)
         return json.dumps({
@@ -74,50 +74,49 @@ def facts_query(
     return json.dumps({"error": f"Unknown fact_type: {_fact_type}"})
 
 
-def map_read(
-    kind: Annotated[str, Field(description="What to read: 'mapping' or 'module'.")] = "mapping",
-    query: Annotated[str, Field(description="Search query (substring match) or exact identifier/module name. Omit to list all.")] = "",
-    options: Annotated[dict | None, Field(description=(
-        "Optional filters. "
-        "For mappings: {source_project?, target_project?, relationship?, direction?, limit?}. "
-        "For modules: no options needed."
-    ))] = None,
-) -> str:
+def map_read(kind: str = "mapping", query: str = "", options: dict | None = None) -> str:
     """Read from the mapping store."""
     from emend.knowledge import MappingStore, mapping_to_dict, module_mapping_to_dict
 
     store = MappingStore(".")
-    opts = options or {}
-
+    opts = dict(options or {})
     if kind == "mapping":
-        if query and " " not in query:
-            project = opts.get("project")
-            direction = opts.get("direction", "both")
-            results = store.find_mappings_for(query, project=project, direction=direction)
-            if results:
-                return json.dumps([mapping_to_dict(m) for m in results], indent=2)
-        source_project = opts.get("source_project")
-        target_project = opts.get("target_project")
-        relationship = opts.get("relationship")
-        limit = opts.get("limit", 50)
+        limit = opts.pop("limit", 50)
+        direction = opts.pop("direction", "both")
+        project = opts.pop("project", None)
+        if type(limit) is not int or limit < 0:
+            return json.dumps({"error": "limit must be a nonnegative integer."})
+        if direction not in ("source", "target", "both"):
+            return json.dumps({"error": "direction must be source, target or both."})
+        if project is not None and (not isinstance(project, str) or not project.strip()):
+            return json.dumps({"error": "Provide a nonempty project name."})
+        for key, value in opts.items():
+            if key not in {"source_project", "target_project", "relationship"}:
+                return json.dumps({"error": f"Unknown mapping filter {key!r}."})
+            if not isinstance(value, str) or not value.strip():
+                return json.dumps({"error": f"Provide a nonempty {key}."})
+
+        exact_only = project is not None or direction != "both"
+        if exact_only and not query:
+            return json.dumps({"error": "project and direction require an identifier query."})
+        matches = []
         if query:
-            results = store.search_mappings(
-                query, source_project=source_project,
-                target_project=target_project, relationship=relationship, limit=limit,
-            )
-        else:
-            results = store.list_mappings(
-                source_project=source_project,
-                target_project=target_project, relationship=relationship, limit=limit,
-            )
-        return json.dumps([mapping_to_dict(m) for m in results], indent=2)
+            matches = [
+                m for m in store.find_mappings_for(query, project=project, direction=direction)
+                if all(getattr(m, key) == value for key, value in opts.items())
+            ]
+        if not matches and not exact_only:
+            matches = store.search_mappings(query, limit=limit, **opts)
+        return json.dumps([mapping_to_dict(m) for m in matches[:limit]], indent=2)
 
     if kind == "module":
+        if opts:
+            return json.dumps({"error": "Module lookups do not accept options."})
         if query:
             mm = store.resolve_module(query)
             if mm is not None:
                 result = module_mapping_to_dict(mm)
-                resolved = store.resolve_module_to_path(query)
+                resolved = store.resolve_module_to_path(query, checkout=False)
                 if resolved:
                     result["resolved_path"] = resolved
                 return json.dumps(result, indent=2)
@@ -128,105 +127,87 @@ def map_read(
     return json.dumps({"error": f"Unknown kind '{kind}'. Use: mapping, module."})
 
 
-def map_write(
-    kind: Annotated[str, Field(description="Entry type: 'mapping' or 'module'.")],
-    op: Annotated[str, Field(description="Operation: 'add' or 'delete'.")],
-    entry: Annotated[dict, Field(description=(
-        "Entry data. "
-        "For mapping+add: {source_project, source_identifier, target_project, target_identifier, "
-        "source_kind?, target_kind?, relationship?, confidence?, provenance?, evidence?, metadata?}. "
-        "For mapping+delete: {source_identifier, source_project?, target_identifier?}. "
-        "For module+add: {module_prefix, repo?, local_path?, branch?, subpath?, provenance?, metadata?}. "
-        "For module+delete: {module_prefix}."
-    ))],
-) -> str:
+def map_write(kind: str, op: str, entry: dict) -> str:
     """Write to the mapping store: add or delete entries."""
+    from dataclasses import fields
     from emend.knowledge import (
         MappingStore, IdentifierMapping, ModuleMapping,
         mapping_to_dict, module_mapping_to_dict,
     )
 
-    store = MappingStore(".")
-
-    if kind == "mapping":
-        if op == "add":
-            source_project = entry.get("source_project")
-            source_identifier = entry.get("source_identifier")
-            target_project = entry.get("target_project")
-            target_identifier = entry.get("target_identifier")
-            if not source_project or not source_identifier or not target_project or not target_identifier:
-                return json.dumps({"error": "source_project, source_identifier, target_project, target_identifier required."})
-            m = IdentifierMapping(
-                source_project=source_project,
-                source_identifier=source_identifier,
-                source_kind=entry.get("source_kind") or "",
-                target_project=target_project,
-                target_identifier=target_identifier,
-                target_kind=entry.get("target_kind") or "",
-                relationship=entry.get("relationship") or "equivalent",
-                confidence=entry.get("confidence") if entry.get("confidence") is not None else 1.0,
-                provenance=entry.get("provenance") or "llm",
-                evidence=entry.get("evidence") or "",
-                metadata=entry.get("metadata") or {},
-            )
-            store.add_mapping(m)
-            return json.dumps(mapping_to_dict(m), indent=2)
-        if op == "delete":
-            source_identifier = entry.get("source_identifier")
-            if not source_identifier:
-                return json.dumps({"error": "source_identifier is required for delete."})
-            ok = store.delete_mapping(
-                source_identifier,
-                source_project=entry.get("source_project"),
-                target_identifier=entry.get("target_identifier"),
-            )
-            return json.dumps({"deleted": ok, "source_identifier": source_identifier})
-
-    elif kind == "module":
-        if op == "add":
-            module_prefix = entry.get("module_prefix")
-            if not module_prefix:
-                return json.dumps({"error": "module_prefix is required."})
-            repo = entry.get("repo")
-            local_path = entry.get("local_path")
-            if not repo and not local_path:
-                return json.dumps({"error": "Either repo or local_path is required."})
-            m = ModuleMapping(
-                module_prefix=module_prefix,
-                repo=repo or "", local_path=local_path or "",
-                branch=entry.get("branch") or "", subpath=entry.get("subpath") or "",
-                provenance=entry.get("provenance") or "llm",
-                metadata=entry.get("metadata") or {},
-            )
-            store.add_module_mapping(m)
-            return json.dumps(module_mapping_to_dict(m), indent=2)
-        if op == "delete":
-            module_prefix = entry.get("module_prefix")
-            if not module_prefix:
-                return json.dumps({"error": "module_prefix is required for delete."})
-            ok = store.delete_module_mapping_by_prefix(module_prefix)
-            return json.dumps({"deleted": ok, "module_prefix": module_prefix})
-
+    if kind not in ("mapping", "module") or op not in ("add", "delete"):
+        return json.dumps({"error": "Use kind mapping or module and op add or delete."})
+    identifier = kind == "mapping"
+    key = "source_identifier" if identifier else "module_prefix"
+    match_fields = {"source_project", "source_identifier", "target_project", "target_identifier"}
+    if op == "delete":
+        allowed = match_fields if identifier else {key}
     else:
-        return json.dumps({"error": f"Unknown kind '{kind}'. Use: mapping, module."})
+        allowed = {f.name for f in fields(IdentifierMapping if identifier else ModuleMapping)}
+    if extra := entry.keys() - allowed:
+        return json.dumps({"error": f"Unsupported fields for {kind} {op}: {', '.join(sorted(extra))}"})
 
-    return json.dumps({"error": f"Unknown op '{op}'. Use: add, delete."})
+    if op == "add":
+        # Use dataclass defaults for omitted optional fields, including empty
+        # strings in a previous read result. Zero confidence is meaningful.
+        entry = {k: v for k, v in entry.items() if v is not None and v != ""}
+        entry.setdefault("provenance", "llm")
+    # Never let a misspelled or blank filter broaden a deletion.
+    for name, value in entry.items():
+        if name == "confidence":
+            if type(value) not in (int, float) or not 0 <= value <= 1:
+                return json.dumps({"error": "confidence must be a number from 0 to 1."})
+        elif name == "metadata":
+            if not isinstance(value, dict):
+                return json.dumps({"error": "metadata must be an object."})
+        elif not isinstance(value, str) or not value.strip():
+            return json.dumps({"error": f"Provide a nonempty {name}."})
+
+    required = match_fields if identifier and op == "add" else {key}
+    if missing := required - entry.keys():
+        return json.dumps({"error": f"Missing required fields: {', '.join(sorted(missing))}"})
+    store = MappingStore(".")
+    if op == "delete":
+        ok = (store.delete_mapping(**entry) if identifier
+              else store.delete_module_mapping_by_prefix(entry[key]))
+        return json.dumps({"deleted": ok, key: entry[key]})
+
+    if identifier:
+        mapping = IdentifierMapping(**entry)
+        store.add_mapping(mapping)
+        return json.dumps(mapping_to_dict(mapping), indent=2)
+    if not entry.get("repo") and not entry.get("local_path"):
+        return json.dumps({"error": "Either repo or local_path is required."})
+    module = ModuleMapping(**entry)
+    store.add_module_mapping(module)
+    return json.dumps(module_mapping_to_dict(module), indent=2)
 
 
-@mcp_app.tool()
+@mcp_app.action(structured_output=True)
 def mappings(
     operation: Annotated[str, Field(description="Mappings operation: read or write.")],
     kind: Annotated[str, Field(description="Mapping kind: mapping or module.")] = "mapping",
     query: Annotated[str, Field(description="Read query string for read operation.")] = "",
-    options: Annotated[dict | None, Field(description="Read options for read operation.")] = None,
+    options: Annotated[dict | None, Field(description=(
+        "Read filters: source_project, target_project, relationship, limit. "
+        "For exact lookup: project, direction (source, target or both)."
+    ))] = None,
     op: Annotated[str | None, Field(description="Write operation: add or delete (write operation only).")] = None,
-    entry: Annotated[dict | None, Field(description="Write payload (write operation only).")] = None,
+    entry: Annotated[dict | None, Field(description=(
+        "Mapping add requires source_project, source_identifier, target_project, target_identifier. "
+        "Delete requires source_identifier and uses any of the other three to narrow the match. "
+        "For modules use module_prefix and add repo or local_path when creating."
+    ))] = None,
 ) -> str:
-    """Read/write mapping state through one discriminated endpoint."""
+    """Read mappings without fetching repositories. Writes add or delete matching entries immediately."""
     normalized = (operation or "").lower()
     if normalized == "read":
+        if op is not None or entry is not None:
+            return json.dumps({"error": "op and entry are write fields."})
         return map_read(kind=kind, query=query, options=options)
     if normalized == "write":
+        if query or options:
+            return json.dumps({"error": "Put all write criteria in entry, without query or options."})
         if not op or entry is None:
             return json.dumps({"error": "write operation requires op and entry"})
         return map_write(kind=kind, op=op, entry=entry)
@@ -279,7 +260,7 @@ _SECTION_SUMMARIES: dict[str, str] = {
 }
 
 
-@mcp_app.tool()
+@mcp_app.action(read_only=True, structured_output=True)
 def grammar_and_cookbook(
     section: Annotated[
         str | None,

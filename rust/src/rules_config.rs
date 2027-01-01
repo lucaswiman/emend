@@ -126,8 +126,21 @@ pub fn path_matches_glob_rs(
     pattern: &str,
     project_root: Option<&str>,
 ) -> bool {
-    let mut candidate = file_path.replace('\\', "/");
-    let mut pat = pattern.replace('\\', "/");
+    // ReadDir preserves a leading "./" in paths. Directory walks, single
+    // files and rule patterns must use the same spelling for exact exclusions.
+    fn normalized(path: &str) -> String {
+        let text = path.replace('\\', "/");
+        if text.starts_with("./") || text.contains("/./") || text.contains("//") {
+            let clean: PathBuf = Path::new(&text).components()
+                .filter(|c| *c != std::path::Component::CurDir)
+                .collect();
+            clean.to_string_lossy().replace('\\', "/")
+        } else {
+            text
+        }
+    }
+    let mut candidate = normalized(file_path);
+    let mut pat = normalized(pattern);
     let cand_is_abs = Path::new(&candidate).is_absolute();
     let pat_is_abs = Path::new(&pat).is_absolute();
 
@@ -269,6 +282,7 @@ pub struct PatternRuleRs {
     pub inside: Option<String>,
     pub not_inside: Option<String>,
     pub files: Vec<String>,
+    pub exclude_paths: Vec<String>,
     pub languages: Vec<String>,
 }
 
@@ -342,6 +356,42 @@ fn json_str_list(v: Option<&serde_json::Value>) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Select the same input files for the native CLI and MCP.
+pub(crate) fn rule_files(
+    files: &[String],
+    languages: &[String],
+    globs: &[String],
+    exclude: &[String],
+    root: &str,
+) -> Vec<String> {
+    files
+        .iter()
+        .filter(|f| languages.is_empty() || crate::store::source_language(Path::new(f))
+            .is_some_and(|lang| languages.iter().any(|l| l == lang)))
+        .filter(|f| globs.is_empty() || globs.iter().any(|g| path_matches_glob_rs(f, g, Some(root))))
+        .filter(|f| !exclude.iter().any(|g| path_matches_glob_rs(f, g, Some(root))))
+        .cloned()
+        .collect()
+}
+
+/// An absent inclusion filter selects everything. Never treat a malformed
+/// or conflicting filter as absent, especially for migrations.
+fn rule_filter(
+    settings: &JsonMap, what: &str, aliases: &[&str], unsupported: &mut Vec<String>,
+) -> Vec<String> {
+    let mut fields = aliases.iter().filter_map(|key| settings.get(*key).map(|v| (*key, v)));
+    let Some((key, value)) = fields.next() else { return Vec::new() };
+    let valid = |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let usable = match value.as_array() {
+        Some(items) => (key.starts_with("exclude") || !items.is_empty()) && items.iter().all(valid),
+        None => valid(value),
+    };
+    if !usable || fields.next().is_some() {
+        unsupported.push(format!("{what}.{key} (expected one filter with nonempty strings)"));
+    }
+    json_str_list(Some(value))
 }
 
 /// Look a key up in its `snake_case` or `kebab-case` spelling.
@@ -586,7 +636,8 @@ pub fn compile_rules_doc_rs(root: &Yaml) -> Result<CompiledRulesDocRs, String> {
             }
         }
     }
-    let top_excludes = json_str_list(yaml_key(top, "exclude_paths"));
+    let exclude_keys = ["exclude_paths", "exclude-paths"];
+    let top_excludes = rule_filter(top, "config", &exclude_keys, &mut doc.unsupported_rules);
 
     let rules = match top.get("rules") {
         None | Some(serde_json::Value::Null) => None,
@@ -646,8 +697,9 @@ pub fn compile_rules_doc_rs(root: &Yaml) -> Result<CompiledRulesDocRs, String> {
                 .and_then(scalar_text)
                 .unwrap_or_else(|| "warning".to_string());
             let message = def.get("message").and_then(scalar_text).unwrap_or_default();
-            let files = json_str_list(yaml_key(def, "files").or_else(|| def.get("file")));
-            let languages = json_str_list(def.get("language"));
+            let files = rule_filter(def, &what, &["files", "file"], unsupported);
+            let languages = rule_filter(def, &what, &["language"], unsupported);
+            let local_excludes = rule_filter(def, &what, &exclude_keys, unsupported);
             let mut evaluated = false;
 
             if let Some(raw) = def.get("deadcode") {
@@ -702,7 +754,7 @@ pub fn compile_rules_doc_rs(root: &Yaml) -> Result<CompiledRulesDocRs, String> {
                         "{what}.not-through (sanitizers need the path-sensitive flow evaluator)"
                     ));
                 }
-                let mut exclude_paths = json_str_list(yaml_key(def, "exclude_paths"));
+                let mut exclude_paths = local_excludes.clone();
                 if exclude_paths.is_empty() {
                     exclude_paths = top_excludes.clone();
                 }
@@ -730,25 +782,53 @@ pub fn compile_rules_doc_rs(root: &Yaml) -> Result<CompiledRulesDocRs, String> {
             };
             match pattern {
                 Some(serde_json::Value::String(find)) if !find.is_empty() => {
-                    let text = |key: &str| {
-                        yaml_key(def, key)
-                            .and_then(|v| v.as_str())
-                            .map(|v| expand_macros(v, &macros))
-                    };
                     if enabled {
+                        // An invalid constraint must never turn a scoped fix into a global one.
+                        let mut inside = None;
+                        let mut not_inside = None;
+                        for (key, value) in def {
+                            let slot = match key.as_str() {
+                                "within" | "inside" => &mut inside,
+                                "not-within" | "not_within" | "not-inside" | "not_inside" => &mut not_inside,
+                                _ => continue,
+                            };
+                            let scope = value.as_str().map(|v| expand_macros(v, &macros));
+                            if slot.is_some() || scope.as_ref().is_none_or(|s| s.trim().is_empty()) {
+                                unsupported.push(format!("{what}.{key} (expected one nonempty scope)"));
+                            }
+                            *slot = scope;
+                        }
+                        if inside.is_some() && not_inside.is_some() {
+                            unsupported.push(format!("{what} (conflicting scope constraints)"));
+                        }
+                        let replacement = def.get("fix").or_else(|| def.get("replace"));
+                        if let Some(value) = replacement.filter(|value| !value.is_null()) {
+                            if !value.is_string() {
+                                unsupported.push(format!("{what}.replace (expected a string)"));
+                            }
+                            for key in def.keys() {
+                                if !matches!(key.replace('-', "_").as_str(),
+                                    "find" | "match" | "fix" | "replace" | "within" | "inside"
+                                    | "not_within" | "not_inside" | "file" | "files" | "language"
+                                    | "exclude_paths" | "message" | "severity" | "enabled"
+                                    | "description" | "label" | "options" | "datalog"
+                                ) {
+                                    unsupported.push(format!("{what}.{key} (migration setting)"));
+                                }
+                            }
+                        }
                         doc.patterns.push(PatternRuleRs {
                             name: name.clone(),
                             find: expand_macros(find, &macros),
                             message: message.clone(),
-                            replace: def
-                                .get("fix")
-                                .or_else(|| def.get("replace"))
+                            replace: replacement
                                 .and_then(|v| v.as_str())
                                 .map(|v| expand_macros(v, &macros)),
                             severity: severity.clone(),
-                            inside: text("within").or_else(|| text("inside")),
-                            not_inside: text("not_within").or_else(|| text("not_inside")),
+                            inside,
+                            not_inside,
                             files: files.clone(),
+                            exclude_paths: [top_excludes.as_slice(), local_excludes.as_slice()].concat(),
                             languages: languages.clone(),
                         });
                     }
@@ -1267,6 +1347,9 @@ mod tests {
     #[test]
     fn glob_matching_semantics() {
         assert!(path_matches_glob_rs("src/main.py", "src/**/*.py", None));
+        assert!(path_matches_glob_rs("./src/main.py", "src/main.py", None));
+        assert!(path_matches_glob_rs("src/main.py", "./src/./main.py", None));
+        assert!(path_matches_glob_rs("src//main.py", "./src/main.py", None));
         assert!(path_matches_glob_rs("src/a/b/main.py", "src/**/*.py", None));
         assert!(path_matches_glob_rs("tests/unit/test_a.py", "tests", None));
         assert!(!path_matches_glob_rs("tests_helper.py", "tests", None));

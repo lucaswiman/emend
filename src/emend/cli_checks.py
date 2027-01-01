@@ -4,7 +4,7 @@ from typing import Annotated, Optional
 import typer
 
 from emend.cli_base import DiffOption, JsonFlag, resolve_file_scopes, resolve_files, target_language
-from emend.checks.rules_config import resolve_rules_path
+from emend.checks.rules_config import resolve_rules_path, rules_project_root
 from emend.cli_output import emit_json
 from emend.git_diff import DiffSelection
 
@@ -58,7 +58,7 @@ def lint_cmd(
             mode="lint",
             fix=fix,
             language=_lang,
-            project_path=path,
+            project_path=str(rules_project_root(resolved, path)),
         )
 
         if selection is not None:
@@ -116,7 +116,7 @@ def policy_cmd(
             rule_name=policy_name,
             mode="policy",
             language=_lang,
-            project_path=path,
+            project_path=str(rules_project_root(resolved, path)),
         )
 
         selection = DiffSelection.load(diff, path)
@@ -210,7 +210,7 @@ def check_cmd(
             kind=kind,
             fix=fix,
             language=_lang,
-            project_path=project_path,
+            project_path=str(rules_project_root(resolved, project_path)),
         )
 
         if selection is not None:

@@ -126,7 +126,7 @@ def resolve_files(path: str, language: str | None = "python") -> tuple[list[Path
 
 def resolve_file_scopes(
     paths: list[str] | tuple[str, ...] | None,
-    language: str = "python",
+    language: str | None = "python",
 ) -> tuple[list[Path], bool]:
     """Resolve multiple file/path arguments into a deduplicated file list."""
     raw_paths = list(paths or [])
@@ -184,10 +184,9 @@ def print_module_rename_move(
         print("=" * 60)
         print(diffs["__description__"])
         print("=" * 60 + "\n")
-    else:
-        for _file_path, diff in diffs.items():
-            if diff:
-                print(diff)
+    for file_path, diff in diffs.items():
+        if file_path != "__description__" and diff:
+            print(diff, end="")
     print("\nRun with --apply to apply these changes.")
 
 
@@ -207,10 +206,9 @@ def format_module_rename_move(
     """Return MCP output text for a module rename/move given the resulting diffs."""
     if apply:
         return success_msg
-    if "__description__" in diffs:
-        return diffs["__description__"] + "\nDry-run. Set apply=True to write changes."
-    parts = [d for d in diffs.values() if d]
-    return "".join(parts) + "\nDry-run. Set apply=True to write changes."
+    parts = [diffs["__description__"] + "\n"] if "__description__" in diffs else []
+    parts.extend(d for path, d in diffs.items() if path != "__description__" and d)
+    return "".join(parts).rstrip("\n") + "\nDry-run. Set apply=True to write changes."
 
 
 _state: dict[str, str | None] = {"language": None}

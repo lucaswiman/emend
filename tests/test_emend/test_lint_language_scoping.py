@@ -60,7 +60,7 @@ def test_language_scoped_rule_list_applies_to_multiple_languages(tmp_path):
     py_file.write_text("def f():\n    foo(1)\n")
 
     ts_file = tmp_path / "app.ts"
-    ts_file.write_text("function f() { foo(2) }\n")
+    ts_file.write_text("function f() { log('π'); foo(2) }\n")
 
     rs_file = tmp_path / "app.rs"
     rs_file.write_text("fn f() { foo(3); }\n")
@@ -74,10 +74,10 @@ def test_language_scoped_rule_list_applies_to_multiple_languages(tmp_path):
 
     violations = run_lint([rule], [str(py_file), str(ts_file), str(rs_file)])
 
-    violated_files = {v.file_path for v in violations}
-    assert str(py_file) in violated_files
-    assert str(ts_file) in violated_files
-    assert str(rs_file) not in violated_files
+    assert sorted((v.file_path, v.line, v.col, v.match_text) for v in violations) == [
+        (str(py_file), 2, 4, "foo(1)"),
+        (str(ts_file), 1, len("function f() { log('π'); ".encode()), "foo(2)"),
+    ]
 
 
 def test_no_language_field_applies_to_all(tmp_path):

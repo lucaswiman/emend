@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,6 @@ from emend.checks.rule_model import (
     CompiledDatalogCheck,
     CompiledDeadCodeRule,
     CompiledFlowRule,
-    CompiledPolicy as RulePolicy,
     CompiledPolicyCheck,
     CompiledRuleDocument,
     CompiledSequenceCheck,
@@ -98,6 +97,7 @@ def _adapt_compiled_check(check: CompiledPolicyCheck) -> PolicyCheck:
     if isinstance(payload, CompiledStructuralCheck):
         return StructuralCheck(
             payload.pattern, payload.inside, payload.not_inside, payload.where,
+            languages=payload.languages, files=payload.files, exclude_paths=payload.exclude_paths,
         )
     if isinstance(payload, CompiledTypeCheck):
         return TypeCheck(payload.symbol_pattern, payload.expected_type, payload.kind)
@@ -122,13 +122,6 @@ def _adapt_compiled_check(check: CompiledPolicyCheck) -> PolicyCheck:
     raise TypeError(f"Unsupported compiled policy payload: {type(payload).__name__}")
 
 
-def _adapt_compiled_policy(policy: RulePolicy) -> Policy:
-    return Policy(
-        policy.name, policy.description, policy.severity,
-        [_adapt_compiled_check(check) for check in policy.checks],
-    )
-
-
 def _parse_check(raw: dict) -> PolicyCheck:
     """Back-compatible single-check adapter through the canonical compiler."""
     document = compile_rules_document({
@@ -141,6 +134,8 @@ def load_policies(
     config_path: str | Path | None = None,
     *,
     compiled: CompiledRuleDocument | None = None,
+    kind: str | None = None,
+    combined: bool = False,
 ) -> list[Policy]:
     """Adapt a canonical compiled document to the established policy API."""
     document = compiled or load_compiled_rules(config_path)
@@ -148,11 +143,24 @@ def load_policies(
         raise ValueError(
             "Policy config must be a YAML mapping with a top-level 'policies' or 'rules' key"
         )
-    selected = (
-        document.policies if document.has_policies_section
-        else document.unified_policies
-    )
-    policies = [_adapt_compiled_policy(policy) for policy in selected]
+    selected = document.unified_policies
+    if combined or document.has_policies_section:
+        # The lint engine owns match, flow and deadcode under `rules`.
+        # An explicit structural filter asks for the policy view of a match.
+        kinds = {"type", "datalog"}
+        if kind == "structural":
+            kinds.add(kind)
+        selected = document.policies + tuple(
+            replace(rule, checks=checks) for rule in document.unified_policies
+            if (checks := tuple(c for c in rule.checks if c.kind in kinds))
+        )
+    policies = []
+    for policy in selected:
+        if not policy.enabled:
+            continue
+        checks = [_adapt_compiled_check(c) for c in policy.checks if kind is None or c.kind == kind]
+        if checks or kind is None:
+            policies.append(Policy(policy.name, policy.description, policy.severity, checks))
     errors = validate_policies(policies)
     if errors:
         raise ValueError("\n".join(errors))
@@ -252,9 +260,10 @@ def run_policy_checks(
     language: str | None = None,
     project_path: str | None = None,
     compiled_flows=None,
+    strict_files: bool = False,
 ) -> list[PolicyViolation]:
     """Run all policy checks against the given file paths."""
-    from emend import emend_core
+    from emend.edit_session import read_pattern_sources
     from emend.language_registry import detect_language
 
     violations: list[PolicyViolation] = []
@@ -322,6 +331,8 @@ def run_policy_checks(
         except BUG_EXCEPTIONS:
             raise
         except Exception:
+            if strict_files:
+                raise
             logger.warning("Compiled policy flow evaluation failed", exc_info=True)
             evaluated = []
         violations.extend(PolicyViolation(
@@ -339,17 +350,15 @@ def run_policy_checks(
         ) for row in evaluated)
 
     if file_policies:
-        file_contents: dict[str, str] = dict(
-            emend_core.read_and_filter_files(paths, [])
-        )
-
+        file_contents = dict(read_pattern_sources(paths, [], strict=strict_files))
         for file_path, source in file_contents.items():
             file_language = language or detect_language(file_path) or "python"
             for policy, check in file_policies:
                 try:
                     if isinstance(check, StructuralCheck):
                         violations.extend(
-                            _run_structural_check(check, policy, file_path, source, file_language)
+                            _run_structural_check(check, policy, file_path, source, file_language,
+                                                  project_root=project_path)
                         )
                     elif isinstance(check, TypeCheck):
                         violations.extend(
@@ -364,7 +373,9 @@ def run_policy_checks(
                         )
                 except BUG_EXCEPTIONS:
                     raise
-                except Exception:
+                except Exception as error:
+                    if strict_files:
+                        raise ValueError(f"Policy {policy.name!r} failed on {file_path}: {error}") from error
                     logger.warning(
                         "Policy %r check failed on %s",
                         policy.name, file_path,

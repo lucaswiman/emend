@@ -678,6 +678,48 @@ def test_noqa_fix_suppresses_line(tmp_path):
     assert "print('keep')  # noqa" in content
     assert "logger.info('fix')" in content
     assert "print('fix')" not in content
+    assert violations[0].match_text == "1 replacement(s) applied"
+
+
+@pytest.mark.parametrize("extension,comment,end", [("py", "#", ""), ("ts", "//", ";")])
+def test_multiline_fixes_follow_suppressions_and_preserve_other_edits(tmp_path, extension, comment, end):
+    path = tmp_path / f"example.{extension}"
+    keep = f"old(2){end}  {comment} noqa\r\n"
+    path.write_bytes(f"first(1){end}\r\n{keep}old(3){end}\r\n".encode())
+    rules = [
+        LintRule(name="split", find="first($X)", message="Expand", replace="start(\n    $X\n)"),
+        LintRule(name="upgrade", find="old($X)", message="Upgrade", replace="modern(\n    $X\n)"),
+    ]
+    violations = run_lint(rules, [str(path)], fix=True)
+    assert path.read_bytes() == (
+        f"start(\r\n    1\r\n){end}\r\n{keep}modern(\r\n    3\r\n){end}\r\n".encode()
+    )
+    assert [v.rule_name for v in violations] == ["split", "upgrade"]
+
+
+def test_empty_migration_replacement_deletes_only_the_match(tmp_path):
+    path = tmp_path / "client.py"
+    path.write_text("deprecated(1)\nstay(2)\n")
+    rules = [
+        LintRule("cleanup", "deprecated($X)", "Remove", replace=""),
+        LintRule("advice", "stay($X)", "Review"),
+    ]
+    assert {v.rule_name for v in run_lint(rules, [str(path)], fix=True)} == {"cleanup", "advice"}
+    assert path.read_text() == "\nstay(2)\n"
+
+
+def test_bulk_fix_keeps_all_originals_if_a_later_edit_is_invalid(tmp_path):
+    files = [tmp_path / "a.py", tmp_path / "b.py"]
+    sources = ["old(1)\n", "other(2)\n"]
+    for path, source in zip(files, sources):
+        path.write_text(source)
+    rules = [
+        LintRule(name="first", find="old($X)", message="Upgrade", replace="modern($X)"),
+        LintRule(name="second", find="other($X)", message="Upgrade", replace="modern($TYPO)"),
+    ]
+    with pytest.raises(ValueError, match="TYPO"):
+        run_lint(rules, [str(p) for p in files], fix=True, strict_files=True)
+    assert [p.read_text() for p in files] == sources
 
 
 def test_noqa_fix_all_suppressed(tmp_path):

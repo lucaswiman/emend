@@ -79,9 +79,10 @@ STORED_ROWS = {
         "*call[caller_qn, callee_qn, file_path, line, _, func_qn, _]",
         (0, 1, 2, 4),
         [
-            ["app.Service.run", "app.Service.run.self._step", "app.py", 6, "app.Service.run"],
+            ["app.Service.run", "app.Service._step", "app.py", 6, "app.Service.run"],
             ["app.Service.run", "lib.compute", "app.py", 6, "app.Service.run"],
             ["app.main", "app.Service", "app.py", 13, "app.main"],
+            ["app.main", "app.Service.run", "app.py", 13, "app.main"],
         ],
     ),
     "call_by_callee": (
@@ -90,7 +91,8 @@ STORED_ROWS = {
         (0, 1, 2, 4),
         [
             ["app.Service", "app.main", "app.py", 13, "app.main"],
-            ["app.Service.run.self._step", "app.Service.run", "app.py", 6, "app.Service.run"],
+            ["app.Service._step", "app.Service.run", "app.py", 6, "app.Service.run"],
+            ["app.Service.run", "app.main", "app.py", 13, "app.main"],
             ["lib.compute", "app.Service.run", "app.py", 6, "app.Service.run"],
         ],
     ),
@@ -101,7 +103,8 @@ STORED_ROWS = {
         (0, 1, 4),
         [
             ["app.Service", "app.py", 13, "call", "app.main"],
-            ["app.Service.run.self._step", "app.py", 6, "call", "app.Service.run"],
+            ["app.Service._step", "app.py", 6, "call", "app.Service.run"],
+            ["app.Service.run", "app.py", 13, "call", "app.main"],
             ["lib", "app.py", 1, "import", ""],
             ["lib.compute", "app.py", 1, "import", ""],
             ["lib.compute", "app.py", 6, "call", "app.Service.run"],
@@ -139,7 +142,7 @@ STORED_ROWS = {
         "?[file_path, func_qn, receiver, method] := "
         "*method_call[file_path, func_qn, receiver, method, _, _]",
         (0, 1),
-        [["app.py", "app.Service.run", "self", "_step"]],
+        [["app.py", "app.Service.run", "self", "_step"], ["app.py", "app.main", "Service()", "run"]],
     ),
     "file_namespace": (
         "?[file_path, namespace] := *file_namespace[file_path, namespace]",
@@ -152,10 +155,11 @@ STORED_ROWS = {
         (0, 1, 3),
         [
             ["app.py", "app.Service._step", 0, "app.Service._step.value"],
+            ["app.py", "app.Service.run", 0, "app.Service._step"],
             ["app.py", "app.Service.run", 0, "app.Service.run.self"],
-            ["app.py", "app.Service.run", 0, "app.Service.run.self._step"],
             ["app.py", "app.Service.run", 0, "lib.compute"],
             ["app.py", "app.main", 0, "app.Service"],
+            ["app.py", "app.main", 0, "app.Service.run"],
             ["lib.py", "lib.compute", 0, "lib.compute.x"],
         ],
     ),
@@ -299,15 +303,16 @@ def test_public_queries_take_and_return_text(project_graph):
         file_path="lib.py", name="compute", qualified_name="lib.compute",
         kind="function", line=1, end_line=2, parent=None,
     )]
-    assert project_graph.transitive_callers("lib.compute") == {"app.Service.run"}
+    assert project_graph.transitive_callers("lib.compute") == {"app.Service.run", "app.main"}
     assert project_graph.graph_datalog("app.py") == [
-        ("app.Service.run", "app.Service.run.self._step"),
+        ("app.Service.run", "app.Service._step"),
         ("app.Service.run", "lib.compute"),
         ("app.main", "app.Service"),
+        ("app.main", "app.Service.run"),
     ]
     assert project_graph.impact_closure({"lib.compute"}) == {
-        "impacted": {"app.Service.run"},
-        "edges": [("app.Service.run", "lib.compute")],
+        "impacted": {"app.Service.run", "app.main"},
+        "edges": [("app.Service.run", "lib.compute"), ("app.main", "app.Service.run")],
     }
 
 
@@ -494,13 +499,13 @@ def test_raw_query_matches_text_through_the_dictionary(project_graph):
     stands for that id; a comparison with the column's value does not."""
     assert project_graph.run_query(
         '?[callee_qn] := *call["app.main", callee_qn, _, _, _, _, _]'
-    )["rows"] == [["app.Service"]]
+    )["rows"] == [["app.Service"], ["app.Service.run"]]
     assert project_graph.run_query(
         '?[callee_qn] := *call[caller, callee_qn, _, _, _, _, _], caller == "app.main"'
     )["rows"] == []
     assert project_graph.run_query(
         '?[callee_qn] := *intern["app.main", caller], *call[caller, callee_qn, _, _, _, _, _]'
-    )["rows"] == [["app.Service"]]
+    )["rows"] == [["app.Service"], ["app.Service.run"]]
     # String functions need the text, bound from the id.
     assert project_graph.run_query(
         "?[text] := *symbol[qualified_name, _, _, _, _, _, _], "

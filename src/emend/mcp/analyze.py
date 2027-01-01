@@ -10,7 +10,6 @@ from pydantic import Field
 from emend.component_selector import parse_extended_selector
 from emend.transform import (
     find_references,
-    find_callers,
     generate_graph,
     find_dead_code,
     find_impact,
@@ -37,13 +36,16 @@ def refs(
     project: Annotated[str | None, Field(description="Project root directory.")] = None,
 ) -> str:
     """Find all references to a symbol across the project. Returns JSON."""
-    parsed = parse_extended_selector(selector)
+    rows = reference_rows(
+        parse_extended_selector(selector), project=project, exclude_definition=exclude_definition,
+        exclude_imports=exclude_imports, writes_only=writes_only, reads_only=reads_only, calls_only=calls_only,
+    )
+    return json.dumps(rows, indent=2)
 
-    if calls_only:
-        callers = find_callers(parsed, project_path=project)
-        data = [{"file_path": r.file_path, "line": r.line, "column": r.column} for r in callers]
-        return json.dumps(data, indent=2)
 
+def reference_rows(parsed, *, project=None, exclude_definition=False, exclude_imports=False,
+                   writes_only=False, reads_only=False, calls_only=False, warn=None):
+    """Share the same definition and call filters across both MCP profiles."""
     references = find_references(
         parsed,
         project_path=project,
@@ -51,8 +53,12 @@ def refs(
         include_imports=not exclude_imports,
         writes_only=writes_only,
         reads_only=reads_only,
+        calls_only=calls_only,
+        warn=warn,
     )
-    data = [
+    if calls_only:
+        return [{"file_path": r.file_path, "line": r.line, "column": r.column} for r in references]
+    return [
         {
             "file_path": r.file_path,
             "line": r.line,
@@ -63,7 +69,6 @@ def refs(
         }
         for r in references
     ]
-    return json.dumps(data, indent=2)
 
 
 def _graph_symbol(symbol: str, direction: str, transitive: bool, depth: int | None, format: str, project: str | None) -> str:
@@ -76,9 +81,8 @@ def _graph_symbol(symbol: str, direction: str, transitive: bool, depth: int | No
     if not sym_name:
         return json.dumps({"error": "Could not parse symbol from selector."})
 
-    module_root = _find_project_root(sel.file_path) if sel.file_path else (project or ".")
-    scan_root = project or module_root
-    fg = AnalysisStore.open(scan_root).query_facts()
+    module_root = _find_project_root(project or sel.file_path or ".")
+    fg = AnalysisStore.open(module_root).query_facts(require_sources=sel.language if sel.file_path else None)
 
     if sel.file_path:
         target_module = _normalize_module_qn(_file_to_module(sel.file_path, module_root))
@@ -86,57 +90,32 @@ def _graph_symbol(symbol: str, direction: str, transitive: bool, depth: int | No
     else:
         qn = ".".join(sel.symbol_path)
 
-    edges: list[tuple[str, str]] = []
+    namespace = fg.namespace_for_file(sel.file_path) if sel.file_path else None
+    edges = {}
+
+    def walk(upstream):
+        query = fg.callers_datalog if upstream else fg.callees_datalog
+        seen = {qn}
+        frontier = [qn]
+        level = 0
+        while frontier:
+            following = []
+            for current in frontier:
+                for fact in query(current, namespace=namespace):
+                    edges[fact.caller_qn, fact.callee_qn] = None
+                    neighbor = fact.caller_qn if upstream else fact.callee_qn
+                    if neighbor not in seen:
+                        seen.add(neighbor)
+                        following.append(neighbor)
+            level += 1
+            if not transitive or (depth is not None and level >= depth):
+                break
+            frontier = following
 
     if direction in ("callers", "both"):
-        caller_facts = fg.callers_datalog(qn)
-        if not caller_facts:
-            caller_facts = fg.callers_datalog(sym_name)
-        for c in caller_facts:
-            edges.append((c.caller_qn, qn))
-        if transitive:
-            visited = {qn}
-            frontier = [c.caller_qn for c in caller_facts]
-            current_depth = 1
-            while frontier and (depth is None or current_depth < depth):
-                next_level: list[str] = []
-                for caller_qn in frontier:
-                    if caller_qn in visited:
-                        continue
-                    visited.add(caller_qn)
-                    upstream = fg.callers_datalog(caller_qn)
-                    for u in upstream:
-                        edges.append((u.caller_qn, caller_qn))
-                        if u.caller_qn not in visited:
-                            next_level.append(u.caller_qn)
-                current_depth += 1
-                frontier = next_level
-
+        walk(upstream=True)
     if direction in ("callees", "both"):
-        callee_facts = fg.callees_datalog(qn)
-        if not callee_facts:
-            callee_facts = fg.callees_datalog(sym_name)
-        for c in callee_facts:
-            edges.append((qn, c.callee_qn))
-        if transitive:
-            visited_callees = {qn}
-            frontier_callees = [c.callee_qn for c in callee_facts]
-            current_depth = 1
-            while frontier_callees and (depth is None or current_depth < depth):
-                next_level_c: list[str] = []
-                for callee_qn in frontier_callees:
-                    if callee_qn in visited_callees:
-                        continue
-                    visited_callees.add(callee_qn)
-                    downstream = fg.callees_datalog(callee_qn)
-                    for d in downstream:
-                        edges.append((callee_qn, d.callee_qn))
-                        if d.callee_qn not in visited_callees:
-                            next_level_c.append(d.callee_qn)
-                current_depth += 1
-                frontier_callees = next_level_c
-
-    edges = list(dict.fromkeys(edges))
+        walk(upstream=False)
 
     if format == "json":
         return json.dumps({"symbol": sym_name, "direction": direction, "transitive": transitive, "edges": [{"caller": c, "callee": e} for c, e in edges]}, indent=2)
@@ -423,7 +402,7 @@ def check_duplicates(
     )
 
 
-@mcp_app.tool()
+@mcp_app.action(read_only=True, structured_output=True)
 def references(
     selector: Annotated[str, Field(description="Symbol selector to inspect.")],
     kind: Annotated[str, Field(description="Reference kind: all, reads, writes, or calls.")] = "all",
@@ -446,7 +425,7 @@ def references(
     )
 
 
-@mcp_app.tool()
+@mcp_app.action(read_only=True, structured_output=True)
 def analyze(
     mode: Annotated[str, Field(description="Analysis mode: graph, deadcode, impact, semantic_context, flow, trace, or duplicates.")] = "graph",
     path: Annotated[str | None, Field(description="Path scope for deadcode/trace/check-style modes.")] = None,

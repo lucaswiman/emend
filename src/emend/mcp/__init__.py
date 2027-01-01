@@ -7,7 +7,7 @@ re-exports the public surface that external callers depend on.
 from __future__ import annotations
 
 # Import dispatch first (creates mcp_app), then each bucket module in order.
-# Each bucket's @mcp_app.tool() decorators fire on import, registering tools.
+# Each bucket's @mcp_app.action() decorators fire on import, registering tools.
 from emend.mcp import dispatch as _dispatch
 from emend.mcp import find as _find
 from emend.mcp import edit as _edit

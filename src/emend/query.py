@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from emend.analysis_store import collect_symbol_info as _collect_symbols
+from emend.analysis_store import AnalysisStore, collect_symbol_info as _collect_symbols
 from emend.symbol_projection import SymbolInfo, _extract_params_from_signature
 
 if TYPE_CHECKING:
@@ -281,7 +281,7 @@ def _filter_by_param(
 
 def query_symbols(
     filepath: Path, filters: QueryFilter, type_oracle: TypeOracle | None = None, *,
-    source: str | None = None, language: str | None = None,
+    source: str | None = None, language: str | None = None, store: AnalysisStore | None = None,
 ) -> list[SymbolInfo]:
     """Query symbols from a file with filters.
 
@@ -289,6 +289,7 @@ def query_symbols(
         filepath: Source file path
         source: Optional snapshot shared with a pattern search or staged edit.
         language: Override the language inferred from the file extension.
+        store: Shared symbol cache for a directory search.
         filters: QueryFilter with search criteria
         type_oracle: Optional TypeOracle instance for type-aware filtering.
             When provided and --returns filter is used, symbols without
@@ -301,7 +302,7 @@ def query_symbols(
         from emend.edit_session import read_source
         source = read_source(filepath)
 
-    all_symbols = _collect_symbols(filepath, source, language=language)
+    all_symbols = _collect_symbols(filepath, source, language=language, store=store)
 
     # Build TypeOracle index for this file if needed for returns filtering
     file_types = None

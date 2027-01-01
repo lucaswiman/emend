@@ -17,6 +17,7 @@ from emend.language_plugins import (
     CommentHandler,
     ImportHandler,
     LanguagePlugin,
+    ModuleChange,
     TreeSitterPatternCompiler,
 )
 
@@ -48,6 +49,91 @@ def _get_structured_imports(source: str) -> list[dict]:
 
 class PythonImportHandler(ImportHandler):
     """Import handler for Python source files."""
+
+    def rewrite_module(self, source, path, resolver, change: ModuleChange) -> str:
+        from emend import emend_core
+        from emend.transform.rename_move import (
+            _replace_module_in_strings, _resolve_relative_import_qn, _split_or_retarget_import,
+        )
+
+        old, new = change.old_module, change.new_module
+        parent, _, name = old.rpartition(".")
+        new_parent, _, renamed = new.rpartition(".")
+        filename = str(path)
+        if parent != new_parent and parent:
+            source = _split_or_retarget_import(
+                source, filename, parent, new_parent, name, resolver, change.project_root,
+            ) or source
+            resolver.index_file(filename, source)
+
+        def absolute(module):
+            if module.startswith("."):
+                return _resolve_relative_import_qn(module, filename, change.project_root)
+            return module
+
+        edits = emend_core.PyFileTransform(source)
+        bindings = {}
+        # A member of "from pkg import models" uses just the leaf. An
+        # "import pkg.models" names the full path. Neither renames aliases.
+        for imp in resolver.collect_structured_imports_from_source(source, "py"):
+            module = "." * imp["level"] + imp["module"]
+            for member, start, end, alias, *_ in imp["name_spans"]:
+                if imp["is_plain"] and member == old:
+                    edits.replace_range(start, end, new)
+                    if not alias:
+                        bindings[old] = old, new
+                elif not imp["is_plain"] and absolute(module) == parent and member == name:
+                    edits.replace_range(start, end, renamed)
+                    if not alias:
+                        # The resolver joins the literal module and member
+                        # with a dot, including "from . import models".
+                        bindings[module + "." + member] = name, renamed
+
+        loaders = set()
+        raw = source.encode()
+        for qn, _, _, start, end, kind, _ in resolver.references_in_file(filename):
+            if kind == "call" and qn in {"importlib.import_module", "builtins.__import__"}:
+                loaders.add(start)
+            if kind in {"read", "call", "write"} and qn in bindings:
+                before, after = bindings[qn]
+                if raw[start:end] == before.encode():
+                    edits.replace_range(start, end, after)
+
+        def update_string(node, before, after):
+            if node.kind == "string":
+                text = node.text()
+                updated = _replace_module_in_strings(text, before, after)
+                if updated != text:
+                    edits.replace_range(node.start_byte, node.end_byte, updated)
+
+        root = emend_core.parse_source(source, "py").root
+        nodes = [root]
+        while nodes:
+            node = nodes.pop()
+            nodes.extend(node.named_children())
+            if node.kind == "import_from_statement":
+                target = node.child_by_field_name("module_name")
+                if target is not None and absolute(target.text()) == old:
+                    replacement = target.text().removesuffix(name) + renamed if parent == new_parent else new
+                    edits.replace_range(target.start_byte, target.end_byte, replacement)
+            elif node.kind == "call" and node.start_byte in loaders:
+                args = node.child_by_field_name("arguments")
+                if args is not None and args.named_child_count:
+                    update_string(args.named_child(0), old, new)
+        if (name, renamed) in bindings.values():
+            for statement in root.named_children():
+                if statement.kind != "expression_statement" or not statement.named_child_count:
+                    continue
+                node = statement.named_child(0)
+                if node.kind not in {"assignment", "augmented_assignment"}:
+                    continue
+                target = node.child_by_field_name("left")
+                value = node.child_by_field_name("right")
+                if (target is not None and target.text() == "__all__"
+                        and value is not None and value.kind in {"list", "tuple"}):
+                    for item in value.named_children():
+                        update_string(item, name, renamed)
+        return edits.apply()
 
     def extract_imports(self, source: str) -> str:
         """Return all top-level import statements as a single string."""

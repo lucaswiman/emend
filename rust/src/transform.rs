@@ -10,6 +10,7 @@ pub struct Edit {
 pub struct FileTransform {
     pub source: String,
     pub edits: Vec<Edit>,
+    syntax: Option<tree_sitter::Tree>,
 }
 
 impl FileTransform {
@@ -17,6 +18,7 @@ impl FileTransform {
         Self {
             source,
             edits: Vec::new(),
+            syntax: None,
         }
     }
 
@@ -27,6 +29,49 @@ impl FileTransform {
             end,
             replacement,
         });
+    }
+
+    /// Retain an existing statement delimiter when it lies outside the
+    /// matched node. In particular a complete SQL replacement may include
+    /// its own semicolon even though the matched statement excludes it.
+    pub fn replace_match(&mut self, start: usize, end: usize, mut replacement: String, ext: &str) {
+        let delimiter = &crate::scope::config_for_ext(ext).pattern_matching.external_terminator;
+        if !delimiter.is_empty() {
+            if let Some(body) = replacement.trim_end().strip_suffix(delimiter) {
+                if self.has_terminator(end, ext, delimiter) {
+                    replacement.truncate(body.len());
+                }
+            }
+        }
+        self.replace_range(start, end, replacement);
+    }
+
+    fn has_terminator(&mut self, end: usize, ext: &str, delimiter: &str) -> bool {
+        let Some(rest) = self.source.get(end..) else { return false };
+        let rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with(delimiter) {
+            return !rest.is_empty();
+        }
+        // A comment can separate the statement from its terminator. Only
+        // this case needs a tree, shared by every edit in the file.
+        if self.syntax.is_none() {
+            self.syntax = crate::pattern::parse_by_extension(&self.source, ext);
+        }
+        let Some(mut node) = self.syntax.as_ref().and_then(|t| {
+            t.root_node().descendant_for_byte_range(end.saturating_sub(1), end)
+        }) else { return false };
+        loop {
+            if let Some(next) = node.next_sibling() {
+                if !next.is_extra() {
+                    return next.kind() == delimiter;
+                }
+                node = next;
+            } else if let Some(parent) = node.parent() {
+                node = parent;
+            } else {
+                return false;
+            }
+        }
     }
 
     /// Insert text before a position.

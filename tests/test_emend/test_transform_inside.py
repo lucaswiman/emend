@@ -5,6 +5,22 @@ import pytest
 from emend.transform import find_pattern, replace_pattern
 
 
+def test_a_partial_outer_match_does_not_bind_the_inner_scope(tmp_path):
+    path = tmp_path / "app.py"
+    path.write_text(
+        "with wrap(x, other):\n"
+        "    old(1)\n"
+        "    with wrap(y, flag):\n"
+        "        (old(2))\n"
+        "        old(3)\n"
+    )
+    context = "with wrap($Y, flag)"
+    inside = find_pattern("old($X)", str(path), inside=context)
+    outside = find_pattern("old($X)", str(path), not_inside=context)
+    assert [hit.captures["X"] for hit in inside] == ["2", "3"]
+    assert [hit.captures["X"] for hit in outside] == ["1"]
+
+
 def test_find_inside_def_keyword(tmp_path):
     """Test finding patterns inside function definitions using 'def' keyword."""
     test_file = tmp_path / "test.py"

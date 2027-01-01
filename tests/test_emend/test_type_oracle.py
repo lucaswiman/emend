@@ -564,6 +564,38 @@ class TestFileTypes:
         assert {b.name for b in defs} == {"x", "z"}
 
 
+def test_hover_rechecks_null_when_analysis_finishes_mid_request(tmp_path, monkeypatch):
+    from emend.type_oracle import LSPClient
+
+    client = LSPClient([], tmp_path)
+    client._server_message({"method": "experimental/serverStatus", "params": {"quiescent": False}})
+
+    def request(method, params):
+        if not client._ready.is_set():
+            client._server_message({"method": "experimental/serverStatus", "params": {"quiescent": True}})
+            return {"result": None}
+        return {"result": {"contents": {"value": "i32"}}}
+
+    monkeypatch.setattr(client, "send_request", request)
+    assert client.hover(tmp_path / "lib.rs", 1, 2) == "i32"
+
+
+def test_lsp_refresh_cannot_answer_an_outstanding_hover(tmp_path):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from emend.type_oracle import LSPClient
+
+    client = LSPClient([], tmp_path)
+    body = b'{"jsonrpc":"2.0","id":0,"method":"workspace/diagnostic/refresh"}'
+    request = f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+    stdin = BytesIO()
+    client.process = SimpleNamespace(stdout=BytesIO(request), stdin=stdin)
+    client._read_loop()
+    assert json.loads(stdin.getvalue().split(b"\r\n\r\n", 1)[1]) == {"jsonrpc": "2.0", "id": 0, "result": None}
+    assert not client._responses
+    assert client.send_request("textDocument/hover", {}, timeout=0) is None
+
+
 # ---------------------------------------------------------------------------
 # _FileTypeCache
 # ---------------------------------------------------------------------------
@@ -1214,6 +1246,21 @@ class TestPyrightAdapterIntegration:
 _has_ty = shutil.which("ty") is not None
 
 
+@pytest.mark.parametrize("adapter,label", [(TyAdapter, ""), (PyrightAdapter, "(function) ")])
+def test_hover_keeps_the_whole_callable_signature(adapter, label):
+    hover = "```python\n" + label + "def add(\n    x: int,\n    y: int\n) -> float\n```"
+    result = parse_type_string(adapter()._parse_hover_type(hover))
+    assert result.kind == "callable"
+    assert [p.name for p in result.params] == ["int", "int"]
+    assert result.return_type.name == "float"
+
+
+def test_ty_hover_keeps_literal_colons_and_ignores_documentation():
+    adapter = TyAdapter()
+    assert adapter._parse_hover_type("```python\nLiteral['a: b']\n```") == "Literal['a: b']"
+    assert adapter._parse_hover_type("```xml\n<module 'os'>\n```\n---\n```python\nexample\n```") is None
+
+
 @pytest.mark.skipif(not _has_ty, reason="ty not installed")
 class TestTyAdapterIntegration:
 
@@ -1222,14 +1269,12 @@ class TestTyAdapterIntegration:
         assert adapter.is_available()
 
     def test_infer_file_with_error(self, tmp_path):
-        """ty infers a type for the annotated variable when it emits bindings."""
+        """An annotation error must still return a type for the variable."""
         test_file = tmp_path / "bad_types.py"
         test_file.write_text("x: str = 42\n")
         adapter = TyAdapter()
         ft = adapter.infer_file(test_file, project_root=tmp_path)
         assert isinstance(ft, FileTypes)
-        if not ft.bindings:
-            pytest.skip("ty produced no bindings in this environment")
         assert ft.types_for_name("x")
 
     def test_infer_clean_file(self, tmp_path):
@@ -1242,10 +1287,8 @@ class TestTyAdapterIntegration:
         adapter = TyAdapter()
         ft = adapter.infer_file(test_file, project_root=tmp_path)
         assert isinstance(ft, FileTypes)
-        if not ft.bindings:
-            pytest.skip("ty produced no bindings in this environment")
-        names = {b.name for b in ft.bindings}
-        assert names & {"add", "a", "b"}
+        assert ft.types_for_name("add")[0].type_descriptor.kind == "callable"
+        assert ft.types_for_name("a")[0].raw_type == "int"
 
 
 # ---------------------------------------------------------------------------
@@ -2595,6 +2638,9 @@ class TestRustAnalyzerAdapterIntegration:
     """Integration tests for RustAnalyzerAdapter (requires rust-analyzer)."""
 
     def test_simple_variable(self, tmp_path):
+        # rustup may expose a shim even when the component is absent.
+        if subprocess.run(["rust-analyzer", "--version"], capture_output=True).returncode:
+            pytest.skip("rust-analyzer component not installed")
         # Create minimal Cargo project structure
         (tmp_path / "Cargo.toml").write_text(textwrap.dedent("""\
             [package]
@@ -2610,10 +2656,6 @@ class TestRustAnalyzerAdapterIntegration:
         adapter = RustAnalyzerAdapter(db_path=None)
         ft = adapter.infer_file(rs_file, project_root=tmp_path)
         assert isinstance(ft, FileTypes)
-        # rust-analyzer may be slow to initialize and emit nothing; when it does
-        # produce bindings, x must be inferred as i32.
-        if not ft.bindings:
-            pytest.skip("rust-analyzer produced no bindings in this environment")
         x_types = ft.types_for_name("x")
         assert x_types
         assert "i32" in x_types[0].raw_type

@@ -14,7 +14,7 @@ use crate::matcher::{
     find_pattern_spans_in_tree, ArgPattern, DictElementPattern, GlobalName, ImportAlias,
     NameOrMetavar, ParamPattern, PatternNode,
 };
-use crate::pattern::parse_by_extension;
+use crate::pattern::{parse_by_extension, parser_source};
 use crate::scope::{config_for_ext, LanguageConfig, ScopeResolver};
 use crate::symbols::{collect_symbols_from_source, get_symbol_component_range_rs, RustSymbol};
 use crate::syntax::{replace_pattern_metavars_rs, ParsedMetaVar, ParsedSelector};
@@ -109,6 +109,9 @@ fn ts_to_pattern(
 ) -> PatternNode {
     let kind = node.kind();
     let pm = &cfg.pattern_matching;
+    if pm.concrete_syntax && kind != pm.identifier {
+        return syntax_pattern(node, src, cfg, mvs);
+    }
 
     // Unwrap expression_statement / parenthesized_expression
     if kind == "expression_statement" || kind == "parenthesized_expression" {
@@ -160,13 +163,18 @@ fn ts_to_pattern(
 
     // Literals
     if kind == pm.integer || kind == "integer" || kind == "number" || kind == "integer_literal" {
-        let raw = node_str(node, src);
-        return PatternNode::Integer(raw.to_string());
+        return PatternNode::Integer(crate::literals::number(node_str(node, src), kind, pm).into_owned());
     }
     if kind == pm.float || kind == "float" || kind == "float_literal" {
-        return PatternNode::Float(node_str(node, src).to_string());
+        return PatternNode::Float(crate::literals::number(node_str(node, src), kind, pm).into_owned());
     }
-    if kind == pm.string || kind == "string" || kind == "string_literal" {
+    if kind == pm.string || kind == "string" || kind == "string_literal" || kind == "concatenated_string" {
+        if pm.python_literals {
+            if let Some(value) = crate::literals::string(node, src) {
+                return PatternNode::StringValue(value.into_owned());
+            }
+            return syntax_pattern(node, src, cfg, mvs);
+        }
         return PatternNode::StringLiteral(Some(node_str(node, src).to_owned()));
     }
     if !pm.true_literal.is_empty() && kind == pm.true_literal {
@@ -685,13 +693,26 @@ fn ts_to_pattern(
         };
     }
 
-    // Generic CST syntax fallback (handles Rust `Vec::new()`, turbofish, TS syntax, etc.)
-    // Syntax patterns compare every non-extra child, including punctuation
-    // and operators, just like the Python binding's node_to_ir.
-    if node.child_count() == 0 {
+    syntax_pattern(node, src, cfg, mvs)
+}
+
+// Compare every non-extra child, including punctuation and operators, as
+// in the Python binding's syntax_to_ir.
+fn syntax_pattern(
+    node: Node,
+    src: &[u8],
+    cfg: &LanguageConfig,
+    mvs: &FxHashMap<String, ParsedMetaVar>,
+) -> PatternNode {
+    let kind = node.kind();
+    if crate::literals::atomic(node, &cfg.pattern_matching) {
+        let text = node_str(node, src);
+        if mvs.contains_key(text) {
+            return resolve_placeholder_ident(text, mvs);
+        }
         PatternNode::Syntax {
             kind: kind.to_string(),
-            text: Some(node_str(node, src).to_string()),
+            text: Some(text.to_string()),
             children: Vec::new(),
         }
     } else {
@@ -776,40 +797,10 @@ pub fn compile_pattern_rs(pattern_str: &str, ext: &str) -> Result<PatternNode, S
         temp_code.as_str()
     };
 
-    let tree = parse_by_extension(source, ext)
-        .ok_or_else(|| format!("Failed to parse pattern {pattern_str:?}"))?;
-    let terminated;
-    let (source, tree) = if tree.root_node().has_error() {
-        terminated = format!("{source};");
-        let t2 = parse_by_extension(&terminated, ext)
-            .ok_or_else(|| format!("Failed to parse pattern {pattern_str:?}"))?;
-        (terminated.as_str(), t2)
-    } else {
-        (source, tree)
-    };
-    let root = tree.root_node();
-    if root.has_error() {
-        return Err(format!("Invalid pattern syntax: {pattern_str:?}"));
-    }
-
-    let mut pattern_node = None;
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        if cfg
-            .pattern_matching
-            .statement_nodes
-            .iter()
-            .any(|s| s == child.kind())
-        {
-            pattern_node = Some(child);
-            break;
-        }
-    }
-    let node = pattern_node
-        .or_else(|| root.named_child(0))
-        .ok_or_else(|| format!("No named nodes found in pattern {pattern_str:?}"))?;
-
-    let mut ir = ts_to_pattern(node, source.as_bytes(), cfg, &mvs);
+    let mut ir = crate::matcher::compile_single(source, ext, cfg, |node, bytes| {
+        ts_to_pattern(node, bytes, cfg, &mvs)
+    })
+    .map_err(|error| format!("{error}: {pattern_str:?}"))?;
     if let Some(g) = glob_name {
         match &mut ir {
             PatternNode::FuncDef { name, .. } | PatternNode::ClassDef { name, .. } => {
@@ -956,17 +947,24 @@ pub fn find_pattern_in_files_rs(
     inside: Option<&str>,
     not_inside: Option<&str>,
 ) -> Result<Vec<PatternMatchRs>, String> {
-    find_pattern_matches(pattern_str, files, inside, not_inside, false)
+    find_pattern_matches(pattern_str, files, inside, not_inside, MatchOutput::Exact)
 }
 
-/// Text output includes complete source lines from the matching snapshot.
-/// Replacements, JSON, and other consumers need only the exact matched text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatchOutput {
+    Exact,
+    /// Include complete source lines for CLI text output.
+    Lines,
+    /// MCP clients cannot see CLI warnings. Reject a partial result.
+    Checked,
+}
+
 pub(crate) fn find_pattern_matches(
     pattern_str: &str,
     files: &[String],
     inside: Option<&str>,
     not_inside: Option<&str>,
-    whole_lines: bool,
+    output: MatchOutput,
 ) -> Result<Vec<PatternMatchRs>, String> {
     // Group files by extension so each grammar compiles once.
     let mut by_ext: FxHashMap<String, Vec<String>> = FxHashMap::default();
@@ -988,21 +986,12 @@ pub(crate) fn find_pattern_matches(
             .transpose()?;
         let cfg = config_for_ext(&ext);
 
-        let group_hits: Vec<Vec<PatternMatchRs>> = group_files
+        let group_hits: Vec<Result<Vec<PatternMatchRs>, String>> = group_files
             .par_iter()
-            .filter_map(|path| {
-                let bytes = std::fs::read(path).ok()?;
-                // A lossy decode would shift every byte offset after the first
-                // invalid byte, and those offsets drive edits. Skip the file
-                // and say so.
-                let source = match String::from_utf8(bytes) {
-                    Ok(text) => text,
-                    Err(_) => {
-                        eprintln!("warning: skipping {path}: not valid UTF-8");
-                        return None;
-                    }
-                };
-                let tree = parse_by_extension(&source, &ext)?;
+            .map(|path| {
+                let source = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                let tree = parse_by_extension(&source, &ext)
+                    .ok_or_else(|| format!("{path}: could not parse source"))?;
                 let spans = find_pattern_spans_in_tree(
                     &tree,
                     source.as_bytes(),
@@ -1013,9 +1002,10 @@ pub(crate) fn find_pattern_matches(
                     cfg,
                 );
                 if spans.is_empty() {
-                    return None;
+                    return Ok(Vec::new());
                 }
-                let lines = whole_lines.then(|| source.lines().collect::<Vec<_>>());
+                let display = (output == MatchOutput::Lines).then(|| parser_source(&source));
+                let lines = display.as_ref().map(|text| text.lines().collect::<Vec<_>>());
                 let hits = spans
                     .into_iter()
                     .map(|s| {
@@ -1049,10 +1039,16 @@ pub(crate) fn find_pattern_matches(
                         }
                     })
                     .collect();
-                Some(hits)
+                Ok(hits)
             })
             .collect();
-        all_hits.extend(group_hits.into_iter().flatten());
+        for result in group_hits {
+            match result {
+                Ok(hits) => all_hits.extend(hits),
+                Err(error) if output == MatchOutput::Checked => return Err(error),
+                Err(error) => eprintln!("warning: skipping {error}"),
+            }
+        }
     }
 
     all_hits.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.start_byte.cmp(&b.start_byte)));
@@ -1064,36 +1060,39 @@ pub(crate) fn find_pattern_matches(
 /// The template is scanned once: text that comes from a capture is never
 /// scanned for further metavariables, so a captured `"price $B"` stays as
 /// written whatever else was captured.
-pub fn interpolate_replacement(template: &str, captures: &HashMap<String, String>) -> String {
-    // Longest name first, so `$FOOBAR` is not read as `$FOO` followed by `BAR`.
-    let mut names: Vec<&str> = captures.keys().map(String::as_str).collect();
-    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+fn interpolate_replacement(
+    template: &str,
+    captures: &HashMap<String, String>,
+    strict: bool,
+) -> Result<String, String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(pos) = rest.find('$') {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
         let reference = after.strip_prefix("...").unwrap_or(after);
-        let matched = names.iter().find(|name| {
-            reference.starts_with(**name)
-                && !reference[name.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        });
-        match matched {
-            Some(name) => {
-                out.push_str(&captures[*name]);
-                rest = &reference[name.len()..];
+        let name = reference.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+        if let Some(value) = captures.get(name) {
+            out.push_str(value);
+            rest = &reference[name.len()..];
+            continue;
+        }
+        if strict {
+            if let Some((field, _)) = after.strip_prefix('{').and_then(|s| s.split_once('}')) {
+                if field.ends_with(".content") {
+                    return Err("native replacement does not support .content expansion".into());
+                }
             }
-            None => {
-                out.push('$');
-                rest = after;
+            let uppercase = name.chars().any(char::is_uppercase) && !name.chars().any(char::is_lowercase);
+            if !name.is_empty() && (name == "_" || uppercase || after.starts_with("...")) {
+                return Err(format!("unbound replacement capture ${name}"));
             }
         }
+        out.push('$');
+        rest = after;
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// Generate a standard unified diff between `old_text` and `new_text`.
@@ -1101,6 +1100,8 @@ pub fn unified_diff_rs(file_path: &str, old_text: &str, new_text: &str) -> Strin
     if old_text == new_text {
         return String::new();
     }
+    let old_text = parser_source(old_text);
+    let new_text = parser_source(new_text);
     let old_lines: Vec<&str> = old_text.lines().collect();
     let new_lines: Vec<&str> = new_text.lines().collect();
 
@@ -1162,6 +1163,15 @@ pub fn replace_pattern_in_files_rs(
     apply: bool,
 ) -> Result<Vec<FileDiffRs>, String> {
     let matches = find_pattern_in_files_rs(pattern_str, files, inside, not_inside)?;
+    replace_matches(matches, replacement, apply, false)
+}
+
+pub(crate) fn replace_matches(
+    matches: Vec<PatternMatchRs>,
+    replacement: &str,
+    apply: bool,
+    strict: bool,
+) -> Result<Vec<FileDiffRs>, String> {
     let mut by_file: FxHashMap<String, Vec<PatternMatchRs>> = FxHashMap::default();
     for m in matches {
         by_file.entry(m.file.clone()).or_default().push(m);
@@ -1171,21 +1181,25 @@ pub fn replace_pattern_in_files_rs(
     file_keys.sort();
 
     // Phase 1: plan.
-    let mut planned: Vec<(String, String, String, usize)> = Vec::new();
+    let mut planned = Vec::new();
     for file in file_keys {
         let mut hits = by_file.remove(&file).unwrap_or_default();
         hits.sort_by_key(|h| (h.start_byte, std::cmp::Reverse(h.end_byte)));
 
         let old_text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
         let mut ft = FileTransform::new(old_text.clone());
+        let ext = Path::new(&file).extension().and_then(|e| e.to_str()).unwrap_or("py");
         let mut last_end = 0usize;
         let mut count = 0usize;
         for h in hits {
             if h.start_byte < last_end {
                 continue; // skip nested/overlapping match
             }
-            let repl = interpolate_replacement(replacement, &h.captures);
-            ft.replace_range(h.start_byte, h.end_byte, repl);
+            if old_text.get(h.start_byte..h.end_byte) != Some(h.matched_text.as_str()) {
+                return Err(format!("{file}: source changed during matching; nothing written"));
+            }
+            let repl = interpolate_replacement(replacement, &h.captures, strict)?;
+            ft.replace_match(h.start_byte, h.end_byte, repl, ext);
             last_end = h.end_byte;
             count += 1;
         }
@@ -1198,30 +1212,54 @@ pub fn replace_pattern_in_files_rs(
         if new_text == old_text {
             continue;
         }
-        let ext = Path::new(&file)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("py");
         if !crate::validate_syntax_rs(&new_text, ext, false) {
             return Err(format!(
                 "The replacement would leave {file} unparseable; nothing written"
             ));
         }
-        planned.push((file, old_text, new_text, count));
+        planned.push(PlannedEdit { file, original: old_text, updated: new_text, replacements: count });
     }
+    finish_edits(planned, apply)
+}
 
-    // Phase 2: report, and write only when asked to.
+struct PlannedEdit {
+    file: String,
+    original: String,
+    updated: String,
+    replacements: usize,
+}
+
+/// Fail rather than breaking a symlink or overwriting a changed source.
+pub(crate) fn save_edit(path: &Path, original: &str, updated: &str) -> Result<(), String> {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        || !std::fs::read(path).is_ok_and(|bytes| bytes == original.as_bytes())
+    {
+        return Err(format!("{}: source changed or not a regular file", path.display()));
+    }
+    write_file_atomic_rs(path, updated)
+}
+
+/// Rename and replace share the same publication and rollback behavior.
+fn finish_edits(mut planned: Vec<PlannedEdit>, apply: bool) -> Result<Vec<FileDiffRs>, String> {
+    planned.sort_by(|a, b| a.file.cmp(&b.file));
     if apply {
-        for (file, _, new_text, _) in &planned {
-            write_file_atomic_rs(Path::new(file), new_text)?;
+        for (i, edit) in planned.iter().enumerate() {
+            if let Err(mut error) = save_edit(Path::new(&edit.file), &edit.original, &edit.updated) {
+                for prev in planned[..i].iter().rev() {
+                    if let Err(e) = save_edit(Path::new(&prev.file), &prev.updated, &prev.original) {
+                        error.push_str(&format!("\nRollback failed: {e}"));
+                    }
+                }
+                return Err(error);
+            }
         }
     }
     Ok(planned
         .into_iter()
-        .map(|(file, old_text, new_text, replacements)| FileDiffRs {
-            diff: unified_diff_rs(&file, &old_text, &new_text),
-            file,
-            replacements,
+        .map(|edit| FileDiffRs {
+            diff: unified_diff_rs(&edit.file, &edit.original, &edit.updated),
+            file: edit.file,
+            replacements: edit.replacements,
         })
         .collect())
 }
@@ -1238,23 +1276,18 @@ pub fn edit_breaks_syntax_rs(before: &str, after: &str, ext: &str) -> bool {
 /// reader never observes a truncated file and a failed write leaves the
 /// original in place.
 pub fn write_file_atomic_rs(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("{}: not a file path", path.display()))?
-        .to_string_lossy();
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_name = format!(".{name}.emend-tmp-{}-{seq}", std::process::id());
-    let tmp = match dir {
-        Some(d) => d.join(&tmp_name),
-        None => std::path::PathBuf::from(&tmp_name),
-    };
+    let tmp = path.with_file_name(format!(".emend-tmp-{}-{seq}", std::process::id()));
+    let mut output = std::fs::File::create_new(&tmp)
+        .map_err(|e| format!("failed to create temporary file for {}: {e}", path.display()))?;
     let write = || -> std::io::Result<()> {
-        std::fs::write(&tmp, contents)?;
         if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
+            output.set_permissions(meta.permissions())?;
         }
+        output.write_all(contents.as_bytes())?;
+        drop(output);
         std::fs::rename(&tmp, path)
     };
     write().map_err(|e| {
@@ -1271,6 +1304,18 @@ fn is_identifier_like(name: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Tree-sitter can accept reserved words in declaration slots (for example
+/// Python's `def class(x):`). Apply the same guard to both rename frontends.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn is_reserved_binding(ext: &str, name: &str, member: bool) -> bool {
+    let cfg = config_for_ext(ext);
+    if member && cfg.language.allow_keyword_members {
+        return false;
+    }
+    let reserved = cfg.language.reserved_bindings.as_ref().unwrap_or(&cfg.trace.keywords);
+    reserved.iter().any(|kw| kw == name)
 }
 
 /// The qualified name of the definition that `symbol_path` names in an
@@ -1328,9 +1373,7 @@ pub fn rename_symbol_in_project_rs(
     if cfg.language.compiler_references {
         return Err(format!("{} rename is unsupported by the native binary", cfg.language.name));
     }
-    // tree-sitter accepts some reserved words where an identifier is expected
-    // (`def class(x):` parses), so the syntax check below cannot catch these.
-    if cfg.trace.keywords.iter().any(|kw| kw == new_name) {
+    if is_reserved_binding(ext, new_name, symbol_path.len() > 1) {
         return Err(format!("Invalid new name {new_name:?}: reserved word"));
     }
     let source = std::fs::read_to_string(&abs_file)
@@ -1353,18 +1396,13 @@ pub fn rename_symbol_in_project_rs(
     let old_leaf = symbol_path.last().map(String::as_str).unwrap_or("");
 
     // Phase 1: plan every file. Nothing is written until all of them succeed.
-    let mut planned: Vec<(std::path::PathBuf, String, String)> = Vec::new();
+    let mut planned = Vec::new();
     for f in all_files {
-        let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-        if memchr::memmem::find(&bytes, old_leaf.as_bytes()).is_none() {
+        let content = std::fs::read_to_string(&f)
+            .map_err(|e| format!("Cannot read {}: {e}; rename aborted, nothing written", f.display()))?;
+        if !content.contains(old_leaf) {
             continue;
         }
-        let content = String::from_utf8(bytes).map_err(|_| {
-            format!(
-                "{}: mentions {old_leaf:?} but is not valid UTF-8; rename aborted, nothing written",
-                f.display()
-            )
-        })?;
         let f_ext = f.extension().and_then(|e| e.to_str()).unwrap_or(ext);
         let ftree = parse_by_extension(&content, f_ext).ok_or_else(|| {
             format!("{}: cannot be parsed; rename aborted, nothing written", f.display())
@@ -1383,25 +1421,14 @@ pub fn rename_symbol_in_project_rs(
                 f.display()
             ));
         }
-        planned.push((f, content, updated));
-    }
-
-    // Phase 2: report, and write only when asked to.
-    let mut diffs = Vec::with_capacity(planned.len());
-    for (f, content, updated) in &planned {
-        let f_str = f.to_string_lossy().into_owned();
-        diffs.push(FileDiffRs {
-            diff: unified_diff_rs(&f_str, content, updated),
-            file: f_str,
+        planned.push(PlannedEdit {
+            file: f.to_string_lossy().into_owned(),
+            original: content,
+            updated,
             replacements: 1,
         });
     }
-    if apply {
-        for (f, _, updated) in &planned {
-            write_file_atomic_rs(f, updated)?;
-        }
-    }
-    Ok(diffs)
+    finish_edits(planned, apply)
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,10 +1766,15 @@ fn set_component_edit(
             }
         }
         "body" if start > 0 && bytes[start - 1] != b'\n' && bytes[start - 1] != b'\r' => {
-            return Err(format!(
-                "Cannot set the body of {}: it is not an indented block",
-                sel.symbol_path.join(".")
-            ));
+            // The body range of an inline suite begins *after* its header.
+            // Only replace that range, without reindenting the declaration.
+            if stripped.contains(['\n', '\r']) {
+                return Err(format!(
+                    "Cannot put a multiline body in the inline declaration {}",
+                    sel.symbol_path.join(".")
+                ));
+            }
+            stripped.to_owned()
         }
         "body" if !value.starts_with('\n') => {
             // The range starts at the first body line; keep that line's indentation.
@@ -1754,7 +1786,7 @@ fn set_component_edit(
                 ));
             }
             let sep = format!("\n{indent}");
-            format!("{sep}{}", stripped.replace('\n', &sep))
+            format!("{indent}{}", stripped.replace('\n', &sep))
         }
         "bases" if whole && start == end && (start == 0 || bytes[start - 1] != b'(') => {
             // `class K:` has no parentheses to write between.

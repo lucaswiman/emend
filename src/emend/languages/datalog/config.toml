@@ -144,6 +144,8 @@ names = [
 # Pattern matching
 # ---------------------------------------------------------------------------
 [pattern_matching]
+concrete_syntax = true
+fragment_contexts = [[".decl ", "(x:number)"], ["", "."]]
 function_def = "monotonic_rule"
 class_def = "component_decl"
 decorated_def = ""

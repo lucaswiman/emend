@@ -58,7 +58,8 @@ def test_batch_rejects_invalid_edit_in_already_broken_file(tmp_path):
     assert path.read_text() == source
 
 
-def test_edit_session_rejects_changed_snapshot(tmp_path):
+@pytest.mark.parametrize("replacement", [b"x = 3\n", b"x = 1\r\n"])
+def test_edit_session_rejects_changed_snapshot(tmp_path, replacement):
     from emend.edit_session import EditSession, read_source, write_source
 
     source = tmp_path / "source.py"
@@ -68,10 +69,34 @@ def test_edit_session_rejects_changed_snapshot(tmp_path):
         write_source(source, "x = 2\n")
         assert source.read_text() == "x = 1\n"
         assert read_source(source) == "x = 2\n"
-        source.write_text("x = 3\n")  # Another writer, outside the session.
+        with pytest.raises(ValueError, match="Source changed"):
+            write_source(source, "x = 4\n", original="x = 1\n")
+        assert read_source(source) == "x = 2\n"
+        source.write_bytes(replacement)  # Another writer, outside the session.
         with pytest.raises(ValueError, match="Source changed"):
             session.publish(True)
-    assert source.read_text() == "x = 3\n"
+    assert source.read_bytes() == replacement
+
+
+def test_failed_save_never_rolls_back_over_an_intervening_edit(tmp_path, monkeypatch):
+    from emend import edit_session
+
+    first, second = tmp_path / "first.py", tmp_path / "second.py"
+    for path in (first, second):
+        path.write_bytes(b"x = 1")
+    publish = edit_session.publish_verified_source
+
+    def concurrent_edit(path, before, after):
+        if path == second:
+            first.write_bytes(b"x = 3")
+            raise OSError("disk full")
+        publish(path, before, after)
+
+    monkeypatch.setattr(edit_session, "publish_verified_source", concurrent_edit)
+    with pytest.raises(ValueError, match="disk full.*Could not restore.*first.py"):
+        edit_session.publish_changes({p: (b"x = 1", b"x = 2") for p in (first, second)})
+    assert first.read_bytes() == b"x = 3"
+    assert second.read_bytes() == b"x = 1"
 
 
 class TestBatchJSON:

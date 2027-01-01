@@ -290,7 +290,7 @@ def mcp_cmd(
     ] = None,
     tools: Annotated[
         Optional[str],
-        typer.Option("--tools", help="Comma-separated list of tool names to expose")
+        typer.Option("--tools", help="Comma-separated subset of a single profile, e.g. search,transform")
     ] = None,
 ):
     """Start an MCP (Model Context Protocol) server.
@@ -301,25 +301,20 @@ def mcp_cmd(
         pip install emend[mcp]
 
     Profiles control which tools are exposed:
-        core (default): search, transform/references/analyze/check, grammar_and_cookbook
-        refactor: core + datalog
-        expert: refactor + mappings
-        full: all canonical + legacy compatibility tools
+        core (default) and refactor include search, transform, references,
+        analyze, check, facts_query and grammar_and_cookbook.
+        expert and full also include mappings.
 
     Examples:
         emend mcp
         emend mcp --transport sse --port 8080
         emend mcp --schema
-        emend mcp --profile core
-        emend mcp --tools search,replace,modify
+        emend mcp --profile expert
+        emend mcp --tools search,transform
     """
-    tools_list = [t.strip() for t in tools.split(",")] if tools else None
+    tools_list = [t.strip() for t in tools.split(",")] if tools is not None else None
     try:
-        if schema:
-            from emend.mcp import dump_schema
-            print(dump_schema(profile=profile, tools=tools_list))
-            return
-        from emend.mcp import run_server
+        from emend.mcp import dump_schema, run_server
     except ImportError:
         print(
             "Error: MCP dependencies not installed. "
@@ -328,4 +323,11 @@ def mcp_cmd(
         )
         raise typer.Exit(2)
 
-    run_server(transport=transport, port=port, profile=profile, tools=tools_list)
+    try:
+        if schema:
+            print(dump_schema(profile=profile, tools=tools_list))
+        else:
+            run_server(transport=transport, port=port, profile=profile, tools=tools_list)
+    except ValueError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise typer.Exit(2) from error

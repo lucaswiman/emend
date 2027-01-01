@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 def _scope_cache_hash(content_hash: bytes, file_path: str, project_root: str) -> bytes:
     """Key QN-derived data without changing content-addressed syntax keys."""
+    from emend.analysis_store import EXTRACTION_ARTIFACT_VERSION
     from emend.language_registry import detect_language
     from emend.project_config import module_resolution_context
 
@@ -32,6 +33,7 @@ def _scope_cache_hash(content_hash: bytes, file_path: str, project_root: str) ->
     )
     root = Path(project_root).resolve()
     identity = (
+        EXTRACTION_ARTIFACT_VERSION,
         os.path.relpath(module_root, root),
         os.path.relpath(root_module, root) if root_module else "",
     )
@@ -844,6 +846,8 @@ def query_reference_index(
 def query_import_graph(
     project_path: str,
     imported_module: str,
+    *,
+    require_sources: str | None = None,
 ) -> list[str] | None:
     """Query for files importing a module via the native SQLite fact store.
 
@@ -852,7 +856,7 @@ def query_import_graph(
     from .project_iter import _find_project_root
     project_root = _find_project_root(project_path)
     from emend.analysis_store import AnalysisStore
-    graph = AnalysisStore.open(project_root).query_facts()
+    graph = AnalysisStore.open(project_root).query_facts(require_sources=require_sources)
 
     try:
         rows = graph.files_importing_module(imported_module)

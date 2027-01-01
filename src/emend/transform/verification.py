@@ -7,7 +7,7 @@ from pathlib import Path
 
 import emend.emend_core as _rust
 from emend.component_selector import ExtendedSelector
-from emend.edit_session import _generate_diff, current_edit_session, publish_verified_source
+from emend.edit_session import _generate_diff, current_edit_session, encode_like, publish_verified_source
 from emend.language_plugins import EditCandidate, VerificationError, VerificationResult, load_plugin
 
 
@@ -42,11 +42,9 @@ def verify_component_edit(
     before = path.read_bytes()
     source = before.decode("utf-8")
     start, end = _rust.require_component_range(source, selector, selector.extension)
-    if b"\r\n" in before and before.count(b"\n") == before.count(b"\r\n"):
-        value = value.replace("\r\n", "\n").replace("\n", "\r\n")
     # Keep byte offsets through verification and publication. The compiler
     # may accept custom proof syntax outside the static grammar.
-    replacement = value.encode()
+    replacement = encode_like(before, value)
     proposed = before[:start] + replacement + before[end:]
     candidate = EditCandidate(path, selector, proposed, start, start + len(replacement))
     report = verifier(candidate, timeout)

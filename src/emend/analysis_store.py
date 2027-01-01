@@ -33,7 +33,7 @@ from emend.symbol_projection import SymbolInfo, _symbol_info_view
 from emend.sqlite_writer import SQLiteWriter
 
 
-EXTRACTION_ARTIFACT_VERSION = "26"
+EXTRACTION_ARTIFACT_VERSION = "29"  # Recover declarations after unsupported notation.
 TYPE_FACTS_ARTIFACT_VERSION = "1"
 TYPE_RESULT_VERSION = 5  # FileTypes now carries failure diagnostics.
 logger = logging.getLogger(__name__)
@@ -119,9 +119,12 @@ def _canonical_paths(paths: Iterable[str]) -> Iterator[str]:
         yield os.path.realpath(candidate) if os.path.islink(candidate) else candidate
 
 
-def collect_symbol_info(filepath: Path, source: str, *, language: str | None = None) -> list[SymbolInfo]:
+def collect_symbol_info(
+    filepath: Path, source: str, *, language: str | None = None, store: AnalysisStore | None = None,
+) -> list[SymbolInfo]:
     """Project exact source into fresh, caller-owned lookup/index results."""
-    store = AnalysisStore.existing_for_path(filepath) or AnalysisStore.open(filepath.parent)
+    if store is None:
+        store = AnalysisStore.existing_for_path(filepath) or AnalysisStore.open(filepath.parent)
     from emend.language_registry import detect_language, grammar_extension, load_config
     cfg = load_config(language or detect_language(filepath) or "python")
     return _symbol_info_view(
@@ -145,6 +148,13 @@ class OverlayUpdate:
 class _DiskScan:
     snapshot: AnalysisSnapshot
     contents: dict[str, str]
+    # The ordinary index tolerates omitted files. Reference consumers and
+    # refactorings need to distinguish "no uses" from an incomplete scan.
+    read_errors: dict[str, str]
+
+    def require_sources(self, language: str | None) -> None:
+        if language is not None and language in self.read_errors:
+            raise ValueError(self.read_errors[language])
 
 
 class AnalysisStore:
@@ -155,7 +165,15 @@ class AnalysisStore:
 
     def __init__(self, project_root: str | Path) -> None:
         self.project_root = find_project_root(project_root)
-        self.cache_dir = self.project_root / ".emend" / "cache"
+        # A sandbox may mount the checkout read-only. Keep all of a store's
+        # databases together and isolate nested projects even in one session.
+        external = os.environ.get("EMEND_ANALYSIS_CACHE_DIR")
+        self._external_cache = bool(external)
+        if external:
+            identity = hashlib.sha256(os.fsencode(self.project_root)).hexdigest()
+            self.cache_dir = Path(external).resolve() / identity
+        else:
+            self.cache_dir = self.project_root / ".emend" / "cache"
         self.db_path = self.cache_dir / "parse.db"
         self.facts_path = self.cache_dir / "facts.db"
         self._connection: sqlite3.Connection | None = None
@@ -242,6 +260,24 @@ class AnalysisStore:
                 store = cls(root)
                 cls._instances[root] = store
             return store
+
+    @classmethod
+    def close_under(cls, directory: str | Path) -> None:
+        """Release shared stores before discarding a temporary workspace.
+
+        Call after all users of this directory have finished. A later open
+        at the same path gets a new owner, including a fresh cache location.
+        """
+        root = Path(directory).resolve()
+        with cls._instances_lock:
+            keys = [
+                key for key, store in cls._instances.items()
+                if store._owner_pid == os.getpid() and store.project_root.is_relative_to(root)
+            ]
+            stores = [cls._instances.pop(key) for key in keys]
+        # Writer shutdown may wait on code that uses the registry.
+        for store in stores:
+            store.close()
 
     @classmethod
     def existing_for_path(cls, path: str | Path) -> "AnalysisStore" | None:
@@ -601,16 +637,18 @@ class AnalysisStore:
 
         module_namers: dict[str, Callable[[str], str]] = {}
         contents: dict[str, str] = {}
+        read_errors: dict[str, str] = {}
         revisions: list[FileRevision] = []
         observed: dict[str, tuple[int, int, int, int, int, str, str, str]] = {}
         for file_path in files:
             content: str | None = None
+            language = detect_language(file_path, registry=registry) or "python"
             try:
                 stat = os.stat(file_path)
-            except OSError:
+            except OSError as error:
+                read_errors.setdefault(language, f"Cannot read {file_path}: {error}")
                 continue
             old = previous.get(file_path)
-            language = detect_language(file_path, registry=registry) or "python"
             module_name_of = module_namers.get(language)
             if module_name_of is None:
                 module_name_of = module_namers[language] = module_names_under_root(
@@ -629,10 +667,11 @@ class AnalysisStore:
                         before = os.stat(file_path)
                         content = Path(file_path).read_text(encoding="utf-8")
                         after = os.stat(file_path)
-                    except (OSError, UnicodeDecodeError):
+                    except (OSError, UnicodeDecodeError) as error:
                         # The file may disappear between inventory and the
                         # snapshot boundary.  Do not publish bytes read from
                         # a revision whose verification failed.
+                        read_errors.setdefault(language, f"Cannot read {file_path}: {error}")
                         content = None
                         break
                     before_id = self._stat_identity(before)
@@ -659,10 +698,14 @@ class AnalysisStore:
         return _DiskScan(
             snapshot=self._make_snapshot(revisions),
             contents=contents,
+            read_errors=read_errors,
         )
 
     def _shared_artifact_path(self) -> Path:
         """Return the checkout-family cache shared by linked worktrees."""
+        if self._external_cache:
+            self.ensure_cache_directory()
+            return self.cache_dir / "analysis-artifacts.db"
         root = self.project_root
         git_path = next(
             (candidate / ".git" for candidate in (root, *root.parents)
@@ -1755,11 +1798,13 @@ class AnalysisStore:
                 writer.result()
 
     def query_facts(
-        self, *, include_types: bool = False, type_engine: str = "auto"
+        self, *, include_types: bool = False, type_engine: str = "auto",
+        require_sources: str | None = None,
     ):
         """Return the current facts, optionally with an owner-managed type view."""
         with self._graph_lock:
             scan = self._scan_disk()
+            scan.require_sources(require_sources)
             # A reader of an up-to-date index neither waits for writers nor
             # scans again: it adopts the generation that is already published.
             disk_graph = self._adopt_published_facts()
@@ -1771,6 +1816,7 @@ class AnalysisStore:
                     # A waiting process may have observed an older revision;
                     # rescan while publication is serialized.
                     prior_scan, scan = scan, self._scan_disk()
+                    scan.require_sources(require_sources)
                     prior_revisions = {
                         revision.file_path: revision
                         for revision in prior_scan.snapshot.files
@@ -1780,7 +1826,7 @@ class AnalysisStore:
                         for revision in scan.snapshot.files
                         if revision == prior_revisions.get(revision.file_path)
                         and revision.file_path in prior_scan.contents
-                    })
+                    }, scan.read_errors)
                     disk_graph = self._ensure_disk_facts(scan)
             graph = self._ensure_overlay_facts(disk_graph)
             if not include_types:
